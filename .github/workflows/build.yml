@@ -22,7 +22,7 @@ jobs:
         run: |
           pip install -r gateway/requirements.txt
           python -m unittest discover -s gateway/tests -v
-          python -m py_compile gateway/audio_dsp.py gateway/server.py gateway/providers/base.py gateway/providers/gemini_live.py gateway/providers/openai_realtime.py
+          python -m py_compile gateway/audio_dsp.py gateway/server.py gateway/desktop_audio_bridge.py gateway/providers/base.py gateway/providers/gemini_live.py gateway/providers/openai_realtime.py
 
   build-firmware:
     runs-on: ubuntu-latest

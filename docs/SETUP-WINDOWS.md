@@ -7,11 +7,11 @@
 
 ---
 
-## 一、拉取私有仓库
+## 一、拉取仓库
 
 ```powershell
-git clone https://github.com/chenshaorong0118/esp32-uac-call-poc.git
-cd esp32-uac-call-poc
+git clone https://github.com/chenshaorong0118/esp32-live-call-agent.git
+cd esp32-live-call-agent
 ```
 
 ---
@@ -63,7 +63,7 @@ pip install esptool
 
 ### 2. 下载 CI 固件包
 
-打开私有仓库 GitHub Actions → 点最新绿灯 `Build StickS3 Firmware & Test Gateway` → 下载以下任一 Artifact 并解压：
+打开仓库 GitHub Actions → 点最新绿灯 `Build StickS3 Firmware & Test Gateway` → 下载以下任一 Artifact 并解压：
 - `callstick-sticks3-tone440`（440Hz 测试音 + 下行电平监控，**最适合首测 USB 声卡识别**）
 - `callstick-sticks3-loopback`（400ms 延迟数字回环，**最适合首测手机双向通话**）
 - `callstick-sticks3-bridge`（Wi-Fi WebSocket 网关桥接版）

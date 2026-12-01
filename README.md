@@ -33,8 +33,14 @@
 | `gateway/` | 跨平台 Python FastAPI 中继网关、双 Live API 适配器、DSP 重采样/DTMF 与单文件 Web 控制台 |
 | `docs/SETUP-WINDOWS.md` | **Windows 端完整干活指南**（跑网关、刷 StickS3、设备管理器排雷） |
 | `docs/SETUP-MACOS.md` | **macOS 端完整干活指南**（跑网关、刷 StickS3、`log stream` 抓 CoreAudio 日志、接 iPhone 测试） |
+| `docs/DESKTOP-WECHAT.md` | **电脑端接管微信语音 / 腾讯会议 / Zoom 指南**（支持 StickS3 直插与纯软件虚拟声卡零硬件模式） |
 | `docs/PROTOCOL.md` | 通信协议规范、四平台真机验收矩阵与常见坑排查 |
 | `.github/workflows/build.yml` | 自动跑网关单测 + ESP-IDF v5.4 云端编译 StickS3 三套合并固件 |
+
+## 真机验证进度
+
+- **Windows 11 + M5Stack StickS3（已实机验证通过 ✓）**：免驱识别为 `耳机 (CallStick Audio)`（播放 + 录音双端点，`0x0402` Headset）与 `HID-compliant headset`（`ConfigManagerErrorCode = 0`，零黄标）；2 秒 16 kHz 录音实测 `64000 / 64000 bytes` 零丢包、`peak = 7961`（理论 8000）、`active_ratio = 38.8%`（理论 40%）。
+- **macOS / iOS / Android**：待逐台实机验收（同一份 Synchronous UAC 2.0 固件）。
 
 ## 推荐上手顺序（只需 10 分钟）
 

@@ -7,11 +7,11 @@
 
 ---
 
-## 一、拉取私有仓库
+## 一、拉取仓库
 
 ```bash
-git clone https://github.com/chenshaorong0118/esp32-uac-call-poc.git
-cd esp32-uac-call-poc
+git clone https://github.com/chenshaorong0118/esp32-live-call-agent.git
+cd esp32-live-call-agent
 ```
 
 ---
@@ -118,4 +118,4 @@ idf.py -p /dev/cu.usbmodemXXXX flash
 
 - 两边改完代码或文档前先 `git pull --rebase`；
 - `sdkconfig`（含 Wi-Fi 密码）和 `gateway/.env`（含 API Key）已被 `.gitignore` 忽略，**切勿强行 `git add -f`**；
-- 修改 `main/` 固件后推送到私有库 `main`，GitHub Actions 会自动在云端重新编译三套 StickS3 固件，另一台电脑直接下载最新 Artifact 即可刷机。
+- 修改 `main/` 固件后推送到 `main`，GitHub Actions 会自动在云端重新编译三套 StickS3 固件，另一台电脑直接下载最新 Artifact 即可刷机。
