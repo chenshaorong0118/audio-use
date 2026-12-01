@@ -75,7 +75,9 @@ enum {
 
 /* ---- Audio class configuration ---- */
 #define CFG_TUD_AUDIO                                   1
-#define CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP                0
+/* Keep feedback type definitions compiled for usb_device_uac.c; our descriptors use
+ * Synchronous endpoints with NO Explicit Feedback EP, so no FB endpoint is opened. */
+#define CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP                1
 #define CFG_TUD_AUDIO_FUNC_1_DESC_LEN                   CALLSTICK_UAC_DESC_LEN
 #define CFG_TUD_AUDIO_FUNC_1_N_FORMATS                  1
 #define CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE            DEFAULT_SAMPLE_RATE
