@@ -10,6 +10,7 @@ idf_component_register(
         usb_device_uac
         espressif__tinyusb
         esp_websocket_client
+        esp_http_server
         esp_wifi
         esp_event
         esp_netif

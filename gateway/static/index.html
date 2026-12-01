@@ -73,6 +73,12 @@
   <div class="card">
     <div class="grid">
       <div>
+        <label>当前接管端点（StickS3 / Mac 微信）</label>
+        <select id="endpoint" onchange="selectEndpoint()">
+          <option value="">无在线端点（仅浏览器试聊）</option>
+        </select>
+      </div>
+      <div>
         <label>语音大模型 Provider</label>
         <select id="provider">
           <option value="gemini">Google Gemini Live API</option>
@@ -103,6 +109,7 @@
       <button id="btn-start" class="primary" onclick="startSession()">启动 AI 通话会话</button>
       <button id="btn-stop" class="danger" onclick="stopSession()" disabled>停止会话</button>
       <button id="btn-mic" class="success" onclick="toggleBrowserMic()">浏览器麦克风试聊（免硬件调试）</button>
+      <button onclick="sendTestTone()">发送 3 秒测试音</button>
       <button onclick="sendHook('answer')">HID 接听</button>
       <button onclick="sendHook('hangup')">HID 挂断</button>
       <button onclick="sendHook('mute')">HID 静音</button>
@@ -156,19 +163,43 @@ function addLog(cls, text) {
   return div;
 }
 
+function updateEndpoints(endpoints, activeId) {
+  const sel = document.getElementById("endpoint");
+  sel.innerHTML = "";
+  if (!endpoints || endpoints.length === 0) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "无在线端点（仅浏览器试聊）";
+    sel.appendChild(opt);
+    return;
+  }
+  for (const ep of endpoints) {
+    const opt = document.createElement("option");
+    opt.value = ep.id;
+    const rate = ep.uac_rate ? ` · ${ep.uac_rate/1000}kHz` : "";
+    const ip = ep.ip ? ` · ${ep.ip}` : "";
+    opt.textContent = `${ep.id}${rate}${ip}`;
+    if (ep.id === activeId) opt.selected = true;
+    sel.appendChild(opt);
+  }
+}
+
 function updateDeviceBadge(st) {
   const dev = document.getElementById("b-dev");
   const usb = document.getElementById("b-usb");
   if (st && st.connected) {
     dev.className = "badge ok";
-    dev.textContent = `StickS3: 在线 (RSSI ${st.rssi ?? "--"} dBm)`;
+    const ip = st.ip ? ` · ${st.ip}` : "";
+    const rate = st.uac_rate ? ` · ${st.uac_rate/1000}kHz` : "";
+    dev.textContent = `端点 ${st.id || "StickS3"}: 在线 (RSSI ${st.rssi ?? "--"} dBm${rate}${ip})`;
     usb.className = st.usb_mounted ? "badge ok" : "badge warn";
+    const udf = st.underruns !== undefined ? ` / udf ${st.underruns}` : "";
     usb.textContent = st.usb_mounted
-      ? `USB 音频: 已挂载 (RMS ${st.spk_rms ?? 0})`
+      ? `USB 音频: 已挂载 (RMS ${st.spk_rms ?? 0}${udf})`
       : "USB 音频: 未挂载";
   } else {
     dev.className = "badge";
-    dev.textContent = "StickS3: 离线（可用浏览器试聊）";
+    dev.textContent = "端点: 离线（可用浏览器试聊）";
     usb.className = "badge";
     usb.textContent = "USB 音频: 未挂载";
   }
@@ -219,8 +250,12 @@ function connectWs() {
     }
     const msg = JSON.parse(ev.data);
     if (msg.type === "init") {
+      updateEndpoints(msg.endpoints, msg.active_id);
       updateDeviceBadge(msg.device);
       updateSessionBadge(msg.session_active);
+    } else if (msg.type === "devices") {
+      updateEndpoints(msg.endpoints, msg.active_id);
+      updateDeviceBadge(msg.status);
     } else if (msg.type === "device") {
       updateDeviceBadge(msg.status);
     } else if (msg.type === "session") {
@@ -255,6 +290,11 @@ function startSession() {
   }));
 }
 function stopSession() { ws.send(JSON.stringify({ cmd: "stop" })); }
+function selectEndpoint() {
+  const id = document.getElementById("endpoint").value;
+  if (id) ws.send(JSON.stringify({ cmd: "select_endpoint", id }));
+}
+function sendTestTone() { ws.send(JSON.stringify({ cmd: "test_tone" })); }
 function sendHook(action) { ws.send(JSON.stringify({ cmd: "hook", action })); }
 function sendDtmf(digits) { ws.send(JSON.stringify({ cmd: "dtmf", digits })); }
 function sendNudge() {

@@ -65,12 +65,18 @@ def resolve_device(spec: Optional[str], kind: str) -> Optional[int]:
 async def run_bridge(
     url: str,
     token: str,
+    endpoint_id: str,
     in_dev: Optional[int],
     out_dev: Optional[int],
 ) -> None:
+    params = []
+    if endpoint_id:
+        params.append(f"id={endpoint_id}")
     if token:
+        params.append(f"token={token}")
+    if params:
         sep = "&" if "?" in url else "?"
-        url = f"{url}{sep}token={token}"
+        url = f"{url}{sep}{'&'.join(params)}"
 
     loop = asyncio.get_running_loop()
     tx_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=100)
@@ -186,6 +192,7 @@ def main() -> None:
     p.add_argument("--out", dest="out_dev", default=None, help="Output device index or substring (feeds AI voice to app mic)")
     p.add_argument("--url", default="ws://127.0.0.1:8765/ws/device", help="Gateway WebSocket URL")
     p.add_argument("--token", default="", help="Optional GATEWAY_TOKEN")
+    p.add_argument("--id", dest="endpoint_id", default="mac-wechat", help="Endpoint ID shown in Web Console")
     args = p.parse_args()
 
     if args.list:
@@ -194,7 +201,7 @@ def main() -> None:
 
     in_idx = resolve_device(args.in_dev, "in")
     out_idx = resolve_device(args.out_dev, "out")
-    asyncio.run(run_bridge(args.url, args.token, in_idx, out_idx))
+    asyncio.run(run_bridge(args.url, args.token, args.endpoint_id, in_idx, out_idx))
 
 
 if __name__ == "__main__":

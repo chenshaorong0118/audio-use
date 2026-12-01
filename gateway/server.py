@@ -1,9 +1,10 @@
-"""CallStick AI Voice Gateway (FastAPI + WebSocket).
+"""Audio Use Voice Gateway (FastAPI + WebSocket).
 
 Bridges:
-  - /ws/device  : ESP32-S3 StickS3 USB-C UAC Headset (20ms 16kHz PCM16 binary frames)
-  - /ws/ui      : Browser Control Console (status, live transcripts, whisper nudge, DTMF,
-                  HID hook control, and optional zero-hardware browser-mic test mode)
+  - /ws/device  : Multiple audio endpoints (ESP32-S3 StickS3 / Mac & Win desktop virtual
+                  audio bridges), 20ms 16kHz PCM16 binary frames, with active endpoint switching
+  - /ws/ui      : Browser Control Console (endpoint switcher, live transcripts, whisper nudge,
+                  DTMF, test tone, HID hook control, and browser-mic test mode)
 """
 
 from __future__ import annotations
@@ -11,9 +12,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
+import struct
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
@@ -35,7 +39,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-logger = logging.getLogger("callstick.gateway")
+logger = logging.getLogger("audiouse.gateway")
 
 WS_FRAME_UPLINK_CALLER = 0x01
 WS_FRAME_DOWNLINK_AI = 0x02
@@ -44,15 +48,102 @@ CHUNK_20MS_BYTES = 640  # 20 ms * 16 kHz * 2 bytes
 app = FastAPI(title="Audio Use Voice Gateway")
 
 
+def generate_test_tone_16k(freq_hz: float = 440.0, duration_s: float = 3.0, amp: float = 10000.0) -> bytes:
+    """Generate a smooth 16kHz mono PCM16 sine wave for non-echo uplink verification."""
+    n = int(16000 * duration_s)
+    fade = min(400, n // 10)
+    out = bytearray(n * 2)
+    for i in range(n):
+        env = 1.0
+        if i < fade:
+            env = i / fade
+        elif i >= n - fade:
+            env = (n - 1 - i) / fade
+        sample = int(math.sin(2.0 * math.pi * freq_hz * i / 16000.0) * amp * env)
+        struct.pack_into("<h", out, i * 2, sample)
+    return bytes(out)
+
+
+@dataclass
+class EndpointConn:
+    endpoint_id: str
+    ws: WebSocket
+    status: Dict[str, Any] = field(default_factory=lambda: {"connected": True})
+
+
 class CallHub:
     def __init__(self) -> None:
-        self.device_ws: Optional[WebSocket] = None
+        self.endpoints: Dict[str, EndpointConn] = {}
+        self.active_endpoint_id: Optional[str] = None
         self.ui_clients: Set[WebSocket] = set()
         self.provider: Optional[LiveProvider] = None
         self.active_cfg: Optional[SessionConfig] = None
-        self.device_status: Dict[str, Any] = {"connected": False}
         self._out_buf = bytearray()
         self._lock = asyncio.Lock()
+        self._ep_seq = 0
+
+    @property
+    def active_endpoint(self) -> Optional[EndpointConn]:
+        if self.active_endpoint_id and self.active_endpoint_id in self.endpoints:
+            return self.endpoints[self.active_endpoint_id]
+        return None
+
+    def endpoints_snapshot(self) -> List[Dict[str, Any]]:
+        items = []
+        for ep_id, ep in self.endpoints.items():
+            st = dict(ep.status)
+            st["id"] = ep_id
+            st["active"] = (ep_id == self.active_endpoint_id)
+            items.append(st)
+        return items
+
+    def active_device_status(self) -> Dict[str, Any]:
+        ep = self.active_endpoint
+        if not ep:
+            return {"connected": False}
+        st = dict(ep.status)
+        st["id"] = ep.endpoint_id
+        st["connected"] = True
+        return st
+
+    def register_endpoint(self, ws: WebSocket, requested_id: str) -> str:
+        base = requested_id.strip() or "device"
+        if base in self.endpoints:
+            self._ep_seq += 1
+            ep_id = f"{base}-{self._ep_seq}"
+        else:
+            ep_id = base
+        self.endpoints[ep_id] = EndpointConn(endpoint_id=ep_id, ws=ws, status={"connected": True, "board": base})
+        if not self.active_endpoint_id or self.active_endpoint_id not in self.endpoints:
+            self.active_endpoint_id = ep_id
+        return ep_id
+
+    def unregister_endpoint(self, ep_id: str, ws: WebSocket) -> None:
+        ep = self.endpoints.get(ep_id)
+        if ep and ep.ws is ws:
+            del self.endpoints[ep_id]
+        if self.active_endpoint_id == ep_id:
+            self.active_endpoint_id = next(iter(self.endpoints), None)
+
+    async def set_active_endpoint(self, ep_id: str) -> bool:
+        if ep_id not in self.endpoints:
+            return False
+        if self.active_endpoint_id != ep_id:
+            await self.send_flush()
+            self.active_endpoint_id = ep_id
+        await self.broadcast_devices()
+        await self.broadcast_ui({"type": "status", "message": f"Switched active endpoint to: {ep_id}"})
+        return True
+
+    async def broadcast_devices(self) -> None:
+        await self.broadcast_ui(
+            {
+                "type": "devices",
+                "active_id": self.active_endpoint_id,
+                "endpoints": self.endpoints_snapshot(),
+                "status": self.active_device_status(),
+            }
+        )
 
     async def broadcast_ui(self, payload: Dict[str, Any]) -> None:
         if not self.ui_clients:
@@ -68,17 +159,18 @@ class CallHub:
             self.ui_clients.discard(ws)
 
     async def broadcast_audio_downlink(self, pcm16: bytes) -> None:
-        """Forward 16kHz PCM16 to ESP32-S3 in 20ms frames and to UI browser test clients."""
+        """Forward 16kHz PCM16 to active endpoint in 20ms frames and to UI browser test clients."""
         if not pcm16:
             return
         self._out_buf.extend(pcm16)
+        ep = self.active_endpoint
         while len(self._out_buf) >= CHUNK_20MS_BYTES:
             frame = bytes(self._out_buf[:CHUNK_20MS_BYTES])
             del self._out_buf[:CHUNK_20MS_BYTES]
             packet = bytes([WS_FRAME_DOWNLINK_AI]) + frame
-            if self.device_ws:
+            if ep:
                 try:
-                    await self.device_ws.send_bytes(packet)
+                    await ep.ws.send_bytes(packet)
                 except Exception:
                     pass
             for ws in list(self.ui_clients):
@@ -89,18 +181,22 @@ class CallHub:
 
     async def send_flush(self) -> None:
         self._out_buf.clear()
-        if self.device_ws:
+        ep = self.active_endpoint
+        if ep:
             try:
-                await self.device_ws.send_text(json.dumps({"type": "flush"}))
+                await ep.ws.send_text(json.dumps({"type": "flush"}))
             except Exception:
                 pass
         await self.broadcast_ui({"type": "flush"})
 
     async def send_hook(self, action: str) -> str:
-        if not self.device_ws:
+        ep = self.active_endpoint
+        if not ep:
             return "no_device_connected"
-        await self.device_ws.send_text(json.dumps({"type": "hook", "action": action}))
-        await self.broadcast_ui({"type": "status", "message": f"Sent USB HID hook: {action}"})
+        await ep.ws.send_text(json.dumps({"type": "hook", "action": action}))
+        await self.broadcast_ui(
+            {"type": "status", "message": f"Sent USB HID hook ({ep.endpoint_id}): {action}"}
+        )
         return f"hook_{action}_sent"
 
     async def inject_dtmf(self, digits: str) -> str:
@@ -110,6 +206,16 @@ class CallHub:
         await self.broadcast_ui({"type": "status", "message": f"Injecting DTMF tones: {digits}"})
         await self.broadcast_audio_downlink(pcm)
         return f"dtmf_{digits}_sent"
+
+    async def inject_test_tone(self) -> str:
+        ep = self.active_endpoint
+        pcm = generate_test_tone_16k(freq_hz=440.0, duration_s=3.0)
+        target = ep.endpoint_id if ep else "browser-only"
+        await self.broadcast_ui(
+            {"type": "status", "message": f"Injecting 3s clean 440Hz test tone -> {target}"}
+        )
+        await self.broadcast_audio_downlink(pcm)
+        return "test_tone_sent"
 
     async def start_session(self, cfg: SessionConfig) -> None:
         async with self._lock:
@@ -199,23 +305,28 @@ async def defaults() -> Dict[str, Any]:
         "gemini_voice": os.getenv("GEMINI_VOICE", "Puck"),
         "openai_model": os.getenv("OPENAI_REALTIME_MODEL", "gpt-realtime-2.1-mini"),
         "openai_voice": os.getenv("OPENAI_VOICE", "alloy"),
-        "device": hub.device_status,
+        "device": hub.active_device_status(),
+        "active_endpoint_id": hub.active_endpoint_id,
+        "endpoints": hub.endpoints_snapshot(),
         "session_active": hub.provider is not None,
     }
 
 
 @app.websocket("/ws/device")
-async def ws_device(ws: WebSocket, token: str = Query(default="")) -> None:
+async def ws_device(
+    ws: WebSocket,
+    token: str = Query(default=""),
+    id: str = Query(default="sticks3"),
+) -> None:
     expected = os.getenv("GATEWAY_TOKEN", "").strip()
     if expected and token != expected:
         await ws.close(code=4401, reason="Invalid token")
         return
 
     await ws.accept()
-    hub.device_ws = ws
-    hub.device_status = {"connected": True}
-    logger.info("ESP32-S3 device connected")
-    await hub.broadcast_ui({"type": "device", "status": hub.device_status})
+    ep_id = hub.register_endpoint(ws, id)
+    logger.info("Audio endpoint connected: %s (active=%s)", ep_id, hub.active_endpoint_id)
+    await hub.broadcast_devices()
 
     try:
         while True:
@@ -224,7 +335,12 @@ async def ws_device(ws: WebSocket, token: str = Query(default="")) -> None:
                 break
             if "bytes" in msg and msg["bytes"]:
                 raw = msg["bytes"]
-                if raw[0] == WS_FRAME_UPLINK_CALLER and len(raw) > 1 and hub.provider:
+                if (
+                    ep_id == hub.active_endpoint_id
+                    and raw[0] == WS_FRAME_UPLINK_CALLER
+                    and len(raw) > 1
+                    and hub.provider
+                ):
                     await hub.provider.send_audio_16k(raw[1:])
             elif "text" in msg and msg["text"]:
                 try:
@@ -233,16 +349,16 @@ async def ws_device(ws: WebSocket, token: str = Query(default="")) -> None:
                     continue
                 if data.get("type") == "status":
                     data["connected"] = True
-                    hub.device_status = data
-                    await hub.broadcast_ui({"type": "device", "status": data})
+                    ep = hub.endpoints.get(ep_id)
+                    if ep:
+                        ep.status = data
+                    await hub.broadcast_devices()
     except WebSocketDisconnect:
         pass
     finally:
-        if hub.device_ws is ws:
-            hub.device_ws = None
-            hub.device_status = {"connected": False}
-            logger.info("ESP32-S3 device disconnected")
-            await hub.broadcast_ui({"type": "device", "status": hub.device_status})
+        hub.unregister_endpoint(ep_id, ws)
+        logger.info("Audio endpoint disconnected: %s (active=%s)", ep_id, hub.active_endpoint_id)
+        await hub.broadcast_devices()
 
 
 @app.websocket("/ws/ui")
@@ -253,7 +369,9 @@ async def ws_ui(ws: WebSocket) -> None:
         json.dumps(
             {
                 "type": "init",
-                "device": hub.device_status,
+                "device": hub.active_device_status(),
+                "active_id": hub.active_endpoint_id,
+                "endpoints": hub.endpoints_snapshot(),
                 "session_active": hub.provider is not None,
             }
         )
@@ -264,7 +382,6 @@ async def ws_ui(ws: WebSocket) -> None:
             if msg.get("type") == "websocket.disconnect":
                 break
             if "bytes" in msg and msg["bytes"]:
-                # Optional zero-hardware browser microphone test mode
                 raw = msg["bytes"]
                 if raw[0] == WS_FRAME_UPLINK_CALLER and len(raw) > 1 and hub.provider:
                     pcm = raw[1:]
@@ -285,6 +402,10 @@ async def ws_ui(ws: WebSocket) -> None:
                         await hub.start_session(cfg)
                     elif cmd == "stop":
                         await hub.stop_session()
+                    elif cmd == "select_endpoint":
+                        await hub.set_active_endpoint(str(data.get("id", "")))
+                    elif cmd == "test_tone":
+                        await hub.inject_test_tone()
                     elif cmd == "nudge" and hub.provider:
                         txt = str(data.get("text", "")).strip()
                         if txt:

@@ -32,10 +32,18 @@ jobs:
         mode:
           - name: bridge
             override: ""
+          - name: bridge48k
+            override: |
+              CONFIG_UAC_SAMPLE_RATE=48000
           - name: loopback
             override: |
               CONFIG_POC_MODE_BRIDGE=n
               CONFIG_POC_MODE_LOOPBACK=y
+          - name: loopback48k
+            override: |
+              CONFIG_POC_MODE_BRIDGE=n
+              CONFIG_POC_MODE_LOOPBACK=y
+              CONFIG_UAC_SAMPLE_RATE=48000
           - name: tone440
             override: |
               CONFIG_POC_MODE_BRIDGE=n

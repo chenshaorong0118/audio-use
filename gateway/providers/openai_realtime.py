@@ -33,17 +33,24 @@ class OpenAIRealtimeProvider(LiveProvider):
         return {
             "type": "session.update",
             "session": {
-                "modalities": ["audio", "text"],
+                "type": "realtime",
+                "output_modalities": ["audio"],
                 "instructions": self.cfg.system_prompt,
-                "voice": self.cfg.voice or "alloy",
-                "input_audio_format": "pcm16",
-                "output_audio_format": "pcm16",
-                "input_audio_transcription": {"model": "whisper-1"},
-                "turn_detection": {
-                    "type": "semantic_vad",
-                    "eagerness": "auto",
-                    "create_response": True,
-                    "interrupt_response": True,
+                "audio": {
+                    "input": {
+                        "format": {"type": "audio/pcm", "rate": 24000},
+                        "transcription": {"model": "gpt-4o-mini-transcribe"},
+                        "turn_detection": {
+                            "type": "semantic_vad",
+                            "eagerness": "auto",
+                            "create_response": True,
+                            "interrupt_response": True,
+                        },
+                    },
+                    "output": {
+                        "format": {"type": "audio/pcm", "rate": 24000},
+                        "voice": self.cfg.voice or "alloy",
+                    },
                 },
                 "tools": [
                     {
@@ -82,7 +89,6 @@ class OpenAIRealtimeProvider(LiveProvider):
         url = f"{OPENAI_REALTIME_URL}?model={self.cfg.model}"
         headers = {
             "Authorization": f"Bearer {self.api_key}",
-            "OpenAI-Beta": "realtime=v1",
         }
         await self.cbs.on_status(f"Connecting OpenAI Realtime ({self.cfg.model})...")
         self._ws = await websockets.connect(
