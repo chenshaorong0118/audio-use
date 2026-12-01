@@ -5,6 +5,7 @@ idf_component_register(
         "hid_telephony.c"
         "wifi_ws_bridge.c"
     INCLUDE_DIRS "."
+    WHOLE_ARCHIVE
     REQUIRES
         usb_device_uac
         espressif__tinyusb
