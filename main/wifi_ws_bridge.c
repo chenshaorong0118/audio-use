@@ -435,11 +435,12 @@ static void start_websocket_client(void)
 
     esp_websocket_client_config_t ws_cfg = {
         .uri = uri_buf,
-        .reconnect_timeout_ms = 2000,
-        .network_timeout_ms = 10000,
+        .reconnect_timeout_ms = 1000,
+        .network_timeout_ms = 5000,
         .buffer_size = 8192,
         .task_stack = 8192,
-        .ping_interval_sec = 15,
+        .ping_interval_sec = 30,
+        .disable_pingpong_discon = true,
     };
 
     s_ws = esp_websocket_client_init(&ws_cfg);

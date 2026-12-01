@@ -422,9 +422,13 @@ static void on_gateway_flush(void)
 static void on_gateway_hook_cmd(const char *action)
 {
     if (strcmp(action, "answer") == 0) {
-        hid_telephony_set_hook(true);
+        hid_telephony_center_click();
     } else if (strcmp(action, "hangup") == 0) {
-        hid_telephony_set_hook(false);
+        hid_telephony_hangup();
+    } else if (strcmp(action, "center") == 0) {
+        hid_telephony_center_click();
+    } else if (strcmp(action, "drop") == 0) {
+        hid_telephony_drop();
     } else if (strcmp(action, "pulse") == 0) {
         hid_telephony_pulse_hook();
     } else if (strcmp(action, "mute") == 0) {

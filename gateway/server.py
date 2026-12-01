@@ -31,6 +31,7 @@ from providers import (
     OpenAIRealtimeProvider,
     SessionConfig,
 )
+from telemetry import CallTelemetry
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -82,9 +83,11 @@ class CallHub:
         self._out_buf = bytearray()
         self._out_event: Optional[asyncio.Event] = None
         self._pacer_task: Optional[asyncio.Task[None]] = None
+        self._metrics_task: Optional[asyncio.Task[None]] = None
         self._pacer_gen = 0
         self._lock = asyncio.Lock()
         self._ep_seq = 0
+        self.telemetry = CallTelemetry(BASE_DIR / "logs")
 
     @property
     def active_endpoint(self) -> Optional[EndpointConn]:
@@ -168,6 +171,13 @@ class CallHub:
             self._out_event = asyncio.Event()
         if self._pacer_task is None or self._pacer_task.done():
             self._pacer_task = asyncio.create_task(self._downlink_pacer_loop())
+        if self._metrics_task is None or self._metrics_task.done():
+            self._metrics_task = asyncio.create_task(self._metrics_loop())
+
+    async def _metrics_loop(self) -> None:
+        while True:
+            await asyncio.sleep(5.0)
+            self.telemetry.maybe_flush_window(self.active_endpoint_id, len(self._out_buf))
 
     async def _downlink_pacer_loop(self) -> None:
         """Stream queued 16kHz PCM16 to active endpoint at steady 20ms (1.0x realtime) pace.
@@ -218,10 +228,15 @@ class CallHub:
             packet = bytes([WS_FRAME_DOWNLINK_AI]) + frame
             ep = self.active_endpoint
             if ep:
+                t0 = loop.time()
+                ok = True
                 try:
                     await ep.ws.send_bytes(packet)
                 except Exception:
-                    pass
+                    ok = False
+                self.telemetry.on_downlink_frame_sent(
+                    ep.endpoint_id, frame, (loop.time() - t0) * 1000.0, len(self._out_buf), ok
+                )
             for ws in list(self.ui_clients):
                 try:
                     await ws.send_bytes(packet)
@@ -237,13 +252,17 @@ class CallHub:
         aligned = len(pcm16) & ~1
         if aligned <= 0:
             return
-        self._out_buf.extend(pcm16[:aligned])
+        chunk = pcm16[:aligned]
+        self._out_buf.extend(chunk)
+        self.telemetry.on_ai_audio_enqueued(chunk, len(self._out_buf))
         assert self._out_event is not None
         self._out_event.set()
 
     async def send_flush(self) -> None:
+        dropped = len(self._out_buf)
         self._out_buf.clear()
         self._pacer_gen += 1
+        self.telemetry.on_flush(dropped)
         ep = self.active_endpoint
         if ep:
             try:
@@ -299,13 +318,17 @@ class CallHub:
                 logger.info("AI tool call: %s(%s)", name, args)
                 await self.broadcast_ui({"type": "tool", "name": name, "args": args})
                 if name == "press_dtmf":
-                    return await self.inject_dtmf(str(args.get("digits", "")))
-                if name == "hang_up":
-                    return await self.send_hook("hangup")
-                return f"unknown_tool:{name}"
+                    res = await self.inject_dtmf(str(args.get("digits", "")))
+                elif name == "hang_up":
+                    res = await self.send_hook("hangup")
+                else:
+                    res = f"unknown_tool:{name}"
+                self.telemetry.on_tool_call(name, args, res)
+                return res
 
             async def on_status(msg: str) -> None:
                 logger.info("Provider status: %s", msg)
+                self.telemetry.on_provider_event("status", {"message": msg})
                 await self.broadcast_ui({"type": "status", "message": msg})
 
             cbs = LiveCallbacks(
@@ -375,6 +398,18 @@ async def defaults() -> Dict[str, Any]:
     }
 
 
+@app.get("/api/metrics")
+async def metrics() -> Dict[str, Any]:
+    return {
+        "run_id": hub.telemetry.run_id,
+        "log_file": str(hub.telemetry.jsonl_path),
+        "latest_window": hub.telemetry.latest_window,
+        "disconnects": hub.telemetry.disconnect_history[-20:],
+        "endpoints": hub.endpoints_snapshot(),
+        "pacer_queue_ms": round(len(hub._out_buf) / 32.0, 1),
+    }
+
+
 @app.websocket("/ws/device")
 async def ws_device(
     ws: WebSocket,
@@ -387,24 +422,29 @@ async def ws_device(
         return
 
     await ws.accept()
+    hub._ensure_pacer()
     ep_id = hub.register_endpoint(ws, id)
+    client_host = ws.client.host if ws.client else "unknown"
+    hub.telemetry.on_endpoint_connect(ep_id, client_host, hub.active_endpoint_id)
     logger.info("Audio endpoint connected: %s (active=%s)", ep_id, hub.active_endpoint_id)
     await hub.broadcast_devices()
 
+    close_code: Optional[int] = None
+    close_reason = ""
     try:
         while True:
             msg = await ws.receive()
             if msg.get("type") == "websocket.disconnect":
+                close_code = msg.get("code")
+                close_reason = str(msg.get("reason") or "")
                 break
             if "bytes" in msg and msg["bytes"]:
                 raw = msg["bytes"]
-                if (
-                    ep_id == hub.active_endpoint_id
-                    and raw[0] == WS_FRAME_UPLINK_CALLER
-                    and len(raw) > 1
-                    and hub.provider
-                ):
-                    await hub.provider.send_audio_16k(raw[1:])
+                if raw[0] == WS_FRAME_UPLINK_CALLER and len(raw) > 1:
+                    pcm = raw[1:]
+                    hub.telemetry.on_uplink_frame(ep_id, pcm, pcm16_rms(pcm))
+                    if ep_id == hub.active_endpoint_id and hub.provider:
+                        await hub.provider.send_audio_16k(pcm)
             elif "text" in msg and msg["text"]:
                 try:
                     data = json.loads(msg["text"])
@@ -415,11 +455,16 @@ async def ws_device(
                     ep = hub.endpoints.get(ep_id)
                     if ep:
                         ep.status = data
+                    hub.telemetry.on_heartbeat(ep_id, data)
                     await hub.broadcast_devices()
-    except WebSocketDisconnect:
-        pass
+    except WebSocketDisconnect as exc:
+        close_code = exc.code
+        close_reason = str(getattr(exc, "reason", "") or "")
+    except Exception as exc:
+        close_reason = f"exception:{exc}"
     finally:
         hub.unregister_endpoint(ep_id, ws)
+        hub.telemetry.on_endpoint_disconnect(ep_id, close_code, close_reason)
         logger.info("Audio endpoint disconnected: %s (active=%s)", ep_id, hub.active_endpoint_id)
         await hub.broadcast_devices()
 
@@ -493,4 +538,13 @@ if __name__ == "__main__":
 
     host = os.getenv("GATEWAY_HOST", "0.0.0.0")
     port = int(os.getenv("GATEWAY_PORT", "8765"))
-    uvicorn.run("server:app", host=host, port=port, reload=False)
+    # Disable Uvicorn's 20s ws_ping_interval so busy ESP32 audio streaming isn't killed at ~40s;
+    # ESP32's 2s status heartbeat + TCP keepalive handle liveness cleanly.
+    uvicorn.run(
+        "server:app",
+        host=host,
+        port=port,
+        reload=False,
+        ws_ping_interval=None,
+        ws_ping_timeout=None,
+    )

@@ -9,6 +9,10 @@ sdkconfig.old
 # Python gateway & secrets
 .env
 gateway/.env
+gateway/logs/
+gateway.log
+start-gateway.sh
+firmware-prebuilt/
 .venv/
 gateway/.venv/
 __pycache__/

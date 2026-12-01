@@ -111,8 +111,9 @@
       <button id="btn-stop" class="danger" onclick="stopSession()" disabled>停止会话</button>
       <button id="btn-mic" class="success" onclick="toggleBrowserMic()">浏览器麦克风试聊（免硬件调试）</button>
       <button onclick="sendTestTone()">发送 3 秒测试音</button>
-      <button onclick="sendHook('answer')">HID 接听</button>
+      <button onclick="sendHook('center')">HID 线控中键</button>
       <button onclick="sendHook('hangup')">HID 挂断</button>
+      <button onclick="sendHook('drop')">HID Drop</button>
       <button onclick="sendHook('mute')">HID 静音</button>
     </div>
   </div>

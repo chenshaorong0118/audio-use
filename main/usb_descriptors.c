@@ -49,8 +49,9 @@ uint8_t const *tud_descriptor_device_cb(void)
     return (uint8_t const *)&desc_device;
 }
 
-/* ---- HID Telephony Report Descriptor (Usage Page 0x0B: Headset) ---- */
+/* ---- HID Report Descriptor: Telephony Headset (ID 1) + Consumer Control (ID 2, iOS EarPods center button) ---- */
 uint8_t const desc_hid_report[] = {
+    /* Collection 1: Telephony Headset (Hook Switch 0x20, Phone Mute 0x2F, Drop 0x26) */
     0x05, 0x0B,        /* Usage Page (Telephony) */
     0x09, 0x05,        /* Usage (Headset) */
     0xA1, 0x01,        /* Collection (Application) */
@@ -59,11 +60,28 @@ uint8_t const desc_hid_report[] = {
     0x25, 0x01,        /*   Logical Maximum (1) */
     0x75, 0x01,        /*   Report Size (1) */
     0x95, 0x01,        /*   Report Count (1) */
-    0x09, 0x20,        /*   Usage (Hook Switch) - bit 0 */
+    0x09, 0x20,        /*   Usage (Hook Switch) - bit 0 (Abs) */
     0x81, 0x02,        /*   Input (Data, Var, Abs) */
-    0x09, 0x2F,        /*   Usage (Phone Mute)  - bit 1 */
+    0x09, 0x2F,        /*   Usage (Phone Mute)  - bit 1 (Rel) */
     0x81, 0x06,        /*   Input (Data, Var, Rel) */
-    0x95, 0x06,        /*   Report Count (6) - padding */
+    0x09, 0x26,        /*   Usage (Drop)        - bit 2 (Rel) */
+    0x81, 0x06,        /*   Input (Data, Var, Rel) */
+    0x95, 0x05,        /*   Report Count (5) - padding */
+    0x81, 0x03,        /*   Input (Const, Var, Abs) */
+    0xC0,              /* End Collection */
+
+    /* Collection 2: Consumer Control (Play/Pause 0xCD = Apple USB-C EarPods center button for iOS answer/hangup) */
+    0x05, 0x0C,        /* Usage Page (Consumer) */
+    0x09, 0x01,        /* Usage (Consumer Control) */
+    0xA1, 0x01,        /* Collection (Application) */
+    0x85, 0x02,        /*   Report ID (2) */
+    0x15, 0x00,        /*   Logical Minimum (0) */
+    0x25, 0x01,        /*   Logical Maximum (1) */
+    0x75, 0x01,        /*   Report Size (1) */
+    0x95, 0x01,        /*   Report Count (1) */
+    0x09, 0xCD,        /*   Usage (Play/Pause)  - bit 0 */
+    0x81, 0x02,        /*   Input (Data, Var, Abs) */
+    0x95, 0x07,        /*   Report Count (7) - padding */
     0x81, 0x03,        /*   Input (Const, Var, Abs) */
     0xC0               /* End Collection */
 };
