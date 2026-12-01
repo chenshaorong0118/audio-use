@@ -1,54 +1,132 @@
-# CallStick — 跨四平台免驱 USB-C AI 通话声卡（M5Stack StickS3 / ESP32-S3）
+<div align="center">
 
-将一颗 **M5Stack StickS3（ESP32-S3）** 模拟为免驱 **USB-C 全双工 UAC 2.0 同步耳麦（Headset `0x0402`）+ USB HID 线控（`0x0B` 接听/挂断/静音）**，直插 **iOS / Android / macOS / Windows**，无需安装手机 App 或开启辅助功能，即可用 **Google Gemini Live API** 或 **OpenAI Realtime API** 实时接管蜂窝电话、微信语音、FaceTime、腾讯会议、Zoom 等任意通话。
+# esp32-live-call-agent (CallStick)
 
-## 核心特点
+**Hardware-level *Audio Use* for any device — powered by a $5–$25 ESP32-S3.**
 
-- **四平台统一免驱**：采用 **UAC 2.0 Synchronous（无 Explicit Feedback 端点）** + `0x0402` Headset 终端类型，彻底绕开 Windows `usbaudio2.sys`（16.16）与 Apple（10.14）显式反馈格式冲突，**一份固件通吃 Windows / macOS / iOS / Android**。
-- **双 Live API 无缝切换**：内置轻量 Python 网关（`gateway/`），支持 **Gemini Live API**（`gemini-3.8-live`）与 **OpenAI Realtime API**（`gpt-realtime-2.1-mini` / `2.1`），自动完成 16 kHz ↔ 24 kHz 连续重采样、打断清空队列（Barge-in）、实时双边字幕和通话中文字提词。
-- **语音过客服菜单 + 自动挂断**：支持 AI 通过 Tool Calling 调用 `press_dtmf`（数字合成标准双音多频按键音注入上行 Mic，自动走完 IVR 语音菜单）和 `hang_up`（触发 USB HID Telephony Hook Switch 挂断）。
-- **零硬件先调通 API**：Web 控制台自带**浏览器麦克风试聊模式**，在 Windows 或 macOS 上还没刷板子就能先验证两家 Live API 与提示词。
-- **多平台云端自动编译**：GitHub Actions CI 自动编译并打包 3 套 StickS3 可直接刷写的单文件固件（`bridge` / `loopback` / `tone440`），Win/Mac 本地零 ESP-IDF 环境也能直接刷机测试。
+Turn an ESP32-S3 (M5Stack StickS3 / XIAO ESP32S3) into a driverless **USB-C full-duplex headset (UAC 2.0 + HID Telephony)** so Realtime Voice AI agents (**Gemini Live API** / **OpenAI Realtime API**) can listen, speak, interrupt, navigate IVR menus via DTMF, and hang up across **iOS, Android, macOS, and Windows** — with zero phone apps, no jailbreak, and no Accessibility hacks.
 
-## 系统架构
+[![Build StickS3 Firmware & Test Gateway](https://github.com/chenshaorong0118/esp32-live-call-agent/actions/workflows/build.yml/badge.svg)](https://github.com/chenshaorong0118/esp32-live-call-agent/actions/workflows/build.yml)
+![Target](https://img.shields.io/badge/Hardware-ESP32--S3%20%2F%20StickS3-blue)
+![Protocol](https://img.shields.io/badge/USB-UAC%202.0%20Sync%20%2B%20HID%20Telephony-green)
+![AI](https://img.shields.io/badge/Voice%20AI-Gemini%20Live%20%7C%20OpenAI%20Realtime-orange)
+
+[English](README.md) · [简体中文](README.zh-CN.md) · [Windows Setup](docs/SETUP-WINDOWS.md) · [macOS Setup](docs/SETUP-MACOS.md) · [Desktop WeChat / Meeting](docs/DESKTOP-WECHAT.md) · [Protocol & Matrix](docs/PROTOCOL.md)
+
+</div>
+
+---
+
+## Why *Audio Use*?
+
+We already have **Computer Use**, **Browser Use**, and **Phone Use** — all built around pixels, clicks, and UI trees.  
+Yet a huge part of real-world tasks happens purely over **live audio**: phone calls, customer support IVR menus, courier/delivery calls, clinic appointments, and voice meetings.
+
+Software-only call agents hit hard OS walls:
+- Mobile OSes sandbox call audio (no app can capture/inject cellular or WeChat/FaceTime audio directly);
+- Workarounds like Live Captions + Live Speech add 5–10 seconds of turn latency, break on accents, announce transcription, and fail on FaceTime;
+- SIP trunking requires separate phone numbers and never touches your personal WeChat, FaceTime, or Teams calls.
+
+**Our approach is deliberately boring and universal:** plug in a standard USB-C wired headset.  
+To iOS, Android, macOS, and Windows, `esp32-live-call-agent` is just an ordinary class-compliant headset (`0x0402`) with a physical hook-switch button (`HID Telephony 0x0B`). Behind the USB-C plug, an ESP32-S3 streams 20 ms full-duplex PCM16 frames over Wi-Fi to a lightweight gateway driving Gemini Live or OpenAI Realtime.
+
+> **Honest status:** This is an active, working hardware/software prototype — not hypeware. See the [Verification Matrix](#verification-matrix) below for exactly what is verified on real hardware today and what still needs device-by-device testing.
+
+---
+
+## What Makes It *Audio Use* (Not Just a Mic Bridge)
+
+| Primitive | How It Works |
+|---|---|
+| **Driverless Cross-Platform Audio** | Custom TinyUSB **UAC 2.0 Synchronous** descriptor (16 kHz / 16-bit mono, Terminal `0x0402` Headset) with **no Explicit Feedback EP**, avoiding the classic Windows (`16.16`) vs. Apple (`10.14`) feedback format split so one firmware targets Windows, macOS, iOS, and Android. |
+| **True Barge-In (Interrupt)** | When the human caller speaks over the AI, the gateway sends `{"type":"flush"}` and the ESP32-S3 immediately clears its playback ring buffer instead of talking over them. |
+| **Act Through Sound (`press_dtmf`)** | Built-in ITU-T Q.23 dual-tone synthesizer lets the AI call `press_dtmf("0")` to navigate phone trees ("Press 0 for operator") directly through audio — no screen touching required. |
+| **Hardware Call Control (`hang_up`)** | Standard USB **HID Telephony (`Usage Page 0x0B`)** exposes Hook Switch (`0x20`) and Phone Mute (`0x2F`) so the AI or operator can end calls cleanly. |
+| **Model-Agnostic Gateway** | Single Python FastAPI gateway with pluggable **Gemini Live API** (`gemini-3.8-live`) and **OpenAI Realtime API** (`gpt-realtime-2.1` / `2.1-mini`) adapters, streaming 16 kHz ↔ 24 kHz resampling, live transcripts, and real-time owner "whisper nudges". |
+| **Zero-Hardware Desktop Mode Too** | Want to connect desktop WeChat Voice, Tencent Meeting, or Zoom without a board? Use `gateway/desktop_audio_bridge.py` with VB-Cable / VoiceMeeter (Windows) or BlackHole (macOS) on the exact same gateway. |
+
+---
+
+## Architecture
 
 ```text
-[iOS / Android / macOS / Windows]  (免驱插上即用，支持任意电话/会议软件)
-        │  ▲  USB-C: Synchronous UAC 2.0 Headset (16kHz Mono) + HID Telephony (0x0B)
+[iOS / Android / macOS / Windows]   (Driverless · Phone, WeChat, FaceTime, Zoom, Teams)
+        │  ▲  USB-C: Synchronous UAC 2.0 Headset (0x0402, 16kHz Mono) + HID Telephony (0x0B)
         ▼  │
-[M5Stack StickS3 (ESP32-S3 · 纯 ESP-IDF)]
-        │  ▲  Wi-Fi STA <-> WebSocket (20ms 16kHz PCM16 二进制帧 + flush/hook JSON)
+[ESP32-S3 Firmware (M5Stack StickS3 · Pure ESP-IDF v5.4)]
+        │  ▲  Wi-Fi STA <-> WebSocket (20ms PCM16 binary frames + flush / hook JSON)
         ▼  │
-[CallStick Python 网关 (可运行在 Windows / macOS / Linux VPS)]
-  ├── Web 控制台 (选模型 / 改提示词 / 实时字幕 / 文字提词 / DTMF / 浏览器试聊)
-  ├── GeminiLiveProvider   (16k in / 24k out, sessionResumption, interrupted)
-  └── OpenAIRealtimeProvider (24k in/out, semantic_vad, barge-in flush)
+[CallStick Python Gateway (Windows / macOS / Linux)]
+  ├── Web Console (switch provider, edit task prompt, live captions, whisper nudge, DTMF, browser-mic test)
+  ├── GeminiLiveProvider     (16k in / 24k out, sessionResumption, interrupted, tool calls)
+  ├── OpenAIRealtimeProvider (24k in / 24k out, semantic_vad, barge-in flush, tool calls)
+  └── Optional desktop_audio_bridge.py (zero-hardware virtual sound card for desktop WeChat / meetings)
 ```
 
-## 仓库目录
+---
 
-| 路径 | 说明 |
-|---|---|
-| `main/` | StickS3 / ESP32-S3 纯 ESP-IDF 固件（自定义四平台 USB 描述符、HID Telephony、Wi-Fi WebSocket 桥） |
-| `gateway/` | 跨平台 Python FastAPI 中继网关、双 Live API 适配器、DSP 重采样/DTMF 与单文件 Web 控制台 |
-| `docs/SETUP-WINDOWS.md` | **Windows 端完整干活指南**（跑网关、刷 StickS3、设备管理器排雷） |
-| `docs/SETUP-MACOS.md` | **macOS 端完整干活指南**（跑网关、刷 StickS3、`log stream` 抓 CoreAudio 日志、接 iPhone 测试） |
-| `docs/DESKTOP-WECHAT.md` | **电脑端接管微信语音 / 腾讯会议 / Zoom 指南**（支持 StickS3 直插与纯软件虚拟声卡零硬件模式） |
-| `docs/PROTOCOL.md` | 通信协议规范、四平台真机验收矩阵与常见坑排查 |
-| `.github/workflows/build.yml` | 自动跑网关单测 + ESP-IDF v5.4 云端编译 StickS3 三套合并固件 |
+## Verification Matrix
 
-## 真机验证进度
+We strictly separate **verified hardware facts** from **planned / in-progress tests**:
 
-- **Windows 11 + M5Stack StickS3（已实机验证通过 ✓）**：免驱识别为 `耳机 (CallStick Audio)`（播放 + 录音双端点，`0x0402` Headset）与 `HID-compliant headset`（`ConfigManagerErrorCode = 0`，零黄标）；2 秒 16 kHz 录音实测 `64000 / 64000 bytes` 零丢包、`peak = 7961`（理论 8000）、`active_ratio = 38.8%`（理论 40%）。
-- **macOS / iOS / Android**：待逐台实机验收（同一份 Synchronous UAC 2.0 固件）。
+| Target / Component | Status | Evidence / Notes |
+|---|---|---|
+| **ESP-IDF v5.4 CI Builds** (`bridge`, `loopback`, `tone440`) | ✅ Verified | 4/4 GitHub Actions jobs passing; merged `.bin` artifacts published on every push |
+| **Gateway DSP (16k↔24k Resampler & DTMF)** | ✅ Verified | Unit tests passing in CI (`gateway/tests/test_audio_dsp.py`) |
+| **Windows 11 + M5Stack StickS3 USB Enumeration** | ✅ Verified | Driverless `耳机 (CallStick Audio)` playback + capture endpoints & `HID-compliant headset`, `ConfigManagerErrorCode = 0` |
+| **Windows 11 + StickS3 Audio Capture (`tone440`)** | ✅ Verified | 2 s WinMM capture: `64000 / 64000 bytes` (0 drops), `peak = 7961` (target `8000`), `active_ratio = 38.8%` (target `40%`) |
+| **macOS** (enumeration + FaceTime / WeChat loopback) | ⏳ Pending device test | Same Synchronous UAC 2.0 firmware; test steps in [docs/SETUP-MACOS.md](docs/SETUP-MACOS.md) |
+| **iOS USB-C** (Voice Memos / Cellular / WeChat / FaceTime) | ⏳ Pending device test | Must verify per-app bidirectional routing & lock-screen stability |
+| **Android USB-C** (Recorder / Cellular / WeChat) | ⏳ Pending device test | Same `tone440` / `loopback` test matrix in [docs/PROTOCOL.md](docs/PROTOCOL.md) |
+| **End-to-End Live Call** (`bridge` + Gemini/OpenAI Live) | ⏳ Pending device test | Browser-mic test mode ready today; full StickS3 live call test next |
 
-## 推荐上手顺序（只需 10 分钟）
+---
 
-1. **先不碰硬件，3 分钟跑通网关与双 Live API**：
-   - Windows 看 [docs/SETUP-WINDOWS.md](docs/SETUP-WINDOWS.md)，macOS 看 [docs/SETUP-MACOS.md](docs/SETUP-MACOS.md)。
-   - 复制 `gateway/.env.example` 为 `gateway/.env`，填入 `GEMINI_API_KEY` / `OPENAI_API_KEY`，启动网关后打开 `http://localhost:8765`，点**“浏览器麦克风试聊”**确认两家 Live API 语音对话与打断正常。
-2. **用 CI 现成固件测四平台 USB 声卡**：
-   - 从 GitHub Actions 下载 `callstick-sticks3-loopback-merged.bin` 和 `callstick-sticks3-tone440-merged.bin`，用 `esptool` 刷入 StickS3。
-   - 依次插上 Windows、macOS、iPhone、Android，按 [docs/PROTOCOL.md](docs/PROTOCOL.md) 里的 4 平台验收矩阵核对免驱识别与通话路由。
-3. **编译/刷入 `bridge` 固件联调真实 AI 通话**：
-   - 填入 Wi-Fi 名称/密码与网关局域网 IP（`ws://<你的Win或Mac局域网IP>:8765/ws/device`），编译刷入 `bridge` 模式，把 StickS3 插到手机或电脑上，直接发起双方知情测试通话！
+## Quick Start (10 Minutes)
+
+### 1. Test Both Live APIs First (Zero Hardware Needed)
+
+```bash
+git clone https://github.com/chenshaorong0118/esp32-live-call-agent.git
+cd esp32-live-call-agent/gateway
+python -m venv .venv
+# Windows: .\.venv\Scripts\Activate.ps1   |   macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env   # Fill in GEMINI_API_KEY and/or OPENAI_API_KEY
+python server.py
+```
+
+Open `http://127.0.0.1:8765`, pick **Gemini Live** or **OpenAI Realtime**, click **Start**, and click **Browser Mic Test** to verify voice, barge-in, whisper nudges, and DTMF before touching hardware.
+
+### 2. Flash Prebuilt Firmware to M5Stack StickS3 (No ESP-IDF Needed)
+
+Download `callstick-sticks3-tone440-merged.bin` or `callstick-sticks3-loopback-merged.bin` from [GitHub Actions](https://github.com/chenshaorong0118/esp32-live-call-agent/actions), put StickS3 in download mode (hold side PWR/Reset button ~2 s until green LED blinks), and flash at `0x0`:
+
+```bash
+esptool.py --chip esp32s3 --port <YOUR_PORT> write_flash 0x0 callstick-sticks3-tone440-merged.bin
+```
+
+Detailed guides:
+- **Windows:** [docs/SETUP-WINDOWS.md](docs/SETUP-WINDOWS.md)
+- **macOS:** [docs/SETUP-MACOS.md](docs/SETUP-MACOS.md)
+- **Desktop WeChat / Tencent Meeting / Zoom:** [docs/DESKTOP-WECHAT.md](docs/DESKTOP-WECHAT.md)
+- **Wire Protocol & 4-Platform Test Matrix:** [docs/PROTOCOL.md](docs/PROTOCOL.md)
+
+---
+
+## Roadmap
+
+- [x] 4-platform Synchronous UAC 2.0 (`0x0402`) + HID Telephony (`0x0B`) firmware on StickS3
+- [x] Unified Python gateway supporting Gemini Live API & OpenAI Realtime API + DTMF + Web Console
+- [x] Windows 11 driverless enumeration & lossless 16 kHz capture verification
+- [x] Desktop virtual-audio bridge (`desktop_audio_bridge.py`) for zero-hardware PC WeChat / meetings
+- [ ] Real-device routing verification across iOS (Phone / WeChat / FaceTime), Android, and macOS
+- [ ] Captive-portal Wi-Fi provisioning (store home router + phone hotspot credentials in NVS without reflashing)
+- [ ] Optional IMA-ADPCM / Opus compression for weak mobile hotspots
+- [ ] StickS3 on-screen status UI + physical mute / takeover button
+
+---
+
+## Responsible Use Notice
+
+Always comply with local call-recording and AI-disclosure laws. Test only on calls where all participants are informed and consenting.
