@@ -55,7 +55,7 @@ enum {
 /* ---- UAC 2.0 Synchronous descriptor length (no Explicit Feedback EP) ---- */
 /* Matches uac_descriptors.h entity topology except SPK Alt1 drops the 7-byte FB EP */
 #define CALLSTICK_CS_AC_TOTAL_LEN ( \
-    9 /* TUD_AUDIO_DESC_CLK_SRC_LEN */ + \
+    8 /* TUD_AUDIO_DESC_CLK_SRC_LEN (USB Audio 2.0 Table 4-6) */ + \
     (6 + (SPEAK_CHANNEL_NUM + 1) * 4) /* SPK Feature Unit */ + \
     17 /* SPK Input Terminal */ + \
     12 /* SPK Output Terminal */ + \
