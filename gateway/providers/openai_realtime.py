@@ -95,8 +95,7 @@ class OpenAIRealtimeProvider(LiveProvider):
             url,
             additional_headers=headers,
             max_size=8 * 1024 * 1024,
-            ping_interval=30,
-            ping_timeout=30,
+            ping_interval=None,
         )
         self._resampler_16_to_24.reset()
         self._resampler_24_to_16.reset()

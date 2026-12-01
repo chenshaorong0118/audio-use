@@ -45,6 +45,9 @@ static volatile bool s_ap_active = false;
 static volatile int s_sta_fail_count = 0;
 static char s_sta_ip[20] = "";
 static uint8_t s_tx_buf[1 + 1280];
+static uint8_t s_rx_frame[1 + 4096];
+static size_t s_rx_frame_len = 0;
+static bool s_rx_frame_valid = false;
 
 /* ---- NVS config load/save ---- */
 static void nvs_load_str(nvs_handle_t h, const char *key, char *dst, size_t dst_sz, const char *fallback)
@@ -357,15 +360,33 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
         if (!data || data->data_len <= 0) {
             break;
         }
-        if (data->op_code == 0x02) {
-            /* Binary audio frame: [0x02][PCM16 payload] */
+        if (data->op_code == 0x02 || data->op_code == 0x00) {
+            /* Reassemble complete binary audio frame [0x02][even-length PCM16] before writing to ring.
+             * Prevents odd-byte TCP splits from ever shifting 16-bit PCM sample alignment into static noise. */
             const uint8_t *raw = (const uint8_t *)data->data_ptr;
-            if (data->payload_offset == 0 && raw[0] == WS_FRAME_DOWNLINK_AI && data->data_len > 1) {
-                if (s_cbs.on_ai_audio) {
-                    s_cbs.on_ai_audio(raw + 1, (size_t)(data->data_len - 1));
+            size_t off = (size_t)data->payload_offset;
+            size_t len = (size_t)data->data_len;
+            size_t total = (size_t)data->payload_len;
+
+            if (off == 0) {
+                s_rx_frame_valid = (total > 1 && total <= sizeof(s_rx_frame) && raw[0] == WS_FRAME_DOWNLINK_AI);
+                s_rx_frame_len = 0;
+            }
+            if (s_rx_frame_valid && (off + len) <= sizeof(s_rx_frame)) {
+                memcpy(s_rx_frame + off, raw, len);
+                if (off + len > s_rx_frame_len) {
+                    s_rx_frame_len = off + len;
                 }
-            } else if (data->payload_offset > 0 && s_cbs.on_ai_audio) {
-                s_cbs.on_ai_audio(raw, (size_t)data->data_len);
+                if (s_rx_frame_len >= total) {
+                    size_t pcm_len = (total - 1) & ~(size_t)1U;
+                    if (pcm_len > 0 && s_cbs.on_ai_audio) {
+                        s_cbs.on_ai_audio(s_rx_frame + 1, pcm_len);
+                    }
+                    s_rx_frame_valid = false;
+                    s_rx_frame_len = 0;
+                }
+            } else {
+                s_rx_frame_valid = false;
             }
         } else if (data->op_code == 0x01) {
             /* Text JSON control frame */

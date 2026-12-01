@@ -98,6 +98,7 @@
     <div style="margin-top:10px">
       <label>本通电话任务 / 人设（System Prompt）</label>
       <div class="row" style="margin:0 0 6px 0">
+        <button class="small" onclick="applyPreset('casual')">预设：自然口语闲聊</button>
         <button class="small" onclick="applyPreset('delivery')">预设：接外卖/快递</button>
         <button class="small" onclick="applyPreset('support')">预设：打客服/过语音菜单</button>
         <button class="small" onclick="applyPreset('booking')">预设：英文餐厅预约</button>
@@ -138,6 +139,7 @@
 
 <script>
 const PRESETS = {
+  casual: "你正在用中文自然地和朋友打电话聊天。说话像真实人类一样轻松、松弛、带一点日常语气词（比如“嗯”“行”“哈哈”“没事”），每次只说简短一两句，绝对不要说“有什么我可以帮您的”“欢迎来找我聊天”这类客服套话。",
   delivery: "你是机主的语音助理，正在帮机主接外卖或快递电话。请礼貌告诉对方：直接放门口/快递柜即可，不用敲门，谢谢。如果对方问门牌号或验证码，先如实记下并告知稍后联系机主。说完道别后可调用 hang_up。",
   support: "你是机主的助理，正在拨打客服电话。遇到语音菜单提示按键（例如转人工按0）时，直接调用 press_dtmf 工具发送对应按键。接通人工后简洁说明来意，绝不擅自承诺付费或修改密码。",
   booking: "You are calling on behalf of the user to book a table for 2 people tonight at 7:00 PM. Keep replies brief, polite, and natural (1-2 short sentences). Confirm the booking time and name, say thank you and goodbye, then call hang_up."

@@ -41,12 +41,12 @@ _Static_assert(UAC_SAMPLE_RATE == 16000 || UAC_SAMPLE_RATE == 48000,
 
 #define UAC_RATE_RATIO        (UAC_SAMPLE_RATE / INTERNAL_SAMPLE_RATE)
 
-/* 64 KB power-of-two playback jitter buffer (~2.048 s at 16 kHz / 16-bit mono) */
-#define PLAY_RING_SIZE        (64U * 1024U)
+/* 256 KB power-of-two playback jitter buffer (~8.192 s at 16 kHz / 16-bit mono in PSRAM) */
+#define PLAY_RING_SIZE        (256U * 1024U)
 #define PLAY_RING_MASK        (PLAY_RING_SIZE - 1U)
 
-/* 16 KB power-of-two uplink capture buffer (~512 ms) for decoupling UAC from Wi-Fi TX */
-#define CAP_RING_SIZE         (16U * 1024U)
+/* 32 KB power-of-two uplink capture buffer (~1.024 s) for decoupling UAC from Wi-Fi TX */
+#define CAP_RING_SIZE         (32U * 1024U)
 #define CAP_RING_MASK         (CAP_RING_SIZE - 1U)
 
 /* Require 6 consecutive empty callbacks (~60ms) before re-priming to avoid stutter on jitter */
@@ -148,6 +148,8 @@ __attribute__((unused)) static void ring_clear(ring_t *r)
 
 __attribute__((unused)) static void ring_write(ring_t *r, const uint8_t *data, size_t len)
 {
+    /* Enforce 16-bit PCM sample alignment (always even byte count) */
+    len &= ~(size_t)1U;
     if (len == 0) {
         return;
     }
@@ -159,7 +161,8 @@ __attribute__((unused)) static void ring_write(ring_t *r, const uint8_t *data, s
     } else {
         uint32_t free_sp = r->size - ring_used(r);
         if (len > free_sp) {
-            r->tail += (uint32_t)(len - free_sp);
+            uint32_t drop = ((uint32_t)(len - free_sp) + 1U) & ~1U;
+            r->tail += drop;
             r->overruns++;
         }
     }

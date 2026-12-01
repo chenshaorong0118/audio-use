@@ -55,11 +55,11 @@ menu "CallStick UAC AI Bridge (StickS3)"
     config POC_BRIDGE_PREBUF_MS
         int "Bridge playback jitter pre-buffer (ms)"
         depends on POC_MODE_BRIDGE
-        range 20 200
-        default 60
+        range 20 300
+        default 100
         help
             Initial playback buffer before feeding AI voice to Mic endpoint.
-            60ms (3 frames) balances smooth playback and ultra-low latency.
+            100ms (5 frames) balances smooth playback and low latency over Wi-Fi.
 
     config POC_STATS_INTERVAL_MS
         int "UART0 statistics log interval (ms)"

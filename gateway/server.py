@@ -80,7 +80,9 @@ class CallHub:
         self.provider: Optional[LiveProvider] = None
         self.active_cfg: Optional[SessionConfig] = None
         self._out_buf = bytearray()
-        self._tone_task: Optional[asyncio.Task[None]] = None
+        self._out_event: Optional[asyncio.Event] = None
+        self._pacer_task: Optional[asyncio.Task[None]] = None
+        self._pacer_gen = 0
         self._lock = asyncio.Lock()
         self._ep_seq = 0
 
@@ -161,16 +163,60 @@ class CallHub:
         for ws in stale:
             self.ui_clients.discard(ws)
 
-    async def broadcast_audio_downlink(self, pcm16: bytes) -> None:
-        """Forward 16kHz PCM16 to active endpoint in 20ms frames and to UI browser test clients."""
-        if not pcm16:
-            return
-        self._out_buf.extend(pcm16)
-        ep = self.active_endpoint
-        while len(self._out_buf) >= CHUNK_20MS_BYTES:
+    def _ensure_pacer(self) -> None:
+        if self._out_event is None:
+            self._out_event = asyncio.Event()
+        if self._pacer_task is None or self._pacer_task.done():
+            self._pacer_task = asyncio.create_task(self._downlink_pacer_loop())
+
+    async def _downlink_pacer_loop(self) -> None:
+        """Stream queued 16kHz PCM16 to active endpoint at steady 20ms (1.0x realtime) pace.
+
+        Prevents 3-5x realtime LLM audio bursts from flooding ESP32 Wi-Fi/TCP buffers
+        while keeping barge-in latency under ~100ms via immediate queue clear on flush.
+        """
+        assert self._out_event is not None
+        loop = asyncio.get_running_loop()
+        next_tick: Optional[float] = None
+        burst_lead = 0
+        last_gen = self._pacer_gen
+
+        while True:
+            if len(self._out_buf) < CHUNK_20MS_BYTES:
+                next_tick = None
+                burst_lead = 0
+                self._out_event.clear()
+                await self._out_event.wait()
+                continue
+
+            if self._pacer_gen != last_gen:
+                last_gen = self._pacer_gen
+                next_tick = None
+                burst_lead = 0
+
+            now = loop.time()
+            if next_tick is None:
+                # Send initial 4 frames (~80ms) quickly to prime ESP32 jitter buffer, then pace 20ms
+                next_tick = now
+                burst_lead = 4
+            elif burst_lead > 0:
+                burst_lead -= 1
+            else:
+                delay = next_tick - now
+                if delay > 0.001:
+                    await asyncio.sleep(delay)
+                elif delay < -0.2:
+                    # Resync clock if loop stalled
+                    next_tick = loop.time()
+
+            if len(self._out_buf) < CHUNK_20MS_BYTES:
+                continue
             frame = bytes(self._out_buf[:CHUNK_20MS_BYTES])
             del self._out_buf[:CHUNK_20MS_BYTES]
+            next_tick = (next_tick if next_tick is not None else loop.time()) + 0.020
+
             packet = bytes([WS_FRAME_DOWNLINK_AI]) + frame
+            ep = self.active_endpoint
             if ep:
                 try:
                     await ep.ws.send_bytes(packet)
@@ -182,10 +228,22 @@ class CallHub:
                 except Exception:
                     pass
 
+    async def broadcast_audio_downlink(self, pcm16: bytes) -> None:
+        """Enqueue 16kHz PCM16 for paced 20ms streaming to active endpoint & UI clients."""
+        if not pcm16:
+            return
+        self._ensure_pacer()
+        # Ensure 2-byte PCM16 sample alignment
+        aligned = len(pcm16) & ~1
+        if aligned <= 0:
+            return
+        self._out_buf.extend(pcm16[:aligned])
+        assert self._out_event is not None
+        self._out_event.set()
+
     async def send_flush(self) -> None:
-        if self._tone_task and not self._tone_task.done():
-            self._tone_task.cancel()
         self._out_buf.clear()
+        self._pacer_gen += 1
         ep = self.active_endpoint
         if ep:
             try:
@@ -219,18 +277,7 @@ class CallHub:
         await self.broadcast_ui(
             {"type": "status", "message": f"Injecting 3s clean 440Hz test tone -> {target}"}
         )
-        if self._tone_task and not self._tone_task.done():
-            self._tone_task.cancel()
-
-        async def _stream_paced() -> None:
-            try:
-                for off in range(0, len(pcm), CHUNK_20MS_BYTES):
-                    await self.broadcast_audio_downlink(pcm[off : off + CHUNK_20MS_BYTES])
-                    await asyncio.sleep(0.018)
-            except asyncio.CancelledError:
-                return
-
-        self._tone_task = asyncio.create_task(_stream_paced())
+        await self.broadcast_audio_downlink(pcm)
         return "test_tone_sent"
 
     async def start_session(self, cfg: SessionConfig) -> None:
@@ -319,8 +366,8 @@ async def defaults() -> Dict[str, Any]:
         "openai_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
         "gemini_model": os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live"),
         "gemini_voice": os.getenv("GEMINI_VOICE", "Puck"),
-        "openai_model": os.getenv("OPENAI_REALTIME_MODEL", "gpt-realtime-2.1-mini"),
-        "openai_voice": os.getenv("OPENAI_VOICE", "alloy"),
+        "openai_model": os.getenv("OPENAI_REALTIME_MODEL", "gpt-realtime-2.1"),
+        "openai_voice": os.getenv("OPENAI_VOICE", "marin"),
         "device": hub.active_device_status(),
         "active_endpoint_id": hub.active_endpoint_id,
         "endpoints": hub.endpoints_snapshot(),
