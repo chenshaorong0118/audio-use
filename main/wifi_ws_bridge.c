@@ -241,19 +241,22 @@ static esp_err_t http_save_post(httpd_req_t *req)
     body[received] = '\0';
 
     bridge_cfg_t next = s_cfg;
-    char tmp[192];
+    char tmp_ssid[sizeof(next.ssid)];
+    char tmp_pass[sizeof(next.pass)];
+    char tmp_url[sizeof(next.ws_url)];
+    char tmp_token[sizeof(next.token)];
 
-    if (form_get_field(body, "ssid", tmp, sizeof(tmp)) && tmp[0] != '\0') {
-        snprintf(next.ssid, sizeof(next.ssid), "%s", tmp);
+    if (form_get_field(body, "ssid", tmp_ssid, sizeof(tmp_ssid)) && tmp_ssid[0] != '\0') {
+        memcpy(next.ssid, tmp_ssid, sizeof(next.ssid));
     }
-    if (form_get_field(body, "pass", tmp, sizeof(tmp)) && tmp[0] != '\0') {
-        snprintf(next.pass, sizeof(next.pass), "%s", tmp);
+    if (form_get_field(body, "pass", tmp_pass, sizeof(tmp_pass)) && tmp_pass[0] != '\0') {
+        memcpy(next.pass, tmp_pass, sizeof(next.pass));
     }
-    if (form_get_field(body, "ws_url", tmp, sizeof(tmp)) && tmp[0] != '\0') {
-        snprintf(next.ws_url, sizeof(next.ws_url), "%s", tmp);
+    if (form_get_field(body, "ws_url", tmp_url, sizeof(tmp_url)) && tmp_url[0] != '\0') {
+        memcpy(next.ws_url, tmp_url, sizeof(next.ws_url));
     }
-    if (form_get_field(body, "token", tmp, sizeof(tmp))) {
-        snprintf(next.token, sizeof(next.token), "%s", tmp);
+    if (form_get_field(body, "token", tmp_token, sizeof(tmp_token))) {
+        memcpy(next.token, tmp_token, sizeof(next.token));
     }
 
     if (save_bridge_config(&next) != ESP_OK) {
