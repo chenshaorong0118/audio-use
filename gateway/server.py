@@ -41,7 +41,7 @@ WS_FRAME_UPLINK_CALLER = 0x01
 WS_FRAME_DOWNLINK_AI = 0x02
 CHUNK_20MS_BYTES = 640  # 20 ms * 16 kHz * 2 bytes
 
-app = FastAPI(title="CallStick AI Voice Gateway")
+app = FastAPI(title="Audio Use Voice Gateway")
 
 
 class CallHub:

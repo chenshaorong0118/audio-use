@@ -10,8 +10,8 @@
 ## 一、拉取仓库
 
 ```bash
-git clone https://github.com/chenshaorong0118/esp32-live-call-agent.git
-cd esp32-live-call-agent
+git clone https://github.com/chenshaorong0118/audio-use.git
+cd audio-use
 ```
 
 ---
@@ -66,7 +66,7 @@ pip3 install --user esptool
 ### 3. 一键刷入合并固件（地址 `0x0`）
 
 ```bash
-esptool.py --chip esp32s3 --port /dev/cu.usbmodem1101 write_flash 0x0 callstick-sticks3-tone440-merged.bin
+esptool.py --chip esp32s3 --port /dev/cu.usbmodem1101 write_flash 0x0 audio-use-sticks3-tone440-merged.bin
 ```
 
 刷完后：**拔掉 USB 线 → 双击侧面 PWR 键彻底断电 → 重新插回 Mac**。
@@ -79,11 +79,11 @@ macOS 与 iOS 共享底层 CoreAudio / USB Audio 协议栈，但 macOS 可以直
 
 1. **检查设备树识别**：
    ```bash
-   system_profiler SPUSBDataType | grep -A 15 -i "CallStick"
+   system_profiler SPUSBDataType | grep -A 15 -i "AudioUse"
    ```
 2. **检查音频输入输出设备**：
-   - 打开 **系统设置 → 声音**，确认输出与输入中均出现 **`CallStick AI Headset`**。
-   - 打开 **QuickTime Player → 新建音频录制**，麦选 `CallStick AI Headset`（刷 `tone440` 固件时应看到电平跳动并录到 440Hz 间歇哔声）。
+   - 打开 **系统设置 → 声音**，确认输出与输入中均出现 **`AudioUse Headset`**。
+   - 打开 **QuickTime Player → 新建音频录制**，麦选 `AudioUse Headset`（刷 `tone440` 固件时应看到电平跳动并录到 440Hz 间歇哔声）。
 3. **抓 CoreAudio / USB 驱动报错日志**（如果枚举失败或无声）：
    ```bash
    log stream --predicate 'subsystem == "com.apple.driver.AppleUSBAudio" OR process == "coreaudiod"' --info
@@ -107,7 +107,7 @@ cd ~/esp/esp-idf && ./install.sh esp32s3
 source ~/esp/esp-idf/export.sh
 cd /path/to/esp32-uac-call-poc
 idf.py set-target esp32s3
-idf.py menuconfig   # 进入 CallStick UAC AI Bridge (StickS3) 填 Wi-Fi 与 ws://<Mac IP>:8765/ws/device
+idf.py menuconfig   # 进入 AudioUse UAC AI Bridge (StickS3) 填 Wi-Fi 与 ws://<Mac IP>:8765/ws/device
 idf.py build
 idf.py -p /dev/cu.usbmodemXXXX flash
 ```

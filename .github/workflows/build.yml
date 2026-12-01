@@ -63,14 +63,14 @@ jobs:
             idf.py set-target esp32s3
             idf.py build
             cd build
-            esptool.py --chip esp32s3 merge_bin -o callstick-sticks3-${{ matrix.mode.name }}-merged.bin @flash_args
+            esptool.py --chip esp32s3 merge_bin -o audio-use-sticks3-${{ matrix.mode.name }}-merged.bin @flash_args
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
-          name: callstick-sticks3-${{ matrix.mode.name }}
+          name: audio-use-sticks3-${{ matrix.mode.name }}
           path: |
-            build/callstick-sticks3-${{ matrix.mode.name }}-merged.bin
+            build/audio-use-sticks3-${{ matrix.mode.name }}-merged.bin
             build/esp32_uac_call_poc.bin
             build/bootloader/bootloader.bin
             build/partition_table/partition-table.bin

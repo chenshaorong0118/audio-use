@@ -47,7 +47,7 @@
 
 | 平台 | 测试 1：免驱枚举（`tone440`） | 测试 2：本地录放（`tone440`） | 测试 3：双向通话回环（`loopback`） | 测试 4：HID 接听/挂断 |
 |---|---|---|---|---|
-| **Windows 10/11** | 声音设置出现 `CallStick AI Headset`，设备管理器无黄标 | Windows 录音机录到 440Hz 哔声 | 微信/Teams/腾讯会议语音测试，0.4s 后听清回声 | Teams/浏览器软电话测试静音/挂断 |
+| **Windows 10/11** | 声音设置出现 `AudioUse Headset`，设备管理器无黄标 | Windows 录音机录到 440Hz 哔声 | 微信/Teams/腾讯会议语音测试，0.4s 后听清回声 | Teams/浏览器软电话测试静音/挂断 |
 | **macOS** | 系统设置→声音出现输入+输出 | QuickTime 录音录到 440Hz 哔声 | FaceTime / 腾讯会议 / 微信语音双工回环 | FaceTime/Teams 挂断测试 |
 | **iOS (USB-C)** | 插上 iPhone 无报错弹窗 | 语音备忘录录到 440Hz 哔声 | 蜂窝电话 + 微信语音 + FaceTime，息屏 3 分钟不掉线 | 来电/通话中发 `answer` / `hangup` |
 | **Android (USB-C)** | 插入识别为有线耳麦图标 | 录音机录到 440Hz 哔声 | 蜂窝电话 + 微信语音，息屏 3 分钟不掉线 | `KEYCODE_HEADSETHOOK` 接听/挂断 |

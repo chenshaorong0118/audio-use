@@ -1,12 +1,12 @@
 <div align="center">
 
-# esp32-live-call-agent（CallStick）
+# audio-use
 
 **一颗 \$5–\$25 的 ESP32-S3，给任意设备装上硬件级 *Audio Use*。**
 
 将 **ESP32-S3（M5Stack StickS3 / XIAO ESP32S3）** 变成一副免驱 **USB-C 全双工耳麦（UAC 2.0 + HID 线控）**，让实时语音大模型（**Gemini Live API** / **OpenAI Realtime API**）直接跨 **iOS / Android / macOS / Windows** 完成听、说、打断、按 DTMF 语音菜单与挂断——手机零 App、免越狱、不依赖辅助功能。
 
-[![Build StickS3 Firmware & Test Gateway](https://github.com/chenshaorong0118/esp32-live-call-agent/actions/workflows/build.yml/badge.svg)](https://github.com/chenshaorong0118/esp32-live-call-agent/actions/workflows/build.yml)
+[![Build StickS3 Firmware & Test Gateway](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml/badge.svg)](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml)
 ![Target](https://img.shields.io/badge/Hardware-ESP32--S3%20%2F%20StickS3-blue)
 ![Protocol](https://img.shields.io/badge/USB-UAC%202.0%20Sync%20%2B%20HID%20Telephony-green)
 ![AI](https://img.shields.io/badge/Voice%20AI-Gemini%20Live%20%7C%20OpenAI%20Realtime-orange)
@@ -56,7 +56,7 @@
 [ESP32-S3 固件 (M5Stack StickS3 · 纯 ESP-IDF v5.4)]
         │  ▲  Wi-Fi STA <-> WebSocket (20ms PCM16 二进制帧 + flush / hook JSON)
         ▼  │
-[CallStick Python 网关 (Windows / macOS / Linux)]
+[Audio Use Python 网关 (Windows / macOS / Linux)]
   ├── Web 控制台（切模型 / 改通话任务 / 实时字幕 / 文字提词 / DTMF / 浏览器试聊）
   ├── GeminiLiveProvider     (16k 入 / 24k 出, sessionResumption, interrupted, 工具调用)
   ├── OpenAIRealtimeProvider (24k 入 / 24k 出, semantic_vad, 打断清空, 工具调用)
@@ -73,7 +73,7 @@
 |---|---|---|
 | **ESP-IDF v5.4 云端 CI 编译**（`bridge`/`loopback`/`tone440`） | ✅ 已验证 | GitHub Actions 4/4 全绿，每次推送自动产出可直接刷写的合并 `.bin` |
 | **网关 DSP（16k↔24k 重采样与 DTMF 合成）** | ✅ 已验证 | `gateway/tests/test_audio_dsp.py` CI 单元测试通过 |
-| **Windows 11 + M5Stack StickS3 免驱枚举** | ✅ 已验证 | 自动识别为 `耳机 (CallStick Audio)` 播放+录音双端点及 `HID-compliant headset`，`ConfigManagerErrorCode = 0`（零黄标） |
+| **Windows 11 + M5Stack StickS3 免驱枚举** | ✅ 已验证 | 自动识别为 `耳机 (AudioUse Audio)` 播放+录音双端点及 `HID-compliant headset`，`ConfigManagerErrorCode = 0`（零黄标；更名前以 `CallStick` 字符串实测，描述符结构未变） |
 | **Windows 11 + StickS3 真实录音（`tone440`）** | ✅ 已验证 | WinMM 实录 2 秒：`64000 / 64000 bytes` 零丢包，`peak = 7961`（理论 8000），`active_ratio = 38.8%`（理论 40%） |
 | **macOS**（免驱识别 + FaceTime / 微信回环） | ⏳ 待真机实测 | 同份 Synchronous UAC 2.0 固件，步骤见 [docs/SETUP-MACOS.md](docs/SETUP-MACOS.md) |
 | **iOS USB-C**（语音备忘录 / 蜂窝电话 / 微信 / FaceTime） | ⏳ 待真机实测 | 需逐项核对双向路由与息屏稳定性 |
@@ -87,8 +87,8 @@
 ### 1. 零硬件先跑通网关与双 Live API
 
 ```bash
-git clone https://github.com/chenshaorong0118/esp32-live-call-agent.git
-cd esp32-live-call-agent/gateway
+git clone https://github.com/chenshaorong0118/audio-use.git
+cd audio-use/gateway
 python -m venv .venv
 # Windows: .\.venv\Scripts\Activate.ps1   |   macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
@@ -100,10 +100,10 @@ python server.py
 
 ### 2. 给 M5Stack StickS3 刷入现成固件（无需本地装 ESP-IDF）
 
-从 [GitHub Actions](https://github.com/chenshaorong0118/esp32-live-call-agent/actions) 下载 `callstick-sticks3-tone440-merged.bin` 或 `callstick-sticks3-loopback-merged.bin`，长按 StickS3 侧面 PWR/Reset 键约 2 秒（绿灯闪进入下载模式），从 `0x0` 一键刷入：
+从 [GitHub Actions](https://github.com/chenshaorong0118/audio-use/actions) 下载 `audio-use-sticks3-tone440-merged.bin` 或 `audio-use-sticks3-loopback-merged.bin`，长按 StickS3 侧面 PWR/Reset 键约 2 秒（绿灯闪进入下载模式），从 `0x0` 一键刷入：
 
 ```bash
-esptool.py --chip esp32s3 --port <串口> write_flash 0x0 callstick-sticks3-tone440-merged.bin
+esptool.py --chip esp32s3 --port <串口> write_flash 0x0 audio-use-sticks3-tone440-merged.bin
 ```
 
 详细文档：

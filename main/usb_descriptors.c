@@ -14,9 +14,9 @@
 
 #define CALLSTICK_VID           0x303A
 #define CALLSTICK_PID           0x8421
-#define CALLSTICK_MANUFACTURER  "CallStick"
-#define CALLSTICK_PRODUCT       "CallStick AI Headset"
-#define CALLSTICK_SERIAL        "CS-S3-0001"
+#define CALLSTICK_MANUFACTURER  "AudioUse"
+#define CALLSTICK_PRODUCT       "AudioUse Headset"
+#define CALLSTICK_SERIAL        "AU-S3-0001"
 
 /* USB-IF Bi-directional Headset Terminal Type (TN3190 / USB Audio Term Types 2.0) */
 #define TERM_TYPE_HEADSET       0x0402
@@ -179,10 +179,10 @@ static char const *string_desc_arr[] = {
     CALLSTICK_MANUFACTURER,       /* 1: Manufacturer */
     CALLSTICK_PRODUCT,            /* 2: Product */
     CALLSTICK_SERIAL,             /* 3: Serial */
-    "CallStick Audio",            /* 4: Audio Control */
-    "CallStick Earpiece",         /* 5: Speaker */
-    "CallStick Mic",              /* 6: Microphone */
-    "CallStick Telephony",        /* 7: HID Telephony */
+    "AudioUse Audio",             /* 4: Audio Control */
+    "AudioUse Earpiece",          /* 5: Speaker */
+    "AudioUse Mic",               /* 6: Microphone */
+    "AudioUse Telephony",         /* 7: HID Telephony */
 };
 
 static uint16_t s_desc_str[32];

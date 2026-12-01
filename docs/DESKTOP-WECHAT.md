@@ -1,20 +1,20 @@
 # 电脑端接管微信语音 / 腾讯会议 / Zoom 指南（Windows & macOS）
 
-在 Windows 或 macOS 上用 AI 接管**电脑版微信语音、腾讯会议、Zoom、Discord、Teams**，提供两种开箱即用的接法——共享同一套 CallStick 网关、Web 控制台与 Gemini Live / OpenAI Realtime 引擎。
+在 Windows 或 macOS 上用 AI 接管**电脑版微信语音、腾讯会议、Zoom、Discord、Teams**，提供两种开箱即用的接法——共享同一套 Audio Use 网关、Web 控制台与 Gemini Live / OpenAI Realtime 引擎。
 
 ---
 
 ## 方式一：物理 StickS3 免装驱动直插（最简单，零虚拟声卡）
 
-适合已经刷好 `bridge` 固件的 **M5Stack StickS3**（已实测 Windows 11 免驱识别为 `耳机 (CallStick Audio)` + `HID-compliant headset`，错误码 `0`）。
+适合已经刷好 `bridge` 固件的 **M5Stack StickS3**（已实测 Windows 11 免驱识别为 `耳机 (AudioUse Audio)` + `HID-compliant headset`，错误码 `0`）。
 
 1. 启动网关：`python server.py`（打开 `http://127.0.0.1:8765` 并点击 **启动 AI 通话会话**）；
 2. 将 StickS3 插入电脑 USB-C 口，确认 Web 控制台显示 **StickS3: 在线** + **USB 音频: 已挂载**；
 3. 在通话软件中切换音频设备：
    - **电脑版微信** → 左下角菜单 → 设置 → 通用/音视频（或直接在微信语音通话界面切换）：
-     - 扬声器选 **`耳机 (CallStick Audio)`**（macOS 为 **`CallStick AI Headset`**）
-     - 麦克风选 **`耳机 (CallStick Audio)`**（macOS 为 **`CallStick AI Headset`**）
-   - **腾讯会议 / Zoom / Teams / Discord**：同样将扬声器与麦克风均选为 `CallStick` 即可。
+     - 扬声器选 **`耳机 (AudioUse Audio)`**（macOS 为 **`AudioUse Headset`**）
+     - 麦克风选 **`耳机 (AudioUse Audio)`**（macOS 为 **`AudioUse Headset`**）
+   - **腾讯会议 / Zoom / Teams / Discord**：同样将扬声器与麦克风均选为 `AudioUse` 即可。
 4. 拨通或接听语音通话后，AI 自动接管对话；你在浏览器里实时看双边字幕、随时文字提词或发 DTMF。
 
 > **优点**：完全不改系统默认声卡（你电脑放音乐、看视频仍走自己的耳机/音箱，只有微信/会议走 StickS3），且无需安装任何虚拟声卡驱动。
@@ -23,7 +23,7 @@
 
 ## 方式二：纯软件零硬件模式（不插板子，用电脑虚拟声卡直连网关）
 
-如果手边没带 StickS3，也可以在电脑上直接通过 `gateway/desktop_audio_bridge.py` 把虚拟声卡直连到 CallStick 网关（延迟更低，不经过 Wi-Fi）。
+如果手边没带 StickS3，也可以在电脑上直接通过 `gateway/desktop_audio_bridge.py` 把虚拟声卡直连到 Audio Use 网关（延迟更低，不经过 Wi-Fi）。
 
 ### 1. 安装免费双通道虚拟声卡（用于隔离“微信输出”与“微信输入”，防止回声自激）
 
