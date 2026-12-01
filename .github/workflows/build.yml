@@ -31,22 +31,17 @@ jobs:
           ${{ matrix.mode.override }}
           EOF
 
-      - name: Build ESP32-S3 firmware with ESP-IDF
-        uses: espressif/esp-idf-ci-action@v1
-        with:
-          esp_idf_version: v5.4
-          target: esp32s3
-          path: .
-
-      - name: Merge flashable binary
+      - name: Build and merge ESP32-S3 firmware with ESP-IDF
         uses: espressif/esp-idf-ci-action@v1
         with:
           esp_idf_version: v5.4
           target: esp32s3
           path: .
           command: |
-            esptool.py --chip esp32s3 merge_bin -o build/esp32-uac-call-poc-${{ matrix.mode.name }}-merged.bin \
-              @build/flash_args
+            idf.py set-target esp32s3
+            idf.py build
+            cd build
+            esptool.py --chip esp32s3 merge_bin -o esp32-uac-call-poc-${{ matrix.mode.name }}-merged.bin @flash_args
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
