@@ -1,4 +1,5 @@
 import asyncio
+import os
 import json
 import sys
 import unittest
@@ -7,6 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+os.environ["AUDIO_USE_DISABLE_LOGS"] = "1"
 
 import server
 from providers import LiveProvider, SessionConfig
@@ -44,6 +47,9 @@ class CallGateTests(unittest.IsolatedAsyncioTestCase):
         token_env = patch.dict(server.os.environ, {"GATEWAY_TOKEN": ""})
         token_env.start()
         self.addCleanup(token_env.stop)
+        agc = patch.object(self.hub.uplink_agc, "process", side_effect=lambda data, **kw: data)
+        agc.start()
+        self.addCleanup(agc.stop)
         self.hub._out_event = asyncio.Event()
         self.hub._ensure_pacer = Mock()  # Inspect the queue without starting background playback.
         self.ui = websocket()
@@ -267,16 +273,14 @@ class CallGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.hub.call_state, "idle")
         self.assertEqual(self.hub._out_buf, b"")
 
-    async def test_smart_speech_preroll_is_forwarded_once_before_opening_nudge(self):
+    async def test_smart_speech_preroll_is_forwarded_once_without_opening_nudge(self):
         provider = await self.start(ai_speak_first=True)
         greeting = speech(.6)
         await self.hub.forward_uplink(greeting, timestamp=0)
         self.assertEqual(self.hub.call_state, "live")
         audio = b"".join(call.args[0] for call in provider.send_audio_16k.call_args_list)
         self.assertEqual(audio, greeting)
-        provider.send_text_nudge.assert_awaited_once_with(OPENING_NUDGE)
-        methods = [call[0] for call in provider.method_calls]
-        self.assertLess(methods.index('send_audio_16k'), methods.index('send_text_nudge'))
+        provider.send_text_nudge.assert_not_awaited()
         self.assertEqual(self.monitor.send_bytes.await_count, 1)
 
     async def test_smart_ring_filter_and_split_ws_frames_preserve_first_greeting(self):
@@ -384,6 +388,251 @@ class CallGateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(init["call_state"], "armed")
                 self.assertEqual(init["gate_mode"], gate_mode)
         self.assertEqual((await server.index()).headers["cache-control"], "no-store")
+
+    async def test_smart_gate_blocks_reported_inactive_mic_and_resets_on_pickup(self):
+        provider = await self.start(ai_speak_first=True)
+        self.hub.register_endpoint(websocket(), "sticks3")
+        await self.hub.handle_heartbeat("sticks3", {"mic_active": False})
+        await self.hub.forward_uplink(melody() + speech(), timestamp=0)
+        self.assertEqual(self.hub.call_state, "armed")
+        self.assertFalse(self.hub.answer_detector.ringtone_heard)
+        self.assertEqual(self.hub.answer_detector.take_preroll(), b"")
+        provider.send_audio_16k.assert_not_awaited()
+        # Even a queued auto activation must recheck the hardware gate.
+        self.assertFalse(await self.hub.activate_call("auto_speech", preroll=PCM))
+        old_generation = self.hub._call_generation
+        self.hub.answer_detector.process(PCM, 10)
+        await self.hub.handle_heartbeat("sticks3", {"mic_active": True})
+        self.assertEqual(self.hub.answer_detector.take_preroll(), b"")
+        await self.hub.forward_uplink(speech(), old_generation, 11)
+        self.assertEqual(self.hub.call_state, "armed")
+        await self.hub.forward_uplink(speech(), timestamp=12)
+        self.assertEqual(self.hub.call_state, "live")
+        provider.send_text_nudge.assert_not_awaited()
+
+    async def test_partial_heartbeat_keeps_false_mic_guard_and_inactive_endpoint_cannot_reset_it(self):
+        provider = await self.start()
+        self.hub.register_endpoint(websocket(), "sticks3")
+        self.hub.register_endpoint(websocket(), "other")
+        await self.hub.handle_heartbeat("sticks3", {"mic_active": False})
+        await self.hub.handle_heartbeat("sticks3", {"rssi": -50})
+        await self.hub.handle_heartbeat("other", {"mic_active": False})
+        await self.hub.handle_heartbeat("other", {"mic_active": True})
+        await self.hub.forward_uplink(speech(), timestamp=0)
+        self.assertEqual(self.hub.call_state, "armed")
+        provider.send_audio_16k.assert_not_awaited()
+
+    async def test_sleeping_provider_reconnects_before_preroll_and_never_nudges_speech(self):
+        provider = await self.start(ai_speak_first=True)
+        await provider.cbs.on_disconnect("1008 Session closed due to client inactivity")
+        self.assertEqual(self.hub.call_state, "armed")
+        self.assertTrue(self.hub._provider_needs_reconnect)
+        provider.stop.assert_awaited_once()
+        self.assertTrue(any(e.get("message") == "待机休眠中，接通后自动重连" for e in self.events()))
+        provider.reset_mock()
+        await self.hub.forward_uplink(speech(), timestamp=0)
+        self.assertEqual(self.hub.call_state, "live")
+        self.assertFalse(self.hub._provider_needs_reconnect)
+        methods = [call[0] for call in provider.method_calls]
+        self.assertLess(methods.index("start"), methods.index("send_audio_16k"))
+        provider.send_text_nudge.assert_not_awaited()
+        self.assertEqual(b"".join(c.args[0] for c in provider.send_audio_16k.call_args_list), speech())
+
+    async def test_sleeping_provider_manual_pickup_reconnects_then_nudges(self):
+        provider = await self.start(ai_speak_first=True)
+        await provider.cbs.on_disconnect("inactivity")
+        await self.hub.activate_call("manual")
+        self.assertEqual(provider.start.await_count, 2)
+        provider.send_text_nudge.assert_awaited_once_with(OPENING_NUDGE)
+
+    async def test_reconnect_failure_stops_session_without_sending_preroll(self):
+        provider = await self.start(ai_speak_first=True)
+        await provider.cbs.on_disconnect("1008 inactivity")
+        provider.start.side_effect = RuntimeError("cannot reconnect")
+        with self.assertRaisesRegex(RuntimeError, "cannot reconnect"):
+            await self.hub.activate_call("auto_speech", preroll=PCM)
+        self.assertEqual(self.hub.call_state, "idle")
+        self.assertIsNone(self.hub.provider)
+        self.assertIn({"type": "session", "active": False}, self.events())
+        provider.send_audio_16k.assert_not_awaited()
+        provider.send_text_nudge.assert_not_awaited()
+
+    async def test_live_disconnect_and_fatal_armed_disconnect_clear_zombie_session(self):
+        for live, reason in ((True, "1008 inactivity"), (False, "invalid setup"), (True, "normal remote close")):
+            provider = await self.start(wait_for_answer=not live)
+            if live:
+                await provider.cbs.on_audio_16k(PCM)
+            await provider.cbs.on_disconnect(reason)
+            self.assertEqual(self.hub.call_state, "idle")
+            self.assertIsNone(self.hub.provider)
+            self.assertFalse(self.hub.is_ai_playing())
+            self.assertIn({"type": "session", "active": False}, self.events())
+            await provider.cbs.on_audio_16k(PCM)
+            self.assertEqual(self.hub._out_buf, b"")
+
+    async def test_old_provider_callbacks_cannot_stop_or_flush_replacement(self):
+        old = await self.start(wait_for_answer=False)
+        new = await self.start(wait_for_answer=False)
+        await new.cbs.on_audio_16k(PCM)
+        await old.cbs.on_disconnect("1008 inactivity")
+        await old.cbs.on_flush()
+        await old.cbs.on_audio_16k(PCM)
+        self.assertIs(self.hub.provider, new)
+        self.assertEqual(self.hub.call_state, "live")
+        self.assertEqual(self.hub._out_buf, PCM)
+
+    async def test_playback_guard_freezes_gain_and_passes_loud_voice_and_flush_releases(self):
+        provider = await self.start(wait_for_answer=False)
+        self.hub.uplink_agc = server.UplinkAGC()
+        self.hub.uplink_agc._gain = 3
+        quiet = b"\x2c\x01\xd4\xfe" * 160  # +/-300
+        loud = b"\xbc\x02\x44\xfd" * 160  # +/-700
+        await provider.cbs.on_audio_16k(PCM)
+        self.assertTrue(self.hub.is_ai_playing())
+        await self.hub.forward_uplink(quiet)
+        self.assertLess(server.pcm16_rms(provider.send_audio_16k.call_args.args[0]), 20)
+        self.assertEqual(self.hub.uplink_agc._gain, 3)
+        await self.hub.forward_uplink(loud)
+        provider.send_audio_16k.assert_awaited_with(loud)
+        self.hub._out_buf.clear()
+        loop = asyncio.get_running_loop()
+        self.hub._last_downlink_sent_at = loop.time()
+        self.assertTrue(self.hub.is_ai_playing())
+        self.hub._last_downlink_sent_at -= .71
+        self.assertFalse(self.hub.is_ai_playing())
+        self.hub._last_downlink_sent_at = loop.time()
+        await self.hub.send_flush()
+        self.assertFalse(self.hub.is_ai_playing())
+        await self.hub.forward_uplink(quiet)
+        self.assertGreater(server.pcm16_rms(provider.send_audio_16k.call_args.args[0]), 600)
+
+    async def test_hangup_rearms_only_after_four_seconds_of_both_idle(self):
+        provider = await self.start()
+        self.hub.register_endpoint(websocket(), "sticks3")
+        await self.hub.handle_heartbeat("sticks3", {"mic_active": True, "spk_active": True})
+        await self.hub.activate_call("manual")
+        await provider.cbs.on_audio_16k(PCM)
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "time", return_value=100):
+            await self.hub.handle_heartbeat("sticks3", {"mic_active": False, "spk_active": False})
+        with patch.object(loop, "time", return_value=103.99):
+            await self.hub.handle_heartbeat("sticks3", {"mic_active": False, "spk_active": False})
+        self.assertEqual(self.hub.call_state, "live")
+        with patch.object(loop, "time", return_value=104):
+            await self.hub.handle_heartbeat("sticks3", {"mic_active": False, "spk_active": False})
+        self.assertEqual(self.hub.call_state, "armed")
+        self.assertFalse(self.hub.is_ai_playing())
+        provider.cancel_response.assert_awaited_once()
+        self.assertTrue(any(e.get("message") == "检测到通话已结束，已自动重新静音等待下一通" for e in self.events()))
+        provider.send_audio_16k.reset_mock()
+        await self.hub.forward_uplink(speech(), timestamp=200)
+        provider.send_audio_16k.assert_not_awaited()
+
+    async def test_idle_requires_prior_hardware_activity_and_explicit_wait_mode(self):
+        for wait in (True, False):
+            await self.start(wait_for_answer=wait)
+            self.hub.register_endpoint(websocket(), "sticks3")
+            if wait:
+                await self.hub.activate_call("manual")
+            for now in (100, 110):
+                with patch.object(asyncio.get_running_loop(), "time", return_value=now):
+                    await self.hub.handle_heartbeat("sticks3", {"mic_active": False, "spk_active": False})
+            self.assertEqual(self.hub.call_state, "live")
+
+    async def test_active_or_partial_or_other_endpoint_heartbeat_breaks_idle_evidence(self):
+        await self.start()
+        self.hub.register_endpoint(websocket(), "sticks3")
+        self.hub.register_endpoint(websocket(), "other")
+        await self.hub.handle_heartbeat("sticks3", {"mic_active": True, "spk_active": True})
+        await self.hub.activate_call("manual")
+        for status in ({"mic_active": True, "spk_active": False}, {"mic_active": False}, {"rssi": -50}):
+            await self.hub.handle_heartbeat("sticks3", {"mic_active": False, "spk_active": False})
+            self.hub._hardware_idle_since -= 5
+            await self.hub.handle_heartbeat("sticks3", status)
+            self.assertIsNone(self.hub._hardware_idle_since)
+            self.assertEqual(self.hub.call_state, "live")
+        for now in (100, 110):
+            with patch.object(asyncio.get_running_loop(), "time", return_value=now):
+                await self.hub.handle_heartbeat("other", {"mic_active": False, "spk_active": False})
+        self.assertEqual(self.hub.call_state, "live")
+
+    async def test_stale_ws_unregister_does_not_remove_or_switch_replacement(self):
+        self.hub.register_endpoint(websocket(), "other")
+        old, new = websocket(), websocket()
+        self.hub.register_endpoint(old, "sticks3")
+        self.hub.register_endpoint(new, "sticks3")
+        self.hub.unregister_endpoint("sticks3", old)
+        self.assertIs(self.hub.active_endpoint.ws, new)
+        self.assertEqual(self.hub.active_endpoint_id, "sticks3")
+        self.hub.unregister_endpoint("sticks3", new)
+        self.assertEqual(self.hub.active_endpoint_id, "other")
+
+    async def test_favicon_returns_no_content(self):
+        self.assertEqual((await server.favicon()).status_code, 204)
+
+    async def test_lifespan_closes_udp_and_background_tasks(self):
+        consumer = asyncio.create_task(asyncio.Event().wait())
+        transport = Mock()
+        protocol = SimpleNamespace(_consumer=consumer)
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "create_datagram_endpoint", AsyncMock(return_value=(transport, protocol))):
+            async with server.lifespan(server.app):
+                self.assertFalse(consumer.done())
+        self.assertTrue(consumer.cancelled())
+        transport.close.assert_called_once()
+        self.assertIsNone(self.hub.udp_transport)
+        self.hub.telemetry.close.assert_called_once()
+
+    async def test_hardware_gate_is_rechecked_after_slow_reconnection(self):
+        provider = await self.start(ai_speak_first=True)
+        self.hub.register_endpoint(websocket(), "sticks3")
+        await self.hub.handle_heartbeat("sticks3", {"mic_active": True})
+        await provider.cbs.on_disconnect("1008 inactivity")
+        reconnecting, resume = asyncio.Event(), asyncio.Event()
+
+        async def slow_start():
+            reconnecting.set()
+            await resume.wait()
+
+        provider.start.side_effect = slow_start
+        task = asyncio.create_task(self.hub.activate_call("auto_speech", preroll=PCM))
+        await reconnecting.wait()
+        await self.hub.handle_heartbeat("sticks3", {"mic_active": False})
+        resume.set()
+        self.assertFalse(await task)
+        self.assertEqual(self.hub.call_state, "armed")
+        provider.send_audio_16k.assert_not_awaited()
+        provider.send_text_nudge.assert_not_awaited()
+
+    async def test_failed_start_publishes_inactive_session(self):
+        await self.start(wait_for_answer=False)
+        original_factory = self.make_provider
+
+        def failing_factory(*args):
+            p = original_factory(*args)
+            p.start.side_effect = RuntimeError("invalid setup")
+            return p
+
+        server.GeminiLiveProvider.side_effect = failing_factory
+        with self.assertRaisesRegex(RuntimeError, "invalid setup"):
+            await self.start()
+        self.assertEqual(self.hub.call_state, "idle")
+        self.assertIsNone(self.hub.provider)
+        self.assertIn({"type": "session", "active": False}, self.events())
+
+    async def test_stale_device_socket_cannot_update_status_or_log_replacement_disconnected(self):
+        replacement = websocket()
+        old = websocket()
+
+        async def receive_after_replacement():
+            self.hub.register_endpoint(replacement, "sticks3")
+            return {"text": json.dumps({"type": "status", "mic_active": False})}
+
+        old.receive.side_effect = receive_after_replacement
+        await server.ws_device(old, token="", id="sticks3")
+        self.assertIs(self.hub.active_endpoint.ws, replacement)
+        self.assertNotIn("mic_active", self.hub.active_endpoint.status)
+        self.hub.telemetry.on_endpoint_disconnect.assert_not_called()
 
 
 if __name__ == "__main__":

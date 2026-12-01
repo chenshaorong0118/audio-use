@@ -186,6 +186,10 @@ let nextPlayAt = 0;
 let nextCallerPlayAt = 0;
 let micStream = null;
 let micProc = null;
+let micSource = null;
+let micStarting = false;
+let providerSleeping = false;
+const playingSources = new Map();
 let lastAiEl = null;
 let lastCallerEl = null;
 
@@ -201,13 +205,14 @@ function addLog(cls, text) {
   div.className = "msg " + cls;
   div.textContent = text;
   box.appendChild(div);
+  while (box.childElementCount > 1000) box.firstChild.remove();
   box.scrollTop = box.scrollHeight;
   return div;
 }
 
 function updateEndpoints(endpoints, activeId) {
   const sel = document.getElementById("endpoint");
-  sel.innerHTML = "";
+  sel.replaceChildren();
   if (!endpoints || endpoints.length === 0) {
     const opt = document.createElement("option");
     opt.value = "";
@@ -257,12 +262,17 @@ function updateSessionBadge(active, label) {
 
 function updateCallState(state, trigger) {
   callState = state;
+  if (state !== "armed") providerSleeping = false;
+  if (state !== "live") {
+    stopPlayback(false);
+    lastAiEl = lastCallerEl = null;
+  }
   const badge = document.getElementById("b-gate");
   const armed = state === "armed";
   const live = state === "live";
   badge.className = armed ? "badge warn" : live ? "badge ok" : "badge";
   const mode = document.getElementById("gate-mode").value;
-  const waiting = mode === "auto_smart" ? "自动检测接通 · 过滤铃声中" :
+  const waiting = providerSleeping ? "待机休眠中 · 接通后自动重连" : mode === "auto_smart" ? "自动检测接通 · 过滤铃声中" :
     mode === "auto_mic" ? "等待硬件开麦" : "等待手动开麦 · 空格键";
   const detected = trigger === "auto_speech" ? "检测到对方语音" :
     trigger === "auto_ring_stop" ? "检测到铃声停止" : "已接通开麦";
@@ -273,8 +283,29 @@ function updateCallState(state, trigger) {
   document.getElementById("btn-arm-call").disabled = !live;
 }
 
+function stopPlayback(caller = null) {
+  for (const [source, isCaller] of playingSources) {
+    if (caller === null || caller === isCaller) {
+      try { source.stop(); } catch (_) {}
+      source.disconnect();
+      playingSources.delete(source);
+    }
+  }
+  if (caller !== true) nextPlayAt = 0;
+  if (caller !== false) nextCallerPlayAt = 0;
+}
+
+function sendControl(data) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  ws.send(JSON.stringify(data));
+  return true;
+}
+
 function playPcm16(buf, isCaller) {
-  if (!audioCtx) return;
+  if (!audioCtx || audioCtx.state === "suspended" || !buf.byteLength || buf.byteLength % 2) return;
+  const now = audioCtx.currentTime;
+  const queuedUntil = isCaller ? nextCallerPlayAt : nextPlayAt;
+  if (queuedUntil > now + 1.0) stopPlayback(isCaller);
   const view = new Int16Array(buf);
   const f32 = new Float32Array(view.length);
   for (let i = 0; i < view.length; i++) f32[i] = view[i] / 32768;
@@ -283,13 +314,14 @@ function playPcm16(buf, isCaller) {
   const src = audioCtx.createBufferSource();
   src.buffer = ab;
   src.connect(audioCtx.destination);
-  const now = audioCtx.currentTime;
+  playingSources.set(src, isCaller);
+  src.onended = () => { playingSources.delete(src); src.disconnect(); };
   if (isCaller) {
-    if (nextCallerPlayAt < now || nextCallerPlayAt > now + 0.35) nextCallerPlayAt = now + 0.04;
+    if (nextCallerPlayAt < now) nextCallerPlayAt = now + 0.04;
     src.start(nextCallerPlayAt);
     nextCallerPlayAt += ab.duration;
   } else {
-    if (nextPlayAt < now || nextPlayAt > now + 0.35) nextPlayAt = now + 0.04;
+    if (nextPlayAt < now) nextPlayAt = now + 0.04;
     src.start(nextPlayAt);
     nextPlayAt += ab.duration;
   }
@@ -302,10 +334,17 @@ function connectWs() {
   ws.onopen = () => {
     const b = document.getElementById("b-ws");
     b.className = "badge ok"; b.textContent = "网关: 已连接";
-    if (monitorOn) ws.send(JSON.stringify({ cmd: "monitor", enabled: true }));
+    if (monitorOn) sendControl({ cmd: "monitor", enabled: true });
   };
   ws.onclose = () => {
-    callState = "idle";
+    providerSleeping = false;
+    updateCallState("idle");
+    updateSessionBadge(false);
+    document.getElementById("btn-start").disabled = true;
+    updateDeviceBadge(null);
+    updateEndpoints([], null);
+    stopPlayback();
+    lastAiEl = lastCallerEl = null;
     const b = document.getElementById("b-ws");
     b.className = "badge warn"; b.textContent = "网关: 重连中...";
     document.getElementById("btn-answer-go").disabled = true;
@@ -319,12 +358,15 @@ function connectWs() {
       else if (u8[0] === 0x01 && audioCtx && monitorOn) playPcm16(ev.data.slice(1), true);
       return;
     }
-    const msg = JSON.parse(ev.data);
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch (_) { return; }
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
     if (msg.type === "init") {
       updateEndpoints(msg.endpoints, msg.active_id);
       updateDeviceBadge(msg.device);
       updateSessionBadge(msg.session_active);
       document.getElementById("gate-mode").value = msg.gate_mode || "auto_smart";
+      providerSleeping = msg.provider_sleeping === true;
       updateCallState(msg.call_state);
     } else if (msg.type === "devices") {
       updateEndpoints(msg.endpoints, msg.active_id);
@@ -332,13 +374,17 @@ function connectWs() {
     } else if (msg.type === "device") {
       updateDeviceBadge(msg.status);
     } else if (msg.type === "session") {
-      updateSessionBadge(msg.active, `${msg.provider}/${msg.model || ""}`);
+      updateSessionBadge(msg.active, `${msg.provider || ""}/${msg.model || ""}`);
+      if (!msg.active) updateCallState("idle");
     } else if (msg.type === "call_state") {
       updateCallState(msg.state, msg.trigger);
+    } else if (msg.type === "provider_sleep") {
+      providerSleeping = msg.sleeping === true;
+      updateCallState(callState);
     } else if (msg.type === "status") {
       addLog("sys", `[${nowTime()}] • ${msg.message}`);
     } else if (msg.type === "flush") {
-      nextPlayAt = 0;
+      stopPlayback(false);
       lastAiEl = null;
       addLog("sys", `[${nowTime()}] ⚡ 检测到插话/打断，已清空播放队列`);
     } else if (msg.type === "tool") {
@@ -372,7 +418,7 @@ function connectWs() {
 }
 
 function startSession() {
-  ws.send(JSON.stringify({
+  sendControl({
     cmd: "start",
     provider: document.getElementById("provider").value,
     model: document.getElementById("model").value.trim(),
@@ -382,10 +428,10 @@ function startSession() {
     wait_for_answer: document.getElementById("chk-wait-answer").checked,
     ai_speak_first: document.getElementById("chk-speak-first").checked,
     gate_mode: document.getElementById("gate-mode").value,
-  }));
+  });
 }
-function stopSession() { ws.send(JSON.stringify({ cmd: "stop" })); }
-function sendCallAnswered() { ws.send(JSON.stringify({ cmd: "call_answered" })); }
+function stopSession() { sendControl({ cmd: "stop" }); }
+function sendCallAnswered() { sendControl({ cmd: "call_answered" }); }
 document.addEventListener("keydown", (e) => {
   if (e.code === "Space" && callState === "armed" &&
       !["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(document.activeElement?.tagName)) {
@@ -393,14 +439,14 @@ document.addEventListener("keydown", (e) => {
     sendCallAnswered();
   }
 });
-function armCall() { ws.send(JSON.stringify({ cmd: "arm_call" })); }
+function armCall() { sendControl({ cmd: "arm_call" }); }
 function selectEndpoint() {
   const id = document.getElementById("endpoint").value;
-  if (id) ws.send(JSON.stringify({ cmd: "select_endpoint", id }));
+  if (id) sendControl({ cmd: "select_endpoint", id });
 }
-function sendTestTone() { ws.send(JSON.stringify({ cmd: "test_tone" })); }
-function sendInterrupt() { ws.send(JSON.stringify({ cmd: "interrupt" })); }
-function sendHook(action) { ws.send(JSON.stringify({ cmd: "hook", action })); }
+function sendTestTone() { sendControl({ cmd: "test_tone" }); }
+function sendInterrupt() { sendControl({ cmd: "interrupt" }); }
+function sendHook(action) { sendControl({ cmd: "hook", action }); }
 async function toggleMonitor() {
   const btn = document.getElementById("btn-mon");
   monitorOn = !monitorOn;
@@ -415,35 +461,48 @@ async function toggleMonitor() {
     btn.className = "danger";
     addLog("sys", `[${nowTime()}] 🔊 已开启电脑实时双边监听（同步播放对方 + AI 声音）`);
   } else {
+    stopPlayback();
     btn.textContent = "🔊 电脑实时监听（听对方+AI）";
     btn.className = "success";
     addLog("sys", `[${nowTime()}] 已关闭电脑实时监听`);
   }
   if (ws && ws.readyState === 1) {
-    ws.send(JSON.stringify({ cmd: "monitor", enabled: monitorOn }));
+    sendControl({ cmd: "monitor", enabled: monitorOn });
   }
 }
-function sendDtmf(digits) { ws.send(JSON.stringify({ cmd: "dtmf", digits })); }
+function sendDtmf(digits) { sendControl({ cmd: "dtmf", digits }); }
 function sendNudge() {
   const el = document.getElementById("nudge");
   if (!el.value.trim()) return;
-  ws.send(JSON.stringify({ cmd: "nudge", text: el.value.trim() }));
+  if (!sendControl({ cmd: "nudge", text: el.value.trim() })) return;
   el.value = "";
 }
 
 async function toggleBrowserMic() {
   const btn = document.getElementById("btn-mic");
+  if (micStarting) return;
   if (micStream) {
     micProc && micProc.disconnect();
+    micSource && micSource.disconnect();
+    if (micProc) micProc.onaudioprocess = null;
     micStream.getTracks().forEach(t => t.stop());
-    micStream = null; micProc = null;
+    micStream = null; micProc = null; micSource = null;
     btn.textContent = "浏览器麦克风试聊（免硬件调试）";
     addLog("sys", "已关闭浏览器麦克风调试");
     return;
   }
-  audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
-  micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
-  const src = audioCtx.createMediaStreamSource(micStream);
+  micStarting = true;
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+  } catch (err) {
+    if (micStream) micStream.getTracks().forEach(t => t.stop());
+    micStream = null;
+    addLog("sys", `麦克风开启失败: ${err.message}`);
+    return;
+  } finally { micStarting = false; }
+  const src = micSource = audioCtx.createMediaStreamSource(micStream);
   micProc = audioCtx.createScriptProcessor(1024, 1, 1);
   micProc.onaudioprocess = (e) => {
     if (!ws || ws.readyState !== 1) return;
@@ -505,7 +564,7 @@ const PROVIDER_CATALOG = {
 function populateProviderOptions(provider, preferredModel, preferredVoice) {
   const cat = PROVIDER_CATALOG[provider] || PROVIDER_CATALOG.gemini;
   const dl = document.getElementById("model-options");
-  dl.innerHTML = "";
+  dl.replaceChildren();
   for (const m of cat.models) {
     const opt = document.createElement("option");
     opt.value = m;
@@ -514,7 +573,7 @@ function populateProviderOptions(provider, preferredModel, preferredVoice) {
   document.getElementById("model").value = preferredModel || cat.models[0];
 
   const vsel = document.getElementById("voice");
-  vsel.innerHTML = "";
+  vsel.replaceChildren();
   let matched = false;
   for (const v of cat.voices) {
     const opt = document.createElement("option");

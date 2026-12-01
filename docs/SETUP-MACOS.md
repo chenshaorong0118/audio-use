@@ -14,7 +14,7 @@ cp .env.example .env
 open -e .env
 ```
 
-填写至少一个 API key。示例配置与网关默认一致：Gemini Live `gemini-3.8-live` / `Puck`；OpenAI Realtime **GA** `gpt-realtime-2.1` / `marin`。OpenAI 使用高 eagerness 的 `semantic_vad`，插话时发送 `response.cancel`。控制台可通过模型/音色下拉修改会话设置，并选择中文/英文语言锁定或自动语言。
+填写至少一个 API key。示例配置与网关默认一致：Gemini Live `gemini-3.8-live` / `Puck`；OpenAI Realtime **GA** `gpt-realtime-2.1` / `marin`。OpenAI 使用medium eagerness 的 `semantic_vad`，插话时发送 `response.cancel`。控制台可通过模型/音色下拉修改会话设置，并选择中文/英文语言锁定或自动语言。
 
 ```bash
 python -m unittest discover -s tests -v

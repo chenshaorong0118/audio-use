@@ -9,6 +9,8 @@ on:
 jobs:
   test-gateway:
     runs-on: ubuntu-latest
+    env:
+      AUDIO_USE_DISABLE_LOGS: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -18,11 +20,18 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up Node for browser regression tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Install gateway dependencies and run unit tests
         run: |
           pip install -r gateway/requirements.txt
           python -m unittest discover -s gateway/tests -v
-          python -m py_compile gateway/audio_dsp.py gateway/server.py gateway/desktop_audio_bridge.py gateway/providers/base.py gateway/providers/gemini_live.py gateway/providers/openai_realtime.py
+          python -m py_compile gateway/*.py gateway/providers/*.py
+          git diff --check
+          test -z "$(find gateway/logs -type f 2>/dev/null)"
 
   build-firmware:
     runs-on: ubuntu-latest

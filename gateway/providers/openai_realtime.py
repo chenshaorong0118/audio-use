@@ -26,6 +26,7 @@ class OpenAIRealtimeProvider(LiveProvider):
         self._ws: Optional[Any] = None
         self._rx_task: Optional[asyncio.Task[None]] = None
         self._running = False
+        self._ready = False
         self._response_active = False
         self._resampler_16_to_24 = StreamingResampler(16000, 24000)
         self._resampler_24_to_16 = StreamingResampler(24000, 16000)
@@ -47,7 +48,7 @@ class OpenAIRealtimeProvider(LiveProvider):
                         ),
                         "turn_detection": {
                             "type": "semantic_vad",
-                            "eagerness": "high",
+                            "eagerness": "medium",
                             "create_response": True,
                             "interrupt_response": True,
                         },
@@ -90,7 +91,15 @@ class OpenAIRealtimeProvider(LiveProvider):
     async def start(self) -> None:
         if not self.api_key:
             raise RuntimeError("OPENAI_API_KEY is not configured")
+        await self.stop()
         self._running = True
+        try:
+            await asyncio.wait_for(self._connect_once(), self.CONNECT_TIMEOUT)
+        except BaseException:
+            await self.stop()
+            raise
+
+    async def _connect_once(self) -> None:
         url = f"{OPENAI_REALTIME_URL}?model={self.cfg.model}"
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -101,14 +110,25 @@ class OpenAIRealtimeProvider(LiveProvider):
             additional_headers=headers,
             max_size=8 * 1024 * 1024,
             ping_interval=None,
+            open_timeout=self.CONNECT_TIMEOUT, close_timeout=2.0,
         )
+        self._response_active = False
         self._resampler_16_to_24.reset()
         self._resampler_24_to_16.reset()
         await self._ws.send(json.dumps(self._build_session_update()))
+        while True:
+            msg = json.loads(await self._ws.recv())
+            if msg.get("type") == "error":
+                raise RuntimeError(f"OpenAI setup error: {msg.get('error')}")
+            if msg.get("type") == "session.updated":
+                break
+        self._ready = True
+        await self.cbs.on_status(f"OpenAI Realtime ready ({self.cfg.model})")
         self._rx_task = asyncio.create_task(self._recv_loop())
 
     async def _recv_loop(self) -> None:
         assert self._ws is not None
+        reason = "remote connection closed"
         try:
             async for raw in self._ws:
                 if not self._running:
@@ -148,13 +168,23 @@ class OpenAIRealtimeProvider(LiveProvider):
                     await self._handle_tool_call(msg)
                 elif etype == "error":
                     err = msg.get("error", {})
-                    await self.cbs.on_status(f"OpenAI error: {err.get('message', err)}")
+                    # An invalid cancel can race with response.done; it does
+                    # not invalidate the session. Other API errors are fatal.
+                    if err.get("code") != "response_cancel_not_active":
+                        raise RuntimeError(f"OpenAI error: {err.get('message', err)}")
 
         except asyncio.CancelledError:
-            return
+            self._running = False
+            raise
         except Exception as exc:
-            logger.exception("OpenAI Realtime receive error")
-            await self.cbs.on_status(f"OpenAI Realtime disconnected: {exc}")
+            reason = str(exc).replace(self.api_key, "[redacted]")
+            logger.warning("OpenAI Realtime receive error: %s", reason)
+        finally:
+            if self._running:
+                self._running = False
+                if reason == "remote connection closed":
+                    reason = f"remote connection closed: {self._ws.close_code} {self._ws.close_reason}"
+                await self.cbs.on_disconnect(reason)
 
     async def _handle_tool_call(self, msg: Dict[str, Any]) -> None:
         if not self._ws:
@@ -163,87 +193,68 @@ class OpenAIRealtimeProvider(LiveProvider):
         name = msg.get("name", "")
         try:
             args = json.loads(msg.get("arguments") or "{}")
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, TypeError):
+            args = {}
+        if not isinstance(args, dict):
             args = {}
         result_text = await self.cbs.on_tool_call(name, args)
 
-        await self._ws.send(
-            json.dumps(
-                {
-                    "type": "conversation.item.create",
-                    "item": {
-                        "type": "function_call_output",
-                        "call_id": call_id,
-                        "output": result_text,
-                    },
-                }
-            )
-        )
-        await self._ws.send(json.dumps({"type": "response.create"}))
+        if await self._send_json({
+            "type": "conversation.item.create",
+            "item": {
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": result_text,
+            },
+        }):
+            await self._send_json({"type": "response.create"})
 
     async def send_audio_16k(self, pcm16: bytes) -> None:
-        if not self._ws or not self._running or not pcm16:
+        if not self._ws or not self._running or not self._ready or not pcm16:
             return
         pcm24 = self._resampler_16_to_24.process(pcm16)
         if not pcm24:
             return
-        try:
-            await self._ws.send(
-                json.dumps(
-                    {
-                        "type": "input_audio_buffer.append",
-                        "audio": base64.b64encode(pcm24).decode("ascii"),
-                    }
-                )
-            )
-        except Exception:
-            pass
+        await self._send_json({
+            "type": "input_audio_buffer.append",
+            "audio": base64.b64encode(pcm24).decode("ascii"),
+        })
 
     async def cancel_response(self) -> None:
         if not self._ws or not self._running or not self._response_active:
             return
         self._response_active = False
-        try:
-            await self._ws.send(json.dumps({"type": "response.cancel"}))
-        except Exception:
-            pass
+        await self._send_json({"type": "response.cancel"})
 
     async def send_text_nudge(self, text: str) -> None:
-        if not self._ws or not self._running or not text.strip():
+        if not self._ws or not self._running or not self._ready or not text.strip():
             return
         if self._response_active:
             await self.cancel_response()
-        await self._ws.send(
-            json.dumps(
-                {
-                    "type": "conversation.item.create",
-                    "item": {
-                        "type": "message",
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "input_text",
-                                "text": f"[Whisper instruction from owner, speak naturally to the caller]: {text}",
-                            }
-                        ],
-                    },
-                }
-            )
-        )
-        await self._ws.send(json.dumps({"type": "response.create"}))
+        if await self._send_json({
+            "type": "conversation.item.create",
+            "item": {
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": f"[Whisper instruction from owner, speak naturally to the caller]: {text}",
+                }],
+            },
+        }):
+            await self._send_json({"type": "response.create"})
 
     async def stop(self) -> None:
         self._running = False
-        if self._rx_task:
-            self._rx_task.cancel()
-            try:
-                await self._rx_task
-            except asyncio.CancelledError:
-                pass
-            self._rx_task = None
+        self._ready = False
+        self._response_active = False
+        task, self._rx_task = self._rx_task, None
+        if task and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if self._ws:
             try:
-                await self._ws.close()
+                await asyncio.wait_for(self._ws.close(), 3.0)
             except Exception:
                 pass
             self._ws = None

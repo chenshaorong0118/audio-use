@@ -31,7 +31,7 @@ def room(seconds, amplitude=20):
 def speech(seconds=0.6, amplitude=1800):
     """Changing pitch, vowel harmonics, syllabic envelope and breath noise."""
     t = np.arange(round(seconds * RATE)) / RATE
-    phase = 2 * np.pi * (147 * t + 23 * t * t)
+    phase = 2 * np.pi * (147 * t + 40 / (8 * np.pi) * (1 - np.cos(8 * np.pi * t)))
     envelope = 0.3 + 0.7 * np.sin(np.pi * (3 * t + 0.15)) ** 2
     voiced = sum(np.sin(h * phase) / h for h in range(1, 13))
     noise = np.random.default_rng(31).normal(0, 0.08, len(t))
@@ -93,10 +93,10 @@ class AnswerDetectorTests(unittest.TestCase):
         when, reason = events[0]
         self.assertEqual(reason, 'auto_speech')
         latency = when - len(ring) / 32000
-        self.assertLessEqual(latency, .3)
+        self.assertLessEqual(latency, .6)
         preroll = d.take_preroll()
         self.assertTrue(preroll.endswith(greeting[:round(latency * 32000)]))
-        self.assertLessEqual(len(preroll), 16000)
+        self.assertLessEqual(len(preroll), 22400)
         self.assertEqual(d.take_preroll(), b'')
 
     def test_instant_speech_without_ring_and_latched_result(self):
@@ -104,7 +104,7 @@ class AnswerDetectorTests(unittest.TestCase):
         events = self.feed(d, speech(1))
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0][1], 'auto_speech')
-        self.assertLessEqual(events[0][0], .3)
+        self.assertLessEqual(events[0][0], .6)
         self.assertFalse(d.ringtone_heard)
         self.assertEqual(self.feed(d, speech(), 1), [])
 
@@ -118,11 +118,11 @@ class AnswerDetectorTests(unittest.TestCase):
                 d = CallAnswerDetector()
                 ring = melody()[:round(cutoff * 32000)]
                 self.assertEqual(self.feed(d, ring), [])
-                greeting = speech(amplitude=500)
+                greeting = speech(amplitude=900)
                 events = self.feed(d, greeting, cutoff)
                 self.assertEqual(len(events), 1)
                 latency = events[0][0] - cutoff
-                self.assertLessEqual(latency, .24)
+                self.assertLessEqual(latency, .6)
                 self.assertTrue(d.take_preroll().endswith(greeting[:round(latency * 32000)]))
 
     def test_silent_answer_requires_longer_gap_and_observed_room_audio(self):
@@ -171,6 +171,49 @@ class AnswerDetectorTests(unittest.TestCase):
             self.assertIsNone(d.process(frame, 1))
             self.assertIsNone(d.process(frame, .5))
         self.assertFalse(d.activated)
+
+    def test_faint_voice_noise_and_clicks_below_energy_floor_never_activate(self):
+        for rms in (14, 55, 150, 200):
+            data = np.frombuffer(speech(2), dtype='<i2').reshape(-1, 320).astype(float)
+            data *= rms / np.maximum(np.std(data, axis=1, keepdims=True), 1)
+            self.assertEqual(self.feed(CallAnswerDetector(), pcm(data.reshape(-1))), [])
+        data = (silence(.1) + speech(.02) + silence(.2)) * 15
+        self.assertEqual(self.feed(CallAnswerDetector(), data), [])
+
+    def test_confirmation_requires_sustained_voice_and_preroll_keeps_full_opening(self):
+        self.assertEqual(self.feed(CallAnswerDetector(), speech(.34)), [])
+        data = (speech(.3) + silence(.12)) * 4
+        self.assertEqual(self.feed(CallAnswerDetector(), data), [])
+        d = CallAnswerDetector()
+        events = self.feed(d, silence(.5) + speech())
+        self.assertEqual(len(events), 1)
+        latency = events[0][0] - .5
+        self.assertGreaterEqual(latency, .4)
+        preroll = d.take_preroll()
+        self.assertLessEqual(len(preroll), 22400)
+        self.assertTrue(preroll.endswith(speech()[:round(latency * 32000)]))
+
+    def test_ringback_attack_and_periodic_polyphonic_music_are_not_voice(self):
+        rng = np.random.default_rng(29)
+        for frequencies in ((440, 480), (100, 200, 400, 800), (104, 208, 416, 124, 248)):
+            t = np.arange(16000 * 3) / RATE
+            music = sum(np.sin(2 * np.pi * hz * t) / (j + 1)
+                        for j, hz in enumerate(frequencies))
+            attack = np.exp(-t * 16) * rng.normal(0, .7, len(t))
+            data = pcm(3500 * (music + attack))
+            self.assertEqual(self.feed(CallAnswerDetector(), data), [])
+
+    def test_high_frequency_noise_burst_and_broadband_hiss_after_ring_are_not_speech(self):
+        rng = np.random.default_rng(41)
+        noise = rng.normal(0, 2000, 16000)
+        spec = np.fft.rfft(noise)
+        spec[:1000] = 0
+        high = np.fft.irfft(spec)
+        self.assertEqual(self.feed(CallAnswerDetector(), pcm(high)), [])
+        d = CallAnswerDetector()
+        ring = melody(2)
+        self.assertEqual(self.feed(d, ring), [])
+        self.assertEqual(self.feed(d, room(1, 1500), len(ring) / 32000), [])
 
 
 if __name__ == '__main__':

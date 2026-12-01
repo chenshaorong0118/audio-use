@@ -29,6 +29,7 @@ class GeminiLiveProvider(LiveProvider):
         self._ws: Optional[Any] = None
         self._rx_task: Optional[asyncio.Task[None]] = None
         self._running = False
+        self._ready = False
         self._resampler_24_to_16 = StreamingResampler(24000, 16000)
         self._resumption_handle: Optional[str] = None
 
@@ -51,6 +52,14 @@ class GeminiLiveProvider(LiveProvider):
             },
             "systemInstruction": {
                 "parts": [{"text": self.cfg.system_prompt}],
+            },
+            "realtimeInputConfig": {
+                "automaticActivityDetection": {
+                    "startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
+                    "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                    "prefixPaddingMs": 200,
+                    "silenceDurationMs": 700,
+                },
             },
             "inputAudioTranscription": {},
             "outputAudioTranscription": {},
@@ -94,21 +103,44 @@ class GeminiLiveProvider(LiveProvider):
     async def start(self) -> None:
         if not self.api_key:
             raise RuntimeError("GEMINI_API_KEY is not configured")
+        await self.stop()
+        # A dormant session may no longer have a valid resumption handle.
+        self._resumption_handle = None
+        self._ready = False
         self._running = True
-        await self._connect_once()
+        try:
+            await asyncio.wait_for(self._connect_once(), self.CONNECT_TIMEOUT)
+        except BaseException:
+            await self.stop()
+            raise
 
     async def _connect_once(self) -> None:
         url = f"{GEMINI_WS_ENDPOINT}?key={self.api_key}"
         await self.cbs.on_status(f"Connecting Gemini Live ({self.cfg.model})...")
         self._ws = await websockets.connect(
-            url, max_size=8 * 1024 * 1024, ping_interval=None
+            url, max_size=8 * 1024 * 1024, ping_interval=None,
+            open_timeout=self.CONNECT_TIMEOUT, close_timeout=2.0
         )
         self._resampler_24_to_16.reset()
         await self._ws.send(json.dumps(self._build_setup_msg()))
+        # Gemini rejects realtimeInput/clientContent before setupComplete.
+        # Await the handshake here so activation can safely send its preroll.
+        async def wait_for_setup() -> None:
+            while True:
+                msg = json.loads(await self._ws.recv())
+                if "error" in msg:
+                    raise RuntimeError(f"Gemini setup error: {msg['error']}")
+                if "setupComplete" in msg:
+                    return
+
+        await wait_for_setup()
+        self._ready = True
+        await self.cbs.on_status(f"Gemini Live ready ({self.cfg.model})")
         self._rx_task = asyncio.create_task(self._recv_loop())
 
     async def _recv_loop(self) -> None:
         assert self._ws is not None
+        reason = "remote connection closed"
         try:
             async for raw in self._ws:
                 if not self._running:
@@ -117,6 +149,8 @@ class GeminiLiveProvider(LiveProvider):
                     raw = raw.decode("utf-8", errors="ignore")
                 msg = json.loads(raw)
 
+                if "error" in msg:
+                    raise RuntimeError(f"Gemini error: {msg['error']}")
                 if "setupComplete" in msg:
                     await self.cbs.on_status(f"Gemini Live ready ({self.cfg.model})")
                     continue
@@ -169,10 +203,17 @@ class GeminiLiveProvider(LiveProvider):
                     await self.cbs.on_transcript("ai", "", True)
 
         except asyncio.CancelledError:
-            return
+            self._running = False
+            raise
         except Exception as exc:
-            logger.exception("Gemini Live receive error")
-            await self.cbs.on_status(f"Gemini Live disconnected: {exc}")
+            reason = str(exc).replace(self.api_key, "[redacted]")
+            logger.warning("Gemini Live receive error: %s", reason)
+        finally:
+            if self._running:
+                self._running = False
+                if reason == "remote connection closed":
+                    reason = f"remote connection closed: {self._ws.close_code} {self._ws.close_reason}"
+                await self.cbs.on_disconnect(reason)
 
     async def _handle_tool_calls(self, tool_call: Dict[str, Any]) -> None:
         if not self._ws:
@@ -182,6 +223,8 @@ class GeminiLiveProvider(LiveProvider):
             call_id = fc.get("id", "")
             name = fc.get("name", "")
             args = fc.get("args") or {}
+            if not isinstance(args, dict):
+                args = {}
             result_text = await self.cbs.on_tool_call(name, args)
             responses.append(
                 {
@@ -191,10 +234,10 @@ class GeminiLiveProvider(LiveProvider):
                 }
             )
         if responses:
-            await self._ws.send(json.dumps({"toolResponse": {"functionResponses": responses}}))
+            await self._send_json({"toolResponse": {"functionResponses": responses}})
 
     async def send_audio_16k(self, pcm16: bytes) -> None:
-        if not self._ws or not self._running or not pcm16:
+        if not self._ws or not self._running or not self._ready or not pcm16:
             return
         payload = {
             "realtimeInput": {
@@ -204,13 +247,10 @@ class GeminiLiveProvider(LiveProvider):
                 }
             }
         }
-        try:
-            await self._ws.send(json.dumps(payload))
-        except Exception:
-            pass
+        await self._send_json(payload)
 
     async def send_text_nudge(self, text: str) -> None:
-        if not self._ws or not self._running or not text.strip():
+        if not self._ws or not self._running or not self._ready or not text.strip():
             return
         payload = {
             "clientContent": {
@@ -227,20 +267,18 @@ class GeminiLiveProvider(LiveProvider):
                 "turnComplete": True,
             }
         }
-        await self._ws.send(json.dumps(payload))
+        await self._send_json(payload)
 
     async def stop(self) -> None:
         self._running = False
-        if self._rx_task:
-            self._rx_task.cancel()
-            try:
-                await self._rx_task
-            except asyncio.CancelledError:
-                pass
-            self._rx_task = None
+        self._ready = False
+        task, self._rx_task = self._rx_task, None
+        if task and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if self._ws:
             try:
-                await self._ws.close()
+                await asyncio.wait_for(self._ws.close(), 3.0)
             except Exception:
                 pass
             self._ws = None

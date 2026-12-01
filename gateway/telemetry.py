@@ -24,16 +24,19 @@ logger = logging.getLogger("audiouse.metrics")
 
 
 class CallTelemetry:
-    def __init__(self, logs_dir: Path) -> None:
+    def __init__(self, logs_dir: Path, *, enabled: Optional[bool] = None) -> None:
         self.logs_dir = logs_dir
-        self.logs_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.enabled = enabled is not False and os.getenv("AUDIO_USE_DISABLE_LOGS", "0") != "1"
+        if self.enabled:
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         self.run_id = stamp
         self.jsonl_path = self.logs_dir / f"call-{stamp}.jsonl"
-        self.save_wav = os.getenv("AUDIO_DEBUG_WAV", "1").strip().lower() not in ("0", "false", "no")
+        self.save_wav = self.enabled and os.getenv("AUDIO_DEBUG_WAV", "1").strip().lower() not in ("0", "false", "no")
 
         self._uplink_wav: Optional[wave.Wave_write] = None
         self._downlink_wav: Optional[wave.Wave_write] = None
+        self._closed = False
 
         # Per-window (5s) counters
         self._win_start = time.monotonic()
@@ -70,6 +73,8 @@ class CallTelemetry:
         self._write_event("gateway_start", {"run_id": self.run_id, "save_wav": self.save_wav})
 
     def _write_event(self, event: str, data: Dict[str, Any]) -> None:
+        if not self.enabled:
+            return
         rec = {
             "ts": round(time.time(), 3),
             "iso": datetime.now().isoformat(timespec="milliseconds"),
@@ -85,6 +90,7 @@ class CallTelemetry:
     def _open_wav(self, suffix: str) -> Optional[wave.Wave_write]:
         if not self.save_wav:
             return None
+        wf = None
         try:
             wf = wave.open(str(self.logs_dir / f"call-{self.run_id}_{suffix}.wav"), "wb")
             wf.setnchannels(1)
@@ -92,7 +98,26 @@ class CallTelemetry:
             wf.setframerate(16000)
             return wf
         except Exception:
+            if wf is not None:
+                try:
+                    wf.close()
+                except Exception:
+                    pass
             return None
+
+    def close(self) -> None:
+        """Finalize headers and prevent late callbacks reopening recordings.
+
+        JSONL writes use a context manager per event, so no JSONL handle stays
+        open between events. Force out the final partial metrics window.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self.maybe_flush_window(None, 0, force=True)
+        self.close_wavs()
+        self.save_wav = False
+        self.enabled = False
 
     def close_wavs(self) -> None:
         for attr in ("_uplink_wav", "_downlink_wav"):
@@ -142,6 +167,9 @@ class CallTelemetry:
             item["last_hb"].get("underruns"),
         )
         self._write_event("endpoint_disconnect", item)
+        for records in (self._ep_connect_ts, self._ep_last_underruns,
+                        self._ep_last_hb, self._ep_total_rx, self._ep_total_tx):
+            records.pop(ep_id, None)
 
     def on_heartbeat(self, ep_id: str, status: Dict[str, Any]) -> None:
         prev_u = self._ep_last_underruns.get(ep_id)
@@ -226,11 +254,12 @@ class CallTelemetry:
         if text:
             self._write_event("transcript", {"role": role, "text": text, "final": is_final})
 
-    def maybe_flush_window(self, active_ep_id: Optional[str], queue_bytes: int) -> Optional[Dict[str, Any]]:
+    def maybe_flush_window(self, active_ep_id: Optional[str], queue_bytes: int, *, force: bool = False) -> Optional[Dict[str, Any]]:
         now = time.monotonic()
         dt = now - self._win_start
-        if dt < 5.0:
+        if dt < 5.0 and not force:
             return None
+        dt = max(dt, 1e-6)
 
         has_activity = (
             self._rx_frames > 0

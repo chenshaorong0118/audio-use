@@ -25,6 +25,7 @@ import json
 import sys
 import threading
 from typing import Deque, Optional
+from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl
 
 try:
     import numpy as np
@@ -43,6 +44,25 @@ WS_FRAME_DOWNLINK_AI = 0x02
 SAMPLE_RATE = 16000
 BLOCK_SAMPLES = 320  # 20 ms at 16 kHz
 BLOCK_BYTES = BLOCK_SAMPLES * 2
+
+
+def enqueue_audio(queue: asyncio.Queue[bytes], pcm: bytes) -> None:
+    """Runs on the event loop, where QueueFull must be handled."""
+    if queue.full():
+        queue.get_nowait()
+    queue.put_nowait(pcm)
+
+
+async def run_tasks(*coroutines) -> None:
+    tasks = [asyncio.create_task(coro) for coro in coroutines]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            await task
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def list_devices() -> None:
@@ -69,14 +89,13 @@ async def run_bridge(
     in_dev: Optional[int],
     out_dev: Optional[int],
 ) -> None:
-    params = []
+    parts = urlsplit(url)
+    params = dict(parse_qsl(parts.query))
     if endpoint_id:
-        params.append(f"id={endpoint_id}")
+        params["id"] = endpoint_id
     if token:
-        params.append(f"token={token}")
-    if params:
-        sep = "&" if "?" in url else "?"
-        url = f"{url}{sep}{'&'.join(params)}"
+        params["token"] = token
+    url = urlunsplit(parts._replace(query=urlencode(params)))
 
     loop = asyncio.get_running_loop()
     tx_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=100)
@@ -90,7 +109,7 @@ async def run_bridge(
         pcm = mono.astype(np.int16, copy=False).tobytes()
         stats["rms"] = int(np.sqrt(np.mean(mono.astype(np.float32) ** 2)))
         try:
-            loop.call_soon_threadsafe(tx_queue.put_nowait, pcm)
+            loop.call_soon_threadsafe(enqueue_audio, tx_queue, pcm)
         except Exception:
             pass
 
@@ -131,7 +150,11 @@ async def run_bridge(
     with in_stream, out_stream:
         while True:
             try:
-                print(f"Connecting to gateway: {url}")
+                print("Connecting to gateway...")
+                while not tx_queue.empty():
+                    tx_queue.get_nowait()
+                with play_lock:
+                    play_queue.clear()
                 async with websockets.connect(url, max_size=2 * 1024 * 1024) as ws:
                     print("Desktop audio bridge connected to CallStick Gateway!")
 
@@ -165,23 +188,18 @@ async def run_bridge(
                                         play_queue.append(msg[1:])
                             else:
                                 data = json.loads(msg)
-                                if data.get("type") == "flush":
+                                if isinstance(data, dict) and data.get("type") == "flush":
                                     with play_lock:
                                         play_queue.clear()
 
-                    tasks = [
-                        asyncio.create_task(sender()),
-                        asyncio.create_task(heartbeat()),
-                        asyncio.create_task(receiver()),
-                    ]
-                    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
-                    for t in pending:
-                        t.cancel()
-                    for t in done:
-                        if t.exception():
-                            raise t.exception()
+                    try:
+                        await run_tasks(sender(), heartbeat(), receiver())
+                    finally:
+                        with play_lock:
+                            play_queue.clear()
+
             except Exception as exc:
-                print(f"Bridge disconnected ({exc}), reconnecting in 2s...")
+                print(f"Bridge disconnected ({type(exc).__name__}), reconnecting in 2s...")
                 await asyncio.sleep(2)
 
 

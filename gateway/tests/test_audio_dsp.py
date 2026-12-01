@@ -57,6 +57,57 @@ class AudioDspTests(unittest.TestCase):
         self.assertGreater(pcm16_rms(out), pcm16_rms(quiet) * 2.0)
         self.assertLessEqual(pcm16_rms(out), 3600)
 
+    def test_echo_guard_freezes_gain_attenuates_echo_and_passes_loud_speech_unchanged(self):
+        agc = UplinkAGC()
+        agc._gain = 3.5
+        for rms in (14, 200, 419, 420, 480, 549, 550, 1200):
+            frame = array("h", [rms, -rms] * 160).tobytes()
+            output = agc.process(frame, ai_playing=True)
+            self.assertEqual(agc._gain, 3.5)
+            if rms >= 550:
+                self.assertEqual(output, frame)
+            elif rms < 420:
+                self.assertLessEqual(pcm16_rms(output), rms * .05 + 1)
+            else:
+                self.assertLessEqual(pcm16_rms(output), rms)
+        self.assertEqual(agc.process(b"", ai_playing=True), b"")
+
+class DspBoundaryTests(unittest.TestCase):
+    def test_empty_odd_and_tiny_pcm_are_aligned_and_finite(self):
+        for raw in (b'', b'\xff', b'\xff\x7f', b'\x00\x80\xff'):
+            self.assertGreaterEqual(pcm16_rms(raw), 0)
+            for echo in (True, False):
+                output = UplinkAGC().process(raw, ai_playing=echo)
+                self.assertEqual(len(output) % 2, 0)
+            for rates in ((16000,16000), (16000,24000), (24000,16000)):
+                r = StreamingResampler(*rates)
+                for _ in range(8):
+                    output = r.process(raw)
+                    self.assertEqual(len(output) % 2, 0)
+                    self.assertTrue(math.isfinite(r._pos))
+
+    def test_invalid_numeric_configuration_rejected(self):
+        from audio_dsp import CallAnswerDetector
+        for value in (0, -1, float('nan'), float('inf')):
+            with self.assertRaises(ValueError): StreamingResampler(value, 16000)
+            with self.assertRaises(ValueError): UplinkAGC(target_rms=value)
+            with self.assertRaises(ValueError): CallAnswerDetector(speech_rms=value)
+            with self.assertRaises(ValueError): generate_dtmf('1', sample_rate=value)
+        for args in ({'amplitude':2}, {'amplitude':float('nan')}, {'tone_ms':-1}, {'pause_ms':-1}):
+            with self.assertRaises(ValueError): generate_dtmf('1', **args)
+        with self.assertRaises(ValueError): generate_dtmf('1' * 65)
+        with self.assertRaises(ValueError): UplinkAGC(max_gain=.5)
+
+    def test_extreme_pcm_saturates_without_wrapping(self):
+        agc = UplinkAGC()
+        agc._gain = 4
+        raw = array('h', [-32768,32767] * 160).tobytes()
+        samples = array('h', agc.process(raw))
+        self.assertTrue(all(-32768 <= value <= 32767 for value in samples))
+        self.assertLess(samples[0], 0)
+        self.assertGreater(samples[1], 0)
+        self.assertTrue(generate_dtmf('D#', amplitude=1, tone_ms=1, pause_ms=0))
+
 
 if __name__ == "__main__":
     unittest.main()

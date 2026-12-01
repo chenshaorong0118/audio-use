@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import asyncio
+import json
+from websockets.exceptions import ConnectionClosed
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict
 
@@ -21,13 +24,28 @@ class LiveCallbacks:
     on_transcript: Callable[[str, str, bool], Awaitable[None]]  # role, text, is_final
     on_tool_call: Callable[[str, Dict[str, Any]], Awaitable[str]]
     on_status: Callable[[str], Awaitable[None]]
+    on_disconnect: Callable[[str], Awaitable[None]]
 
 
 class LiveProvider(ABC):
+    CONNECT_TIMEOUT = 15.0
+    SEND_TIMEOUT = 5.0
+
     def __init__(self, api_key: str, cfg: SessionConfig, cbs: LiveCallbacks) -> None:
         self.api_key = api_key
         self.cfg = cfg
         self.cbs = cbs
+
+    async def _send_json(self, payload: Dict[str, Any]) -> bool:
+        """A socket can close between the running check and the actual send."""
+        ws = self._ws
+        if ws is None or not self._running:
+            return False
+        try:
+            await asyncio.wait_for(ws.send(json.dumps(payload)), self.SEND_TIMEOUT)
+            return True
+        except (ConnectionClosed, OSError, asyncio.TimeoutError):
+            return False
 
     @abstractmethod
     async def start(self) -> None:

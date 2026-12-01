@@ -97,9 +97,9 @@ def main() -> None:
         rssis = [w["esp_rssi"] for w in windows if isinstance(w.get("esp_rssi"), int)]
         print("\n-- Link Quality Summary --")
         if rx_fps:
-            print(f"  Uplink   fps: avg={sum(rx_fps)/len(rx_fps):.1f} min={min(rx_fps):.1f} | max Wi-Fi gap={max(gaps):.1f}ms")
+            print(f"  Uplink   fps: avg={sum(rx_fps)/len(rx_fps):.1f} min={min(rx_fps):.1f} | max Wi-Fi gap={max(gaps, default=0.0):.1f}ms")
         if tx_fps:
-            print(f"  Downlink fps: avg={sum(tx_fps)/len(tx_fps):.1f} | max TCP send={max(sends):.2f}ms | max pacer queue={max(qs):.0f}ms")
+            print(f"  Downlink fps: avg={sum(tx_fps)/len(tx_fps):.1f} | max TCP send={max(sends, default=0.0):.2f}ms | max pacer queue={max(qs):.0f}ms")
         if rssis:
             print(f"  ESP32   RSSI: min={min(rssis)} dBm avg={sum(rssis)/len(rssis):.1f} dBm")
         print(f"  Total tx_fail: {sum(w['tx_fail'] for w in windows)}")

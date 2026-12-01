@@ -32,6 +32,8 @@ USB 可以为 16 或 48 kHz；**内部和网络音频始终为 16 kHz、PCM16 si
 - 打断时，网关清空待发队列，向设备发送 **`type=0x02, flags=0x01` 的 8 B 无音频 UDP 报文**，约 **5 ms** 后重复发送一次，同时通过 WebSocket 发送 JSON flush；新音频等待第二个 UDP flush 发出后再发送。固件收到 UDP flush 标志后清空播放缓冲并重置接收序号跟踪，再处理可能携带的音频。
 - 网关采用基于事件循环单调时钟的 **20 ms 下行节拍器**，在 ESP32 **256 KB PSRAM 环形缓冲**中维持估算约 **650 ms 目标提前量**，启动及停顿后以 **3 ms 间隔**补帧。尾部不足 640 B 的音频在 **60 ms 无新音频**后补零成帧发出。无需修改固件；固件桥接预缓冲默认仍为 140 ms，目标提前量不构成固定端到端延迟保证。
 
+网关仅接收已连接设备 WebSocket 同源 IP 的合法 HELLO/640 B 上行报文，断开设备后移除 UDP 映射；这不是 UDP 身份认证。
+
 示例：uplink，flags=0，seq=1，随后为 640 B PCM16：
 
 ```text
@@ -88,10 +90,12 @@ USB 可以为 16 或 48 kHz；**内部和网络音频始终为 16 kHz、PCM16 si
 ```
 
 - `wait_for_answer`：默认 `true`，预连接提供方并进入 `armed`，阻止铃声音频进入 AI，也阻止 AI 下行；Mac 实时监听仍可听到对方及铃声。设 `false` 则直接进入 `live`。
-- `gate_mode`：默认 `auto_smart`，过滤微信/蜂窝呼出铃声，约 **180 ms 语音证据**后自动开麦，并先送入最多 **500 ms 非铃声语音预卷**，保留首句“喂？”。铃声停止也可触发，但需近期环境音证据；纯数字静音或断包不算接听。`manual` 仅手动开麦；`auto_mic` 适合来电，在活动端点心跳 `mic_active` 从 `false` 变为 `true` 时开麦，不适合靠呼出时的 USB 麦克风状态判断接听。音频检测是启发式判断，不是电话接通信令。
-- `ai_speak_first`：默认 `false`；设 `true` 则进入 `live` 后给 AI 发送主动开场提词。
+- `gate_mode`：默认 `auto_smart`，过滤微信/蜂窝呼出铃声，至少 **400 ms 变化语音证据**后自动开麦，并先送入最多 **700 ms 连续音频预卷**，保留首句“喂？”。铃声停止也可触发，但需近期环境音证据；纯数字静音或断包不算接听。`manual` 仅手动开麦；`auto_mic` 适合来电，在活动端点心跳 `mic_active` 从 `false` 变为 `true` 时开麦，不适合靠呼出时的 USB 麦克风状态判断接听。音频检测是启发式判断，不是电话接通信令。
+- `ai_speak_first`：默认 `false`；设 `true` 则手动、硬件开麦或铃声停止触发 `live` 时给 AI 发送主动开场提词；`auto_speech` 不发提词，避免打断首句。
 - `{"cmd":"call_answered"}`：手动将 `armed` 切为 `live`，对应空格键 / 一键 📞 已接听、AI 开麦，可覆盖自动检测；此命令仅打开 AI 门控，不发送 HID 接听。
 - `{"cmd":"arm_call"}`：保留 AI 会话，取消当前回复、清空音频及检测历史，回到 `armed` 等待下一通。
+
+硬件 `mic_active=false` 阻止自动开麦；先观察到活动后，`mic_active=false` 且 `spk_active=false` 的完整心跳持续 4 秒，网关自动 `arm_call`。部分心跳不能证明连续空闲。待机时 1008/不活动断连保留 `armed`，发送 `{"type":"provider_sleep","sleeping":true}` 及“待机休眠中，接通后自动重连”；接听时先完成提供方重连再释放音频。其他意外断连结束会话。
 
 ### 网关 → UI：门控状态
 
@@ -99,7 +103,7 @@ USB 可以为 16 或 48 kHz；**内部和网络音频始终为 16 kHz、PCM16 si
 {"type":"call_state","state":"live","trigger":"auto_speech"}
 ```
 
-`state` 为 `idle`（无会话）、`armed`（等待接听、AI 静音）或 `live`（AI 双向音频已开启）；可选 `trigger` 为 `manual`、`mic_active`、`auto_speech` 或 `auto_ring_stop`。初始 `init` 消息也包含 `call_state` 与 `gate_mode`，供重连同步；状态代表网关门控，不证明远端电话已接通。
+`state` 为 `idle`（无会话）、`armed`（等待接听、AI 静音）或 `live`（AI 双向音频已开启）；可选 `trigger` 为 `manual`、`mic_active`、`auto_speech` 或 `auto_ring_stop`。初始 `init` 消息也包含 `call_state`、`gate_mode` 与 `provider_sleeping`，供重连同步；状态代表网关门控，不证明远端电话已接通。
 
 ## 4. 电脑虚拟声卡 WebSocket 音频回退
 
@@ -133,9 +137,10 @@ CI（`.github/workflows/build.yml`，ESP-IDF v5.4）配置五种构建：
 ## 6. 网关处理与诊断
 
 - Gemini Live 默认 `gemini-3.8-live`（16 kHz 入 / 24 kHz 出）；OpenAI Realtime **GA** 默认 `gpt-realtime-2.1`、`marin`（24 kHz 双向），由网关流式重采样。
-- OpenAI 使用高 eagerness `semantic_vad`，插话时显式 `response.cancel` 并 flush。
-- `UplinkAGC` 对上行做噪声门及有限增益；控制台提供模型/音色下拉、中文/英文语言锁定或自动语言、多端点切换、实时 Mac 双通道监听、文字提词及 DTMF。
-- 结构化 JSONL 遥测、可选双路 16 kHz WAV 位于 `gateway/logs/`，`/api/metrics` 提供当前指标。**WAV 默认开启**，`AUDIO_DEBUG_WAV=0` 可禁用，JSONL 仍写入。
+- OpenAI 使用medium eagerness `semantic_vad`，插话时显式 `response.cancel` 并 flush。
+- 提供方连接及设置确认总计最多等待 15 秒，失败或取消会清理 socket；下行队列最多 30 秒，溢出丢弃新增音频。非法 JSON、非对象消息、错误类型及未知命令不会终止控制连接。
+- 接听检测使用原始音频；`UplinkAGC` 对确认后的上行做噪声门及有限增益。AI 播放期间及发送后 700 ms 内冻结增益，并衰减原始 RMS 低于 550 的回声，较大语音原样通过；控制台提供模型/音色下拉、中文/英文语言锁定或自动语言、多端点切换、实时 Mac 双通道监听、文字提词及 DTMF。
+- 结构化 JSONL 遥测、可选双路 16 kHz WAV 位于 `gateway/logs/`，`/api/metrics` 提供当前指标。**WAV 默认开启**，`AUDIO_DEBUG_WAV=0` 可禁用，JSONL 仍写入。`AUDIO_USE_DISABLE_LOGS=1` 同时禁用 JSONL/WAV，供测试使用。退出时停止提供方、关闭 UDP、取消后台任务并完成 WAV 文件头。
 - 在 `gateway/` 执行 `python analyze_call.py` 分析最新日志；也可指定 `python analyze_call.py logs/<call-file>.jsonl`。分析包括断连、发送失败、节拍队列、WAV 峰值/削波等；不能将 `tx_fail=0` 当作 UDP 零丢包证明。
 
 ## 7. 已完成的真实硬件验证

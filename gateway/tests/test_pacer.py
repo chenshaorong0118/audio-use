@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sys
 import time
 import unittest
@@ -6,6 +7,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+os.environ["AUDIO_USE_DISABLE_LOGS"] = "1"
 
 import server
 
