@@ -44,8 +44,15 @@ logger = logging.getLogger("audiouse.gateway")
 
 WS_FRAME_UPLINK_CALLER = 0x01
 WS_FRAME_DOWNLINK_AI = 0x02
-CHUNK_FRAME_MS = 60
-CHUNK_FRAME_BYTES = CHUNK_FRAME_MS * 32  # 60 ms * 16 kHz * 2 bytes = 1920 B (16.7 fps, 3x less ESP32 WS contention)
+CHUNK_FRAME_MS = 20
+CHUNK_FRAME_BYTES = CHUNK_FRAME_MS * 32  # 20 ms * 16 kHz * 2 bytes = 640 B (atomic UDP datagram)
+
+UDP_AUDIO_HDR = struct.Struct("<2sBBI")  # magic(2)='AU', type(1), flags(1), seq(4 LE)
+UDP_MAGIC = b"AU"
+UDP_TYPE_UPLINK = 0x01
+UDP_TYPE_DOWNLINK = 0x02
+UDP_TYPE_HELLO = 0x03
+UDP_FLAG_FLUSH = 0x01
 
 app = FastAPI(title="Audio Use Voice Gateway")
 
@@ -89,6 +96,11 @@ class CallHub:
         self._pacer_gen = 0
         self._lock = asyncio.Lock()
         self._ep_seq = 0
+        self.udp_transport: Optional[asyncio.DatagramTransport] = None
+        self.udp_peers: Dict[str, tuple[str, int]] = {}
+        self._udp_tx_seq = 0
+        self._udp_rx_last_seq: Dict[str, int] = {}
+        self.udp_rx_lost = 0
         self.uplink_agc = UplinkAGC(target_rms=3200.0, noise_gate_rms=55.0, max_gain=4.0)
         self.telemetry = CallTelemetry(BASE_DIR / "logs")
 
@@ -223,9 +235,9 @@ class CallHub:
 
             now = loop.time()
             if next_tick is None:
-                # Send initial 2 frames (~120ms) quickly to prime ESP32 jitter buffer, then pace 60ms
+                # Send initial 5 frames (~100ms) quickly to prime ESP32 jitter buffer, then pace 20ms
                 next_tick = now
-                burst_lead = 2
+                burst_lead = 5
             elif burst_lead > 0:
                 burst_lead -= 1
             else:
@@ -244,7 +256,21 @@ class CallHub:
 
             packet = bytes([WS_FRAME_DOWNLINK_AI]) + frame
             ep = self.active_endpoint
-            if ep:
+            ep_id = ep.endpoint_id if ep else self.active_endpoint_id
+            udp_peer = self.udp_peers.get(ep_id) if ep_id else None
+            if udp_peer and self.udp_transport:
+                t0 = loop.time()
+                ok = True
+                try:
+                    self._udp_tx_seq += 1
+                    dgram = UDP_AUDIO_HDR.pack(UDP_MAGIC, UDP_TYPE_DOWNLINK, 0, self._udp_tx_seq) + frame
+                    self.udp_transport.sendto(dgram, udp_peer)
+                except Exception:
+                    ok = False
+                self.telemetry.on_downlink_frame_sent(
+                    ep_id or "udp", frame, (loop.time() - t0) * 1000.0, len(self._out_buf), ok
+                )
+            elif ep:
                 t0 = loop.time()
                 ok = True
                 try:
@@ -281,6 +307,17 @@ class CallHub:
         self._pacer_gen += 1
         self.telemetry.on_flush(dropped)
         ep = self.active_endpoint
+        ep_id = ep.endpoint_id if ep else self.active_endpoint_id
+        udp_peer = self.udp_peers.get(ep_id) if ep_id else None
+        if udp_peer and self.udp_transport:
+            try:
+                self._udp_tx_seq += 1
+                self.udp_transport.sendto(
+                    UDP_AUDIO_HDR.pack(UDP_MAGIC, UDP_TYPE_DOWNLINK, UDP_FLAG_FLUSH, self._udp_tx_seq),
+                    udp_peer,
+                )
+            except Exception:
+                pass
         if ep:
             try:
                 await ep.ws.send_text(json.dumps({"type": "flush"}))
@@ -424,9 +461,70 @@ class CallHub:
 hub = CallHub()
 
 
+class UdpAudioProtocol(asyncio.DatagramProtocol):
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        self._uplink_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=100)
+        self._consumer = loop.create_task(self._uplink_loop())
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        hub.udp_transport = transport  # type: ignore[assignment]
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        if len(data) < UDP_AUDIO_HDR.size:
+            return
+        magic, ptype, _flags, seq = UDP_AUDIO_HDR.unpack_from(data, 0)
+        if magic != UDP_MAGIC:
+            return
+
+        ip = addr[0]
+        ep_id = "sticks3"
+        for cid, ep in hub.endpoints.items():
+            if ep.ws.client and ep.ws.client.host == ip:
+                ep_id = cid
+                break
+        if hub.udp_peers.get(ep_id) != addr:
+            hub.udp_peers[ep_id] = addr
+            logger.info("UDP audio peer bound: %s <-> %s:%d", ep_id, addr[0], addr[1])
+            hub._ensure_pacer()
+
+        if ptype == UDP_TYPE_UPLINK and len(data) > UDP_AUDIO_HDR.size:
+            prev = hub._udp_rx_last_seq.get(ep_id)
+            if prev is not None and seq > prev + 1 and (seq - prev - 1) < 1000:
+                hub.udp_rx_lost += seq - prev - 1
+            hub._udp_rx_last_seq[ep_id] = seq
+
+            pcm = hub.uplink_agc.process(data[UDP_AUDIO_HDR.size :])
+            hub.telemetry.on_uplink_frame(ep_id, pcm, pcm16_rms(pcm))
+            if ep_id == hub.active_endpoint_id or hub.active_endpoint_id is None:
+                try:
+                    self._uplink_q.put_nowait(pcm)
+                except asyncio.QueueFull:
+                    pass
+
+    async def _uplink_loop(self) -> None:
+        while True:
+            pcm = await self._uplink_q.get()
+            await hub.broadcast_caller_monitor(pcm)
+            if hub.provider:
+                await hub.provider.send_audio_16k(pcm)
+
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    loop = asyncio.get_running_loop()
+    host = os.getenv("GATEWAY_HOST", "0.0.0.0")
+    udp_port = int(os.getenv("GATEWAY_PORT", "8765")) + 1
+    await loop.create_datagram_endpoint(lambda: UdpAudioProtocol(loop), local_addr=(host, udp_port))
+    logger.info("UDP 20ms audio transport listening on %s:%d", host, udp_port)
+
+
 @app.get("/")
 async def index() -> FileResponse:
-    return FileResponse(BASE_DIR / "static" / "index.html")
+    return FileResponse(
+        BASE_DIR / "static" / "index.html",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/defaults")
@@ -453,6 +551,8 @@ async def metrics() -> Dict[str, Any]:
         "latest_window": hub.telemetry.latest_window,
         "disconnects": hub.telemetry.disconnect_history[-20:],
         "endpoints": hub.endpoints_snapshot(),
+        "udp_peers": {k: f"{v[0]}:{v[1]}" for k, v in hub.udp_peers.items()},
+        "udp_rx_lost": hub.udp_rx_lost,
         "pacer_queue_ms": round(len(hub._out_buf) / 32.0, 1),
     }
 

@@ -25,6 +25,7 @@
 #include "hid_telephony.h"
 #include "sdkconfig.h"
 #include "tusb.h"
+#include "udp_audio.h"
 #include "usb_device_uac.h"
 #include "wifi_ws_bridge.h"
 
@@ -34,7 +35,7 @@ static const char *TAG = "audiouse";
 #define INTERNAL_SAMPLE_RATE  16000U
 #define BYTES_PER_SAMPLE      2U
 #define BYTES_PER_MS          ((INTERNAL_SAMPLE_RATE / 1000U) * BYTES_PER_SAMPLE) /* 32 B/ms */
-#define WS_CHUNK_BYTES        (60U * BYTES_PER_MS) /* 60ms = 1920 bytes at 16kHz mono (16.7 fps, 3x less WS contention) */
+#define WS_CHUNK_BYTES        (20U * BYTES_PER_MS) /* 20ms = 640 bytes atomic UDP packet (648B < MTU) */
 
 _Static_assert(UAC_SAMPLE_RATE == 16000 || UAC_SAMPLE_RATE == 48000,
                "CONFIG_UAC_SAMPLE_RATE must be 16000 or 48000");
@@ -492,7 +493,17 @@ static void execute_pending_hook(void)
     }
 }
 
-/* Single WebSocket sender task: owns ALL binary audio + JSON status sends (zero cross-task contention) */
+static void on_wifi_ready_start_udp(const char *gateway_host, uint16_t udp_port)
+{
+    udp_audio_callbacks_t ucbs = {
+        .on_ai_audio = on_gateway_ai_audio,
+        .on_flush = on_gateway_flush,
+    };
+    udp_audio_start(gateway_host, udp_port, &ucbs);
+}
+
+/* Single network TX task: sends 20ms PCM16 via connectionless UDP (zero TCP stalls)
+ * and sends 2-second JSON status via WebSocket control channel. */
 static void ws_tx_task(void *arg)
 {
     (void)arg;
@@ -500,7 +511,7 @@ static void ws_tx_task(void *arg)
     while (1) {
         bool did_work = false;
 
-        /* 1. Send periodic status snapshot if queued by stats_task */
+        /* 1. Send periodic status snapshot + UDP keepalive hello every 2s */
         status_msg_t st = { 0 };
         portENTER_CRITICAL(&s_lock);
         if (s_pending_status.pending) {
@@ -510,12 +521,13 @@ static void ws_tx_task(void *arg)
         portEXIT_CRITICAL(&s_lock);
 
         if (st.pending) {
+            udp_audio_send_hello();
             wifi_ws_bridge_send_status(st.usb_mounted, st.spk_active, st.mic_active,
                                        st.rms, st.underruns, UAC_SAMPLE_RATE);
             did_work = true;
         }
 
-        /* 2. Drain captured caller audio in 60ms chunks (16.7 fps) */
+        /* 2. Drain captured caller audio in atomic 20ms (640B) UDP datagrams */
         size_t got = 0;
         portENTER_CRITICAL(&s_lock);
         if (ring_used(&s_cap_ring) >= WS_CHUNK_BYTES) {
@@ -524,7 +536,7 @@ static void ws_tx_task(void *arg)
         portEXIT_CRITICAL(&s_lock);
 
         if (got == WS_CHUNK_BYTES) {
-            if (wifi_ws_bridge_send_caller_audio(frame, got)) {
+            if (udp_audio_send_uplink(frame, got)) {
                 portENTER_CRITICAL(&s_lock);
                 s_stats.ws_tx_frames++;
                 portEXIT_CRITICAL(&s_lock);
@@ -532,7 +544,7 @@ static void ws_tx_task(void *arg)
             did_work = true;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(did_work ? 2 : 10));
+        vTaskDelay(pdMS_TO_TICKS(did_work ? 2 : 5));
     }
 }
 #endif
@@ -636,6 +648,7 @@ void app_main(void)
         .on_ai_audio = on_gateway_ai_audio,
         .on_flush = on_gateway_flush,
         .on_hook_cmd = on_gateway_hook_cmd,
+        .on_wifi_ready = on_wifi_ready_start_udp,
     };
     ESP_ERROR_CHECK(wifi_ws_bridge_start(&cbs));
     xTaskCreatePinnedToCore(ws_tx_task, "ws_tx", 4096, NULL, 4, NULL, 0);

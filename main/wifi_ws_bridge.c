@@ -453,6 +453,33 @@ static void start_websocket_client(void)
     ESP_LOGI(TAG, "Connecting to gateway: %s", s_cfg.ws_url);
 }
 
+static bool parse_ws_host_port(const char *url, char *host_out, size_t host_sz, uint16_t *port_out)
+{
+    const char *p = strstr(url, "://");
+    p = p ? (p + 3) : url;
+    const char *slash = strchr(p, '/');
+    const char *end = slash ? slash : (p + strlen(p));
+    const char *colon = NULL;
+    for (const char *c = p; c < end; c++) {
+        if (*c == ':') {
+            colon = c;
+            break;
+        }
+    }
+    size_t hlen = colon ? (size_t)(colon - p) : (size_t)(end - p);
+    if (hlen == 0 || hlen >= host_sz) {
+        return false;
+    }
+    memcpy(host_out, p, hlen);
+    host_out[hlen] = '\0';
+    int port = colon ? atoi(colon + 1) : 8765;
+    if (port <= 0 || port > 65534) {
+        port = 8765;
+    }
+    *port_out = (uint16_t)port;
+    return true;
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t event_id, void *event_data)
 {
     (void)arg;
@@ -480,6 +507,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t event_i
             s_ap_active = false;
         }
         start_websocket_client();
+        if (s_cbs.on_wifi_ready) {
+            char gw_host[128];
+            uint16_t ws_port = 8765;
+            if (parse_ws_host_port(s_cfg.ws_url, gw_host, sizeof(gw_host), &ws_port)) {
+                s_cbs.on_wifi_ready(gw_host, (uint16_t)(ws_port + 1));
+            }
+        }
     }
 }
 

@@ -3,6 +3,7 @@ idf_component_register(
         "main.c"
         "usb_descriptors.c"
         "hid_telephony.c"
+        "udp_audio.c"
         "wifi_ws_bridge.c"
     INCLUDE_DIRS "."
     WHOLE_ARCHIVE
@@ -14,6 +15,7 @@ idf_component_register(
         esp_wifi
         esp_event
         esp_netif
+        lwip
         nvs_flash
         esp_timer
         json

@@ -17,6 +17,7 @@ typedef struct {
     void (*on_ai_audio)(const uint8_t *pcm, size_t len);
     void (*on_flush)(void);
     void (*on_hook_cmd)(const char *action);
+    void (*on_wifi_ready)(const char *gateway_host, uint16_t udp_port);
 } bridge_callbacks_t;
 
 esp_err_t wifi_ws_bridge_start(const bridge_callbacks_t *cbs);
