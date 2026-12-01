@@ -222,6 +222,10 @@ class CallTelemetry:
     def on_provider_event(self, kind: str, detail: Dict[str, Any]) -> None:
         self._write_event(f"provider_{kind}", detail)
 
+    def on_transcript(self, role: str, text: str, is_final: bool) -> None:
+        if text:
+            self._write_event("transcript", {"role": role, "text": text, "final": is_final})
+
     def maybe_flush_window(self, active_ep_id: Optional[str], queue_bytes: int) -> Optional[Dict[str, Any]]:
         now = time.monotonic()
         dt = now - self._win_start

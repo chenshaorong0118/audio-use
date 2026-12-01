@@ -44,7 +44,7 @@ static volatile bool s_ws_connected = false;
 static volatile bool s_ap_active = false;
 static volatile int s_sta_fail_count = 0;
 static char s_sta_ip[20] = "";
-static uint8_t s_tx_buf[1 + 1280];
+static uint8_t s_tx_buf[1 + 2048];
 static uint8_t s_rx_frame[1 + 4096];
 static size_t s_rx_frame_len = 0;
 static bool s_rx_frame_valid = false;
@@ -436,7 +436,7 @@ static void start_websocket_client(void)
     esp_websocket_client_config_t ws_cfg = {
         .uri = uri_buf,
         .reconnect_timeout_ms = 1000,
-        .network_timeout_ms = 5000,
+        .network_timeout_ms = 2500,
         .buffer_size = 8192,
         .task_stack = 8192,
         .ping_interval_sec = 30,

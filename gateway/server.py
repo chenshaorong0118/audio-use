@@ -44,7 +44,8 @@ logger = logging.getLogger("audiouse.gateway")
 
 WS_FRAME_UPLINK_CALLER = 0x01
 WS_FRAME_DOWNLINK_AI = 0x02
-CHUNK_20MS_BYTES = 640  # 20 ms * 16 kHz * 2 bytes
+CHUNK_FRAME_MS = 60
+CHUNK_FRAME_BYTES = CHUNK_FRAME_MS * 32  # 60 ms * 16 kHz * 2 bytes = 1920 B (16.7 fps, 3x less ESP32 WS contention)
 
 app = FastAPI(title="Audio Use Voice Gateway")
 
@@ -78,6 +79,7 @@ class CallHub:
         self.active_endpoint_id: Optional[str] = None
         self.preferred_endpoint_id: Optional[str] = None
         self.ui_clients: Set[WebSocket] = set()
+        self.monitor_clients: Set[WebSocket] = set()
         self.provider: Optional[LiveProvider] = None
         self.active_cfg: Optional[SessionConfig] = None
         self._out_buf = bytearray()
@@ -154,6 +156,20 @@ class CallHub:
             }
         )
 
+    async def broadcast_caller_monitor(self, pcm16: bytes) -> None:
+        """Forward live caller audio (0x01) to UI clients that enabled real-time Mac monitoring."""
+        if not self.monitor_clients or not pcm16:
+            return
+        packet = bytes([WS_FRAME_UPLINK_CALLER]) + pcm16
+        stale = []
+        for ws in list(self.monitor_clients):
+            try:
+                await ws.send_bytes(packet)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            self.monitor_clients.discard(ws)
+
     async def broadcast_ui(self, payload: Dict[str, Any]) -> None:
         if not self.ui_clients:
             return
@@ -193,7 +209,7 @@ class CallHub:
         last_gen = self._pacer_gen
 
         while True:
-            if len(self._out_buf) < CHUNK_20MS_BYTES:
+            if len(self._out_buf) < CHUNK_FRAME_BYTES:
                 next_tick = None
                 burst_lead = 0
                 self._out_event.clear()
@@ -207,24 +223,24 @@ class CallHub:
 
             now = loop.time()
             if next_tick is None:
-                # Send initial 4 frames (~80ms) quickly to prime ESP32 jitter buffer, then pace 20ms
+                # Send initial 2 frames (~120ms) quickly to prime ESP32 jitter buffer, then pace 60ms
                 next_tick = now
-                burst_lead = 4
+                burst_lead = 2
             elif burst_lead > 0:
                 burst_lead -= 1
             else:
                 delay = next_tick - now
                 if delay > 0.001:
                     await asyncio.sleep(delay)
-                elif delay < -0.2:
+                elif delay < -0.25:
                     # Resync clock if loop stalled
                     next_tick = loop.time()
 
-            if len(self._out_buf) < CHUNK_20MS_BYTES:
+            if len(self._out_buf) < CHUNK_FRAME_BYTES:
                 continue
-            frame = bytes(self._out_buf[:CHUNK_20MS_BYTES])
-            del self._out_buf[:CHUNK_20MS_BYTES]
-            next_tick = (next_tick if next_tick is not None else loop.time()) + 0.020
+            frame = bytes(self._out_buf[:CHUNK_FRAME_BYTES])
+            del self._out_buf[:CHUNK_FRAME_BYTES]
+            next_tick = (next_tick if next_tick is not None else loop.time()) + (CHUNK_FRAME_MS / 1000.0)
 
             packet = bytes([WS_FRAME_DOWNLINK_AI]) + frame
             ep = self.active_endpoint
@@ -311,6 +327,7 @@ class CallHub:
                 await self.send_flush()
 
             async def on_transcript(role: str, text: str, is_final: bool) -> None:
+                self.telemetry.on_transcript(role, text, is_final)
                 await self.broadcast_ui(
                     {"type": "transcript", "role": role, "text": text, "final": is_final}
                 )
@@ -342,9 +359,10 @@ class CallHub:
 
             if cfg.language == "zh":
                 lang_guard = (
-                    "\n\n【严格语言锁定】对方全程讲中文普通话。无论电话音质有多模糊、声音多轻或带有口音/杂音，"
+                    "\n\n【严格语言与对话节奏锁定】对方全程讲中文普通话。无论电话音质有多模糊、声音多轻或带有口音/杂音，"
                     "都绝对禁止切换到西班牙语、法语、英语或其他任何外语；全程严格只用自然中文普通话听懂并回复。"
-                    "如果某一句话实在没听清，请直接用中文自然地说一句“不好意思刚才有点小声没听清，你再说一遍？”。"
+                    "每次回复务必简洁（1～2句、不超过5秒），说完立刻停顿等对方回应，绝不长篇大论。"
+                    "如果某一句话实在没听清，直接用中文自然问一句“不好意思刚才没听清，你再说一遍？”。"
                 )
                 cfg = SessionConfig(
                     provider=cfg.provider,
@@ -472,8 +490,10 @@ async def ws_device(
                 if raw[0] == WS_FRAME_UPLINK_CALLER and len(raw) > 1:
                     pcm = hub.uplink_agc.process(raw[1:])
                     hub.telemetry.on_uplink_frame(ep_id, pcm, pcm16_rms(pcm))
-                    if ep_id == hub.active_endpoint_id and hub.provider:
-                        await hub.provider.send_audio_16k(pcm)
+                    if ep_id == hub.active_endpoint_id:
+                        await hub.broadcast_caller_monitor(pcm)
+                        if hub.provider:
+                            await hub.provider.send_audio_16k(pcm)
             elif "text" in msg and msg["text"]:
                 try:
                     data = json.loads(msg["text"])
@@ -544,6 +564,15 @@ async def ws_ui(ws: WebSocket) -> None:
                         await hub.set_active_endpoint(str(data.get("id", "")))
                     elif cmd == "test_tone":
                         await hub.inject_test_tone()
+                    elif cmd == "monitor":
+                        if data.get("enabled"):
+                            hub.monitor_clients.add(ws)
+                        else:
+                            hub.monitor_clients.discard(ws)
+                    elif cmd == "interrupt":
+                        if hub.provider:
+                            await hub.provider.cancel_response()
+                        await hub.send_flush()
                     elif cmd == "nudge" and hub.provider:
                         txt = str(data.get("text", "")).strip()
                         if txt:
@@ -561,6 +590,7 @@ async def ws_ui(ws: WebSocket) -> None:
         pass
     finally:
         hub.ui_clients.discard(ws)
+        hub.monitor_clients.discard(ws)
 
 
 if __name__ == "__main__":

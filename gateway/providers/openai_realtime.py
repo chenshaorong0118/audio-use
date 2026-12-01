@@ -26,6 +26,7 @@ class OpenAIRealtimeProvider(LiveProvider):
         self._ws: Optional[Any] = None
         self._rx_task: Optional[asyncio.Task[None]] = None
         self._running = False
+        self._response_active = False
         self._resampler_16_to_24 = StreamingResampler(16000, 24000)
         self._resampler_24_to_16 = StreamingResampler(24000, 16000)
 
@@ -46,7 +47,7 @@ class OpenAIRealtimeProvider(LiveProvider):
                         ),
                         "turn_detection": {
                             "type": "semantic_vad",
-                            "eagerness": "auto",
+                            "eagerness": "high",
                             "create_response": True,
                             "interrupt_response": True,
                         },
@@ -117,9 +118,14 @@ class OpenAIRealtimeProvider(LiveProvider):
 
                 if etype in ("session.created", "session.updated"):
                     await self.cbs.on_status(f"OpenAI Realtime ready ({self.cfg.model})")
+                elif etype == "response.created":
+                    self._response_active = True
+                elif etype == "response.done":
+                    self._response_active = False
                 elif etype == "input_audio_buffer.speech_started":
-                    # Barge-in detected: immediately clear ESP32 / browser playback buffer
+                    # Barge-in detected: cancel active response + immediately clear playback queue
                     self._resampler_24_to_16.reset()
+                    await self.cancel_response()
                     await self.cbs.on_flush()
                 elif etype in ("response.audio.delta", "response.output_audio.delta"):
                     b64 = msg.get("delta", "")
@@ -193,9 +199,20 @@ class OpenAIRealtimeProvider(LiveProvider):
         except Exception:
             pass
 
+    async def cancel_response(self) -> None:
+        if not self._ws or not self._running or not self._response_active:
+            return
+        self._response_active = False
+        try:
+            await self._ws.send(json.dumps({"type": "response.cancel"}))
+        except Exception:
+            pass
+
     async def send_text_nudge(self, text: str) -> None:
         if not self._ws or not self._running or not text.strip():
             return
+        if self._response_active:
+            await self.cancel_response()
         await self._ws.send(
             json.dumps(
                 {

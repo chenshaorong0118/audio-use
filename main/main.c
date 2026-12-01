@@ -34,7 +34,7 @@ static const char *TAG = "audiouse";
 #define INTERNAL_SAMPLE_RATE  16000U
 #define BYTES_PER_SAMPLE      2U
 #define BYTES_PER_MS          ((INTERNAL_SAMPLE_RATE / 1000U) * BYTES_PER_SAMPLE) /* 32 B/ms */
-#define WS_CHUNK_BYTES        (20U * BYTES_PER_MS) /* 20ms = 640 bytes at 16kHz mono */
+#define WS_CHUNK_BYTES        (60U * BYTES_PER_MS) /* 60ms = 1920 bytes at 16kHz mono (16.7 fps, 3x less WS contention) */
 
 _Static_assert(UAC_SAMPLE_RATE == 16000 || UAC_SAMPLE_RATE == 48000,
                "CONFIG_UAC_SAMPLE_RATE must be 16000 or 48000");
@@ -419,29 +419,103 @@ static void on_gateway_flush(void)
     ESP_LOGI(TAG, "Barge-in flush: playback queue cleared");
 }
 
+typedef enum {
+    HOOK_CMD_NONE = 0,
+    HOOK_CMD_ANSWER,
+    HOOK_CMD_HANGUP,
+    HOOK_CMD_CENTER,
+    HOOK_CMD_DROP,
+    HOOK_CMD_PULSE,
+    HOOK_CMD_MUTE,
+} hook_cmd_t;
+
+typedef struct {
+    bool pending;
+    bool usb_mounted;
+    bool spk_active;
+    bool mic_active;
+    uint32_t rms;
+    uint32_t underruns;
+} status_msg_t;
+
+static volatile hook_cmd_t s_pending_hook = HOOK_CMD_NONE;
+static status_msg_t s_pending_status;
+
 static void on_gateway_hook_cmd(const char *action)
 {
+    /* Never block esp_websocket_client_task with vTaskDelay; dispatch asynchronously */
+    hook_cmd_t cmd = HOOK_CMD_NONE;
     if (strcmp(action, "answer") == 0) {
-        hid_telephony_center_click();
+        cmd = HOOK_CMD_ANSWER;
     } else if (strcmp(action, "hangup") == 0) {
-        hid_telephony_hangup();
+        cmd = HOOK_CMD_HANGUP;
     } else if (strcmp(action, "center") == 0) {
-        hid_telephony_center_click();
+        cmd = HOOK_CMD_CENTER;
     } else if (strcmp(action, "drop") == 0) {
-        hid_telephony_drop();
+        cmd = HOOK_CMD_DROP;
     } else if (strcmp(action, "pulse") == 0) {
-        hid_telephony_pulse_hook();
+        cmd = HOOK_CMD_PULSE;
     } else if (strcmp(action, "mute") == 0) {
-        hid_telephony_toggle_mute();
+        cmd = HOOK_CMD_MUTE;
+    }
+    if (cmd != HOOK_CMD_NONE) {
+        s_pending_hook = cmd;
     }
 }
 
-/* Drains captured caller audio in 20ms chunks and pushes over WebSocket */
+static void execute_pending_hook(void)
+{
+    hook_cmd_t cmd = s_pending_hook;
+    if (cmd == HOOK_CMD_NONE) {
+        return;
+    }
+    s_pending_hook = HOOK_CMD_NONE;
+    switch (cmd) {
+    case HOOK_CMD_ANSWER:
+    case HOOK_CMD_CENTER:
+        hid_telephony_center_click();
+        break;
+    case HOOK_CMD_HANGUP:
+        hid_telephony_hangup();
+        break;
+    case HOOK_CMD_DROP:
+        hid_telephony_drop();
+        break;
+    case HOOK_CMD_PULSE:
+        hid_telephony_pulse_hook();
+        break;
+    case HOOK_CMD_MUTE:
+        hid_telephony_toggle_mute();
+        break;
+    default:
+        break;
+    }
+}
+
+/* Single WebSocket sender task: owns ALL binary audio + JSON status sends (zero cross-task contention) */
 static void ws_tx_task(void *arg)
 {
     (void)arg;
     static uint8_t frame[WS_CHUNK_BYTES];
     while (1) {
+        bool did_work = false;
+
+        /* 1. Send periodic status snapshot if queued by stats_task */
+        status_msg_t st = { 0 };
+        portENTER_CRITICAL(&s_lock);
+        if (s_pending_status.pending) {
+            st = s_pending_status;
+            s_pending_status.pending = false;
+        }
+        portEXIT_CRITICAL(&s_lock);
+
+        if (st.pending) {
+            wifi_ws_bridge_send_status(st.usb_mounted, st.spk_active, st.mic_active,
+                                       st.rms, st.underruns, UAC_SAMPLE_RATE);
+            did_work = true;
+        }
+
+        /* 2. Drain captured caller audio in 60ms chunks (16.7 fps) */
         size_t got = 0;
         portENTER_CRITICAL(&s_lock);
         if (ring_used(&s_cap_ring) >= WS_CHUNK_BYTES) {
@@ -455,9 +529,10 @@ static void ws_tx_task(void *arg)
                 s_stats.ws_tx_frames++;
                 portEXIT_CRITICAL(&s_lock);
             }
-        } else {
-            vTaskDelay(pdMS_TO_TICKS(5));
+            did_work = true;
         }
+
+        vTaskDelay(pdMS_TO_TICKS(did_work ? 2 : 10));
     }
 }
 #endif
@@ -476,8 +551,17 @@ static const char *mode_name(void)
 static void stats_task(void *arg)
 {
     (void)arg;
+    int64_t last_stats_ms = 0;
     while (1) {
-        vTaskDelay(pdMS_TO_TICKS(CONFIG_POC_STATS_INTERVAL_MS));
+        vTaskDelay(pdMS_TO_TICKS(50));
+#if CONFIG_POC_MODE_BRIDGE
+        execute_pending_hook();
+#endif
+        int64_t now_ms = esp_timer_get_time() / 1000LL;
+        if (now_ms - last_stats_ms < CONFIG_POC_STATS_INTERVAL_MS) {
+            continue;
+        }
+        last_stats_ms = now_ms;
 
         stats_t snap;
         uint32_t play_buf = 0, cap_buf = 0, play_ovf = 0, cap_ovf = 0;
@@ -516,8 +600,14 @@ static void stats_task(void *arg)
                  snap.ws_tx_frames, snap.ws_rx_frames, snap.flushes);
 
 #if CONFIG_POC_MODE_BRIDGE
-        wifi_ws_bridge_send_status(s_usb_mounted, spk_active, mic_active, rms,
-                                   snap.play_underruns, UAC_SAMPLE_RATE);
+        portENTER_CRITICAL(&s_lock);
+        s_pending_status.pending = true;
+        s_pending_status.usb_mounted = s_usb_mounted;
+        s_pending_status.spk_active = spk_active;
+        s_pending_status.mic_active = mic_active;
+        s_pending_status.rms = rms;
+        s_pending_status.underruns = snap.play_underruns;
+        portEXIT_CRITICAL(&s_lock);
 #endif
     }
 }

@@ -41,6 +41,10 @@ class LiveProvider(ABC):
     async def send_text_nudge(self, text: str) -> None:
         ...
 
+    async def cancel_response(self) -> None:
+        """Optional hook to cancel an in-flight model response on barge-in."""
+        return None
+
     @abstractmethod
     async def stop(self) -> None:
         ...

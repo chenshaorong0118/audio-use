@@ -118,7 +118,9 @@
     <div class="row">
       <button id="btn-start" class="primary" onclick="startSession()">启动 AI 通话会话</button>
       <button id="btn-stop" class="danger" onclick="stopSession()" disabled>停止会话</button>
-      <button id="btn-mic" class="success" onclick="toggleBrowserMic()">浏览器麦克风试聊（免硬件调试）</button>
+      <button id="btn-mon" class="success" onclick="toggleMonitor()">🔊 电脑实时监听（听对方+AI）</button>
+      <button onclick="sendInterrupt()">⚡ 立即打断 AI</button>
+      <button id="btn-mic" onclick="toggleBrowserMic()">浏览器麦克风试聊</button>
       <button onclick="sendTestTone()">发送 3 秒测试音</button>
       <button onclick="sendHook('center')">HID 线控中键</button>
       <button onclick="sendHook('hangup')">HID 挂断</button>
@@ -158,10 +160,17 @@ const PRESETS = {
 let defaults = {};
 let ws = null;
 let audioCtx = null;
+let monitorOn = false;
 let nextPlayAt = 0;
+let nextCallerPlayAt = 0;
 let micStream = null;
 let micProc = null;
 let lastAiEl = null;
+let lastCallerEl = null;
+
+function nowTime() {
+  return new Date().toTimeString().slice(0, 8);
+}
 
 function applyPreset(key) { document.getElementById("prompt").value = PRESETS[key]; }
 
@@ -225,7 +234,7 @@ function updateSessionBadge(active, label) {
   document.getElementById("btn-stop").disabled = !active;
 }
 
-function playPcm16(buf) {
+function playPcm16(buf, isCaller) {
   if (!audioCtx) return;
   const view = new Int16Array(buf);
   const f32 = new Float32Array(view.length);
@@ -236,9 +245,15 @@ function playPcm16(buf) {
   src.buffer = ab;
   src.connect(audioCtx.destination);
   const now = audioCtx.currentTime;
-  if (nextPlayAt < now) nextPlayAt = now + 0.04;
-  src.start(nextPlayAt);
-  nextPlayAt += ab.duration;
+  if (isCaller) {
+    if (nextCallerPlayAt < now || nextCallerPlayAt > now + 0.35) nextCallerPlayAt = now + 0.04;
+    src.start(nextCallerPlayAt);
+    nextCallerPlayAt += ab.duration;
+  } else {
+    if (nextPlayAt < now || nextPlayAt > now + 0.35) nextPlayAt = now + 0.04;
+    src.start(nextPlayAt);
+    nextPlayAt += ab.duration;
+  }
 }
 
 function connectWs() {
@@ -248,6 +263,7 @@ function connectWs() {
   ws.onopen = () => {
     const b = document.getElementById("b-ws");
     b.className = "badge ok"; b.textContent = "网关: 已连接";
+    if (monitorOn) ws.send(JSON.stringify({ cmd: "monitor", enabled: true }));
   };
   ws.onclose = () => {
     const b = document.getElementById("b-ws");
@@ -257,7 +273,8 @@ function connectWs() {
   ws.onmessage = (ev) => {
     if (ev.data instanceof ArrayBuffer) {
       const u8 = new Uint8Array(ev.data);
-      if (u8[0] === 0x02 && audioCtx) playPcm16(ev.data.slice(1));
+      if (u8[0] === 0x02 && audioCtx && (monitorOn || micStream)) playPcm16(ev.data.slice(1), false);
+      else if (u8[0] === 0x01 && audioCtx && monitorOn) playPcm16(ev.data.slice(1), true);
       return;
     }
     const msg = JSON.parse(ev.data);
@@ -273,20 +290,36 @@ function connectWs() {
     } else if (msg.type === "session") {
       updateSessionBadge(msg.active, `${msg.provider}/${msg.model || ""}`);
     } else if (msg.type === "status") {
-      addLog("sys", "• " + msg.message);
+      addLog("sys", `[${nowTime()}] • ${msg.message}`);
     } else if (msg.type === "flush") {
       nextPlayAt = 0;
-      addLog("sys", "⚡ 检测到插话，已清空播放队列");
+      lastAiEl = null;
+      addLog("sys", `[${nowTime()}] ⚡ 检测到插话/打断，已清空播放队列`);
     } else if (msg.type === "tool") {
-      addLog("sys", `🛠 AI 调用工具: ${msg.name}(${JSON.stringify(msg.args)})`);
+      addLog("sys", `[${nowTime()}] 🛠 AI 调用工具: ${msg.name}(${JSON.stringify(msg.args)})`);
     } else if (msg.type === "transcript") {
       if (msg.role === "ai") {
-        if (!lastAiEl && msg.text) lastAiEl = addLog("ai", "AI: " + msg.text);
+        lastCallerEl = null;
+        if (!lastAiEl && msg.text) lastAiEl = addLog("ai", `[${nowTime()}] AI: ${msg.text}`);
         else if (lastAiEl && msg.text) lastAiEl.textContent += msg.text;
         if (msg.final) lastAiEl = null;
+      } else if (msg.role === "caller") {
+        lastAiEl = null;
+        if (msg.final) {
+          if (lastCallerEl && msg.text) {
+            lastCallerEl.textContent = `[${nowTime()}] 对方: ${msg.text}`;
+          } else if (msg.text) {
+            addLog("caller", `[${nowTime()}] 对方: ${msg.text}`);
+          }
+          lastCallerEl = null;
+        } else if (msg.text) {
+          if (!lastCallerEl) lastCallerEl = addLog("caller", `[${nowTime()}] 对方: ${msg.text}`);
+          else lastCallerEl.textContent += msg.text;
+        }
       } else if (msg.text) {
         lastAiEl = null;
-        addLog(msg.role, (msg.role === "caller" ? "对方: " : "提词: ") + msg.text);
+        lastCallerEl = null;
+        addLog(msg.role, `[${nowTime()}] 提词: ${msg.text}`);
       }
     }
   };
@@ -308,7 +341,30 @@ function selectEndpoint() {
   if (id) ws.send(JSON.stringify({ cmd: "select_endpoint", id }));
 }
 function sendTestTone() { ws.send(JSON.stringify({ cmd: "test_tone" })); }
+function sendInterrupt() { ws.send(JSON.stringify({ cmd: "interrupt" })); }
 function sendHook(action) { ws.send(JSON.stringify({ cmd: "hook", action })); }
+async function toggleMonitor() {
+  const btn = document.getElementById("btn-mon");
+  monitorOn = !monitorOn;
+  if (monitorOn) {
+    if (!audioCtx) {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+    }
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+    nextPlayAt = 0;
+    nextCallerPlayAt = 0;
+    btn.textContent = "🔇 关闭电脑实时监听";
+    btn.className = "danger";
+    addLog("sys", `[${nowTime()}] 🔊 已开启电脑实时双边监听（同步播放对方 + AI 声音）`);
+  } else {
+    btn.textContent = "🔊 电脑实时监听（听对方+AI）";
+    btn.className = "success";
+    addLog("sys", `[${nowTime()}] 已关闭电脑实时监听`);
+  }
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify({ cmd: "monitor", enabled: monitorOn }));
+  }
+}
 function sendDtmf(digits) { ws.send(JSON.stringify({ cmd: "dtmf", digits })); }
 function sendNudge() {
   const el = document.getElementById("nudge");
