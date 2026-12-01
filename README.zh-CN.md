@@ -34,9 +34,10 @@ Python 网关（macOS / Windows / Linux）
 ## 网关能力
 
 - **双实时提供方**：Gemini Live（`gemini-3.8-live`）和 OpenAI Realtime **GA**（`gpt-realtime-2.1`，默认音色 `marin`）。OpenAI 使用高 eagerness 的 `semantic_vad`，插话时显式发 `response.cancel`；打断会清空网关音频队列并向设备发 flush。
-- **音频处理**：16↔24 kHz 流式重采样、带噪声门与增益上限的 `UplinkAGC`、基于单调时钟的 **20 ms 下行节拍器**（启动时短暂突发填充设备抖动缓冲）。
+- **智能接听门控（无需修改固件）**：默认 `auto_smart` 过滤微信/蜂窝呼出铃声，检测到对方语音（约 **180 ms**，保留最多 **500 ms 语音预卷**，避免首句“喂？”被截断）或铃声停止后自动给 AI 开麦；等待期间 Mac 实时监听仍能听到铃声。另支持 `manual`（空格键 / 一键 📞 已接听、AI 开麦）、来电用 `auto_mic`、可选 `ai_speak_first` 开场提词，以及通话间通过 `arm_call` 重新等待接听。
+- **音频处理**：16↔24 kHz 流式重采样、带噪声门与增益上限的 `UplinkAGC`，以及在 ESP32 **256 KB PSRAM 环形缓冲**中维持约 **650 ms 目标提前量**的 **20 ms 下行节拍器**，补帧间隔 **3 ms**。尾部不足一帧的音频在空闲 **60 ms** 后补零发出；插话时重复发送 UDP flush。
 - **Web 控制台**：模型/音色下拉选择、中文/英文语言锁定或自动语言、实时双边字幕、机主文字提词、浏览器麦克风试聊、多硬件/电脑桥接端点切换。
-- **Mac 实时双通道通话监听**：在浏览器监听对方与 AI 两路音频；建议戴耳机避免声学回授。
+- **Mac 实时双通道通话监听**：在浏览器监听对方与 AI 两路音频；下行 `/ws/ui` 音频使用每客户端独立、有界、非阻塞队列，慢浏览器不会拖住 UDP 节拍器。建议戴耳机避免声学回授。
 - **通话动作**：DTMF 合成（`press_dtmf`）与 HID 通话命令（`hang_up`）。命令已实现，但主机/软件能否真正挂断需逐项实测。
 - **诊断**：结构化 JSONL 遥测、`/api/metrics`，以及 `gateway/analyze_call.py` 本地双路 WAV 分析。输出位于已忽略的 `gateway/logs/`；WAV 录制默认开启（`AUDIO_DEBUG_WAV=1`），设 `AUDIO_DEBUG_WAV=0` 可关闭。
 - **零硬件电脑模式**：`gateway/desktop_audio_bridge.py` 通过 BlackHole / VB-Cable / VoiceMeeter 对接同一网关，见[电脑端指南](docs/DESKTOP-WECHAT.md)。
@@ -50,6 +51,7 @@ Python 网关（macOS / Windows / Linux）
 | **Windows 11 + StickS3** | 免驱枚举；2 秒 `tone440` 录音 **64000/64000 B**。 |
 | **macOS CoreAudio + StickS3** | 免驱枚举；2 秒 `tone440` 录音 **64000/64000 B、peak=8000、440 Hz**；全双工 **400 ms 回环：peak=9999/10000、660 Hz、0 dropouts**。这是本地音频测试，不代表所有 Mac 通话软件都已验证。 |
 | **iOS USB-C iPhone + StickS3 `bridge48k`** | 已验证经 **UDP 8766**，使用 **Gemini Live 与 OpenAI Realtime GA** 完成端到端**蜂窝电话及微信语音**。连续全双工通话记录：**165 秒、0 断连、0 `tx_fail`、0 削波**。 |
+| **网关接听门控 / 下行节拍器** | 已在真实通话验证铃声过滤与 AI 自动开麦；约 650 ms 缓冲在已测通话中承受 **300–550 ms Mac Wi-Fi 停顿，无欠载卡顿**。这是观测结果，不保证所有音频与网络条件均适用。 |
 | **HID 自动挂断** | 已实现 Consumer Play/Pause **`0xCD`** + Telephony Drop **`0x26`**。大陆版微信缺少 CallKit，自动挂断未验证；**iOS 蜂窝电话 HID 挂断仍在验证中**。 |
 | **Lightning iPhone** | 需要 **OTG/Camera Adapter（相机转接器）**，普通 USB-C 转 Lightning 充电线不能替代；此处不宣称 Lightning 通话已验证。 |
 | **Android USB-C** | **仍待真机验证**，包括 USB 音频路由及通话控制。 |

@@ -1,15 +1,19 @@
-"""Pure-Python low-latency PCM16 DSP helpers (zero C build dependencies).
+"""Low-latency PCM16 DSP helpers using Python and NumPy.
 
 Works identically on Windows, macOS, and Linux:
   - Streaming linear resampler (16 kHz <-> 24 kHz) with cross-chunk continuity
   - ITU-T Q.23 DTMF tone generator for navigating IVR phone trees via audio
   - Fast RMS audio level meter
+  - Stateful ringtone-aware automatic call answer gate
 """
 
 from __future__ import annotations
 
 import math
 from array import array
+from collections import deque
+
+import numpy as np
 from typing import Dict, Tuple
 
 # Standard ITU-T Q.23 DTMF dual-tone matrix (Hz)
@@ -185,3 +189,171 @@ class UplinkAGC:
                     v = -32768
             out.append(v)
         return out.tobytes()
+
+
+class CallAnswerDetector:
+    """Audio-only answer gate for mono 16 kHz PCM16, one 20 ms frame at a time.
+
+    ``process(frame, timestamp)`` returns a one-shot reason or None. Timestamps
+    are monotonic seconds at frame *start*. Missing packets never count as
+    silence. ``take_preroll`` drains up to 500 ms of non-ringtone audio.
+
+    WeChat's C/E/G arpeggio contains 130.81/164.81/196 Hz fundamentals and
+    octave harmonics, repeating about every 3.12 s. An 80 ms sinusoidal
+    projection separates these sustained notes from changing speech formants;
+    a separate narrowband test covers cellular ringback and 500 Hz alerts.
+    Brief note attacks/codec clicks are rejected by 180 ms speech stability.
+
+    Silence alone cannot distinguish pickup, hangup, or a disconnected audio
+    route. Ring-stop activation therefore also needs 240 ms of recent room
+    audio. Digital zero and absent packets are deliberately insufficient.
+    This is a signal heuristic, not telephone answer supervision; music or
+    recorded announcements may still be acoustically ambiguous.
+    """
+
+    FRAME_BYTES = 640
+    FRAME_SECONDS = 0.02
+    WINDOW_SAMPLES = 1280
+
+    def __init__(
+        self,
+        speech_rms: float = 150.0,
+        speech_seconds: float = 0.18,
+        wechat_gap_seconds: float = 2.4,
+        cellular_gap_seconds: float = 6.0,
+        room_seconds: float = 0.24,
+        preroll_seconds: float = 0.5,
+    ) -> None:
+        if min(speech_rms, speech_seconds, wechat_gap_seconds,
+               cellular_gap_seconds, room_seconds, preroll_seconds) <= 0:
+            raise ValueError("Detector thresholds must be positive")
+        self.speech_rms = speech_rms
+        self.speech_seconds = speech_seconds
+        self.wechat_gap_seconds = wechat_gap_seconds
+        self.cellular_gap_seconds = cellular_gap_seconds
+        self.room_seconds = room_seconds
+        self._preroll_frames = max(1, math.ceil(preroll_seconds / self.FRAME_SECONDS))
+        t = np.arange(self.WINDOW_SAMPLES) / 16000.0
+        self._window = np.sqrt(np.hanning(self.WINDOW_SAMPLES))
+        self._frame_window = np.hanning(320)
+        notes = (130.8128, 164.8138, 195.9977, 261.6256, 329.6276,
+                 391.9954, 523.2511, 659.2551, 783.9909, 1046.5023)
+        waves = np.array([fn(2 * np.pi * hz * t)
+                          for hz in notes for fn in (np.sin, np.cos)]).T
+        basis = waves * self._window[:, None]
+        self._note_projection = np.linalg.qr(basis)[0].T
+        # Predict the newest frame from the preceding 60 ms. A historical
+        # ringtone must not mask the first quiet syllable after abrupt pickup.
+        self._predict_fit = np.linalg.pinv(basis[:-320])
+        self._predict_waves = waves[-320:]
+        self.reset()
+
+    def reset(self) -> None:
+        self.activated = False
+        self.reason: str | None = None
+        self.ringtone_heard = False
+        self.last_frame_ringtone = False
+        self._wechat = False
+        self._last_timestamp: float | None = None
+        self._last_ring: float | None = None
+        self._speech_run = 0.0
+        self._speech_levels = deque(maxlen=25)
+        self._tone_run = 0.0
+        self._history = np.zeros(self.WINDOW_SAMPLES)
+        self._history_frames = 0
+        self._preroll = deque(maxlen=self._preroll_frames)
+        self._room = deque(maxlen=50)  # One second of observed frames.
+
+    def take_preroll(self) -> bytes:
+        pcm = b"".join(self._preroll)
+        self._preroll.clear()
+        return pcm
+
+    def process(self, pcm16: bytes, timestamp: float) -> str | None:
+        if len(pcm16) != self.FRAME_BYTES:
+            raise ValueError("Expected one 640-byte / 20 ms PCM16 frame")
+        if not math.isfinite(timestamp):
+            raise ValueError("Timestamp must be finite")
+        if self.activated:
+            return None
+        if self._last_timestamp is not None:
+            gap = timestamp - self._last_timestamp
+            if gap <= 0:
+                return None  # Duplicate/out-of-order transport frame.
+            if gap > 0.1:
+                # No answer evidence may span a transport outage. Keep the
+                # ringtone identity, but restart its silence clock on recovery.
+                self._history.fill(0)
+                self._history_frames = 0
+                self._speech_run = self._tone_run = 0.0
+                self._room.clear()
+                self._speech_levels.clear()
+                self._preroll.clear()
+                if self.ringtone_heard:
+                    self._last_ring = timestamp
+        self._last_timestamp = timestamp
+        samples = np.frombuffer(pcm16, dtype="<i2").astype(np.float64)
+        samples -= samples.mean()  # DC is not speech or room tone.
+        rms = float(np.sqrt(np.mean(samples * samples)))
+        self._history[:-320] = self._history[320:]
+        self._history[-320:] = samples
+        self._history_frames += 1
+        audio = self._history * self._window
+        energy = float(audio @ audio)
+        note_fit = float(np.sum((self._note_projection @ audio) ** 2)) / max(energy, 1.0)
+        # On a single frame, a Hann-windowed tone occupies three FFT bins;
+        # dual-tone ringback occupies six. Broadband speech does not.
+        spectrum = np.abs(np.fft.rfft(samples * self._frame_window)) ** 2
+        total = float(spectrum.sum())
+        peaks = np.argpartition(spectrum, -6)[-6:]
+        narrow = float(spectrum[peaks].sum()) / max(total, 1.0)
+        dominant_hz = int(np.argmax(spectrum)) * 50
+        tonal = narrow > 0.985 and 350 <= dominant_hz <= 1100
+        predicted = self._predict_waves @ (self._predict_fit @ audio[:-320])
+        prediction_error = float(np.mean((samples - predicted) ** 2)) / max(rms * rms, 1.0)
+        musical = self._history_frames >= 4 and note_fit >= 0.78 and prediction_error < 0.35
+        ringing = rms >= 30 and (musical or tonal)
+        self.last_frame_ringtone = ringing
+        if ringing:
+            self._tone_run += self.FRAME_SECONDS
+            if self._tone_run + 1e-9 >= 0.08:
+                self.ringtone_heard = True
+                if musical and not tonal:
+                    self._wechat = True
+                self._last_ring = timestamp + self.FRAME_SECONDS
+                self._preroll.clear()
+                self._room.clear()
+            self._speech_run = 0.0
+            self._speech_levels.clear()
+        else:
+            self._tone_run = 0.0
+            self._preroll.append(pcm16)
+            self._room.append((timestamp, rms >= 4.0))
+            # Consecutive evidence rejects <=140 ms disconnect/click sounds
+            # and the <=80 ms attacks at arpeggio boundaries.
+            if rms >= self.speech_rms and self._history_frames >= 4:
+                self._speech_run += self.FRAME_SECONDS
+                self._speech_levels.append(rms)
+            else:
+                self._speech_run = 0.0
+                self._speech_levels.clear()
+            if self._speech_run + 1e-9 >= self.speech_seconds:
+                # Without prior ringback, stationary broadband hiss is not
+                # enough. Require voiced periodicity (60–400 Hz) or a changing
+                # syllabic envelope. After ringback, non-tonal audio suffices.
+                autocorr = np.fft.irfft(np.abs(np.fft.rfft(audio, n=4096)) ** 2, n=4096)
+                voiced = float(np.max(autocorr[40:267])) / max(float(autocorr[0]), 1.0)
+                modulation = max(self._speech_levels) / max(min(self._speech_levels), 1.0)
+                if self.ringtone_heard or voiced >= 0.32 or modulation >= 1.8:
+                    self.reason = "auto_speech"
+            elif self.ringtone_heard and self._last_ring is not None:
+                timeout = self.wechat_gap_seconds if self._wechat else self.cellular_gap_seconds
+                recent = [present for ts, present in self._room if timestamp - ts < 1.0]
+                if (timestamp + self.FRAME_SECONDS - self._last_ring >= timeout
+                        and rms >= 4.0
+                        and sum(recent) * self.FRAME_SECONDS + 1e-9 >= self.room_seconds):
+                    self.reason = "auto_ring_stop"
+        if self.reason:
+            self.activated = True
+            return self.reason
+        return None
