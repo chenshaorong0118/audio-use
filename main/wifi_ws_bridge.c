@@ -14,6 +14,7 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -35,6 +36,7 @@ typedef struct {
 
 static bridge_cfg_t s_cfg;
 static EventGroupHandle_t s_wifi_ev;
+static SemaphoreHandle_t s_ws_tx_mux;
 static esp_websocket_client_handle_t s_ws;
 static httpd_handle_t s_httpd;
 static bridge_callbacks_t s_cbs;
@@ -413,10 +415,10 @@ static void start_websocket_client(void)
     esp_websocket_client_config_t ws_cfg = {
         .uri = uri_buf,
         .reconnect_timeout_ms = 2000,
-        .network_timeout_ms = 5000,
-        .buffer_size = 4096,
-        .task_stack = 6144,
-        .ping_interval_sec = 10,
+        .network_timeout_ms = 10000,
+        .buffer_size = 8192,
+        .task_stack = 8192,
+        .ping_interval_sec = 15,
     };
 
     s_ws = esp_websocket_client_init(&ws_cfg);
@@ -475,6 +477,7 @@ esp_err_t wifi_ws_bridge_start(const bridge_callbacks_t *cbs)
     load_bridge_config();
 
     s_wifi_ev = xEventGroupCreate();
+    s_ws_tx_mux = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_sta();
@@ -519,12 +522,19 @@ bool wifi_ws_bridge_is_connected(void)
 
 bool wifi_ws_bridge_send_caller_audio(const uint8_t *pcm, size_t len)
 {
-    if (!wifi_ws_bridge_is_connected() || len == 0 || (len + 1) > sizeof(s_tx_buf)) {
+    if (!wifi_ws_bridge_is_connected() || len == 0 || (len + 1) > sizeof(s_tx_buf) || !s_ws_tx_mux) {
         return false;
     }
-    s_tx_buf[0] = WS_FRAME_UPLINK_CALLER;
-    memcpy(s_tx_buf + 1, pcm, len);
-    int sent = esp_websocket_client_send_bin(s_ws, (const char *)s_tx_buf, (int)(len + 1), pdMS_TO_TICKS(20));
+    if (xSemaphoreTake(s_ws_tx_mux, pdMS_TO_TICKS(50)) != pdTRUE) {
+        return false;
+    }
+    int sent = -1;
+    if (wifi_ws_bridge_is_connected()) {
+        s_tx_buf[0] = WS_FRAME_UPLINK_CALLER;
+        memcpy(s_tx_buf + 1, pcm, len);
+        sent = esp_websocket_client_send_bin(s_ws, (const char *)s_tx_buf, (int)(len + 1), pdMS_TO_TICKS(500));
+    }
+    xSemaphoreGive(s_ws_tx_mux);
     return sent > 0;
 }
 
@@ -532,7 +542,7 @@ void wifi_ws_bridge_send_status(bool usb_mounted, bool spk_active, bool mic_acti
                                 uint32_t spk_rms, uint32_t play_underruns,
                                 uint32_t uac_sample_rate)
 {
-    if (!wifi_ws_bridge_is_connected()) {
+    if (!wifi_ws_bridge_is_connected() || !s_ws_tx_mux) {
         return;
     }
     wifi_ap_record_t ap = { 0 };
@@ -551,7 +561,10 @@ void wifi_ws_bridge_send_status(bool usb_mounted, bool spk_active, bool mic_acti
                      (unsigned long)uac_sample_rate,
                      s_sta_ip,
                      rssi);
-    if (n > 0) {
-        esp_websocket_client_send_text(s_ws, msg, n, pdMS_TO_TICKS(20));
+    if (n > 0 && xSemaphoreTake(s_ws_tx_mux, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (wifi_ws_bridge_is_connected()) {
+            esp_websocket_client_send_text(s_ws, msg, n, pdMS_TO_TICKS(500));
+        }
+        xSemaphoreGive(s_ws_tx_mux);
     }
 }

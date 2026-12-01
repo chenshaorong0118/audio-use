@@ -92,7 +92,11 @@ class OpenAIRealtimeProvider(LiveProvider):
         }
         await self.cbs.on_status(f"Connecting OpenAI Realtime ({self.cfg.model})...")
         self._ws = await websockets.connect(
-            url, additional_headers=headers, max_size=8 * 1024 * 1024
+            url,
+            additional_headers=headers,
+            max_size=8 * 1024 * 1024,
+            ping_interval=30,
+            ping_timeout=30,
         )
         self._resampler_16_to_24.reset()
         self._resampler_24_to_16.reset()

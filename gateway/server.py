@@ -75,10 +75,12 @@ class CallHub:
     def __init__(self) -> None:
         self.endpoints: Dict[str, EndpointConn] = {}
         self.active_endpoint_id: Optional[str] = None
+        self.preferred_endpoint_id: Optional[str] = None
         self.ui_clients: Set[WebSocket] = set()
         self.provider: Optional[LiveProvider] = None
         self.active_cfg: Optional[SessionConfig] = None
         self._out_buf = bytearray()
+        self._tone_task: Optional[asyncio.Task[None]] = None
         self._lock = asyncio.Lock()
         self._ep_seq = 0
 
@@ -107,14 +109,14 @@ class CallHub:
         return st
 
     def register_endpoint(self, ws: WebSocket, requested_id: str) -> str:
-        base = requested_id.strip() or "device"
-        if base in self.endpoints:
-            self._ep_seq += 1
-            ep_id = f"{base}-{self._ep_seq}"
-        else:
-            ep_id = base
-        self.endpoints[ep_id] = EndpointConn(endpoint_id=ep_id, ws=ws, status={"connected": True, "board": base})
-        if not self.active_endpoint_id or self.active_endpoint_id not in self.endpoints:
+        ep_id = requested_id.strip() or "device"
+        self.endpoints[ep_id] = EndpointConn(endpoint_id=ep_id, ws=ws, status={"connected": True, "board": ep_id})
+        if self.preferred_endpoint_id == ep_id:
+            self.active_endpoint_id = ep_id
+        elif not self.active_endpoint_id or self.active_endpoint_id not in self.endpoints:
+            self.active_endpoint_id = ep_id
+        elif self.preferred_endpoint_id is None and ep_id == "sticks3":
+            # Auto-focus hardware StickS3 when it comes online unless user explicitly pinned another endpoint
             self.active_endpoint_id = ep_id
         return ep_id
 
@@ -128,6 +130,7 @@ class CallHub:
     async def set_active_endpoint(self, ep_id: str) -> bool:
         if ep_id not in self.endpoints:
             return False
+        self.preferred_endpoint_id = ep_id
         if self.active_endpoint_id != ep_id:
             await self.send_flush()
             self.active_endpoint_id = ep_id
@@ -180,6 +183,8 @@ class CallHub:
                     pass
 
     async def send_flush(self) -> None:
+        if self._tone_task and not self._tone_task.done():
+            self._tone_task.cancel()
         self._out_buf.clear()
         ep = self.active_endpoint
         if ep:
@@ -214,7 +219,18 @@ class CallHub:
         await self.broadcast_ui(
             {"type": "status", "message": f"Injecting 3s clean 440Hz test tone -> {target}"}
         )
-        await self.broadcast_audio_downlink(pcm)
+        if self._tone_task and not self._tone_task.done():
+            self._tone_task.cancel()
+
+        async def _stream_paced() -> None:
+            try:
+                for off in range(0, len(pcm), CHUNK_20MS_BYTES):
+                    await self.broadcast_audio_downlink(pcm[off : off + CHUNK_20MS_BYTES])
+                    await asyncio.sleep(0.018)
+            except asyncio.CancelledError:
+                return
+
+        self._tone_task = asyncio.create_task(_stream_paced())
         return "test_tone_sent"
 
     async def start_session(self, cfg: SessionConfig) -> None:

@@ -100,7 +100,9 @@ class GeminiLiveProvider(LiveProvider):
     async def _connect_once(self) -> None:
         url = f"{GEMINI_WS_ENDPOINT}?key={self.api_key}"
         await self.cbs.on_status(f"Connecting Gemini Live ({self.cfg.model})...")
-        self._ws = await websockets.connect(url, max_size=8 * 1024 * 1024)
+        self._ws = await websockets.connect(
+            url, max_size=8 * 1024 * 1024, ping_interval=30, ping_timeout=30
+        )
         self._resampler_24_to_16.reset()
         await self._ws.send(json.dumps(self._build_setup_msg()))
         self._rx_task = asyncio.create_task(self._recv_loop())
