@@ -1,121 +1,150 @@
-# macOS 端开发与调试指南
+# macOS 安装、刷机与通话诊断
 
-本指南适用于在 **macOS（Apple Silicon / Intel）** 上同时完成：
-1. 跑通 Python 双 Live API 网关并用 Mac 浏览器先调试；
-2. 用 `esptool` 刷入 **M5Stack StickS3** 固件；
-3. 用 macOS 原生 CoreAudio 日志快速排查 USB 描述符问题，再直插 iPhone / Android 真机实测。
+本指南覆盖 Mac 网关、StickS3 刷机/网页配网，以及接 iPhone 通话。已验证的 Mac 结果为 **CoreAudio 免驱枚举、2 秒 tone440 录音（64000/64000 B、peak=8000、440 Hz）及 400 ms 全双工回环（peak=9999/10000、660 Hz、0 dropouts）**；不代表所有 Mac 通话软件或 Mac 型号均已验证。
 
----
-
-## 一、拉取仓库
+## 1. 安装并启动网关
 
 ```bash
 git clone https://github.com/chenshaorong0118/audio-use.git
-cd audio-use
-```
-
----
-
-## 二、3 分钟跑通网关 + 双 Live API（零硬件先测）
-
-```bash
-cd gateway
+cd audio-use/gateway
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-
 cp .env.example .env
-# 用你喜欢的编辑器填入 GEMINI_API_KEY / OPENAI_API_KEY
 open -e .env
 ```
 
-启动服务：
+填写至少一个 API key。示例配置与网关默认一致：Gemini Live `gemini-3.8-live` / `Puck`；OpenAI Realtime **GA** `gpt-realtime-2.1` / `marin`。OpenAI 使用高 eagerness 的 `semantic_vad`，插话时发送 `response.cancel`。控制台可通过模型/音色下拉修改会话设置，并选择中文/英文语言锁定或自动语言。
 
 ```bash
-python3 -m unittest discover -s tests -v
-python3 server.py
+python -m unittest discover -s tests -v
+python server.py
 ```
 
-1. 浏览器打开 `http://127.0.0.1:8765`，点 **启动 AI 通话会话** → **浏览器麦克风试聊**，先验证 Gemini Live 与 OpenAI Realtime 双方语音畅通。
-2. 查 Mac 局域网 IP（供 StickS3 连过来）：
-   ```bash
-   ipconfig getifaddr en0
-   ```
-   若系统弹窗询问是否允许 Python 接收传入网络连接，点 **允许**。
+打开 **`http://127.0.0.1:8765`**，选择提供方、模型、音色、语言和音频端点，启动会话。可先点浏览器麦克风试聊检查 API、字幕及插话。
 
----
-
-## 三、刷入云端编译好的 StickS3 固件（无需装 ESP-IDF）
-
-### 1. 安装 `esptool`
+Mac 网关与板子应在可互通的局域网，查看网关 Wi-Fi IP：
 
 ```bash
-pip3 install --user esptool
-# 或使用 gateway 虚拟环境：source gateway/.venv/bin/activate && pip install esptool
+ipconfig getifaddr en0
 ```
 
-### 2. 让 StickS3 进入下载模式并查找串口
+实际网卡不一定是 `en0`，也可查看系统设置中的网络详情。允许 Python 接收传入网络连接，并确认防火墙/路由器放行 **TCP 8765（HTTP/WebSocket）和 UDP 8766（硬件音频）**。UDP 使用 `GATEWAY_PORT + 1`；修改端口时，固件配网页面的 WebSocket URL 也需同步修改。不要给板子填写 `127.0.0.1`。
 
-1. 用数据线将 StickS3 插到 Mac；
-2. **长按 StickS3 侧面 PWR/Reset 键约 2 秒**，看到内部绿灯闪烁后松开；
-3. 查看出现的串口：
-   ```bash
-   ls /dev/cu.usbmodem*
-   ```
+`GATEWAY_TOKEN` 只认证 `/ws/device`，不保护 UDP 或控制台。当前网关与配网页面应在可信局域网运行。
 
-### 3. 一键刷入合并固件（地址 `0x0`）
+## 2. 选择 CI 固件
+
+从成功的 [GitHub Actions 构建](https://github.com/chenshaorong0118/audio-use/actions) 下载并解压 `audio-use-sticks3-<variant>`：
+
+| 变体 | USB | 用途 |
+|---|---|---|
+| `bridge` | 16 kHz | Wi-Fi 网关，内部原生 16 kHz。 |
+| **`bridge48k`** | **48 kHz** | **推荐 iOS VoIP / 微信**；相位连续 3:1 DSP 接内部 16 kHz。 |
+| `loopback` | 16 kHz | 离线 400 ms 数字回环。 |
+| `loopback48k` | 48 kHz | 离线回环，包含 48↔16 kHz DSP。 |
+| `tone440` | 16 kHz | 离线 440 Hz 间歇麦克风音与扬声器电平监控。 |
+
+所有变体为同步 UAC 2.0、16 位单声道 + HID，无显式反馈端点；CI 使用 ESP-IDF v5.4。48 kHz 模式在 USB 回调之间保留 DSP 相位，三样本均值抽取与线性插值转换；**Wi-Fi 音频仍是 20 ms、16 kHz PCM16**。
+
+## 3. 刷写 StickS3
+
+在 gateway 虚拟环境中安装 esptool：
 
 ```bash
-esptool.py --chip esp32s3 --port /dev/cu.usbmodem1101 write_flash 0x0 audio-use-sticks3-tone440-merged.bin
+python -m pip install esptool
 ```
 
-刷完后：**拔掉 USB 线 → 双击侧面 PWR 键彻底断电 → 重新插回 Mac**。
-
----
-
-## 四、macOS 专属排雷利器（先在 Mac 验通，再插 iPhone）
-
-macOS 与 iOS 共享底层 CoreAudio / USB Audio 协议栈，但 macOS 可以直接看详细系统日志：
-
-1. **检查设备树识别**：
-   ```bash
-   system_profiler SPUSBDataType | grep -A 15 -i "AudioUse"
-   ```
-2. **检查音频输入输出设备**：
-   - 打开 **系统设置 → 声音**，确认输出与输入中均出现 **`AudioUse Headset`**。
-   - 打开 **QuickTime Player → 新建音频录制**，麦选 `AudioUse Headset`（刷 `tone440` 固件时应看到电平跳动并录到 440Hz 间歇哔声）。
-3. **抓 CoreAudio / USB 驱动报错日志**（如果枚举失败或无声）：
-   ```bash
-   log stream --predicate 'subsystem == "com.apple.driver.AppleUSBAudio" OR process == "coreaudiod"' --info
-   ```
-   然后插拔一次 StickS3，把报错行直接复制发出来即可精准定位描述符字段。
-
----
-
-## 五、macOS 本地安装 ESP-IDF 编译 `bridge` 固件（写入自己的 Wi-Fi）
+用数据线连接 Mac，长按 StickS3 侧面 PWR/Reset 约 2 秒，绿灯闪烁后松开，查看下载模式串口：
 
 ```bash
-# 1. 安装前置工具
-brew install cmake ninja dfu-util
+ls /dev/cu.usbmodem*
+```
 
-# 2. 克隆 ESP-IDF v5.4（一次性，约 1GB）
-mkdir -p ~/esp && cd ~/esp
-git clone -b v5.4 --recursive https://github.com/espressif/esp-idf.git
-cd ~/esp/esp-idf && ./install.sh esp32s3
+UAC 运行时 USB 被声卡占用，不会出现普通串口。下列命令替换实际串口和固件路径；首次安装使用合并镜像 **`0x0`**：
 
-# 3. 回到本项目配置 Wi-Fi 与网关 IP 并编译刷机
+```bash
+python -m esptool --chip esp32s3 --port /dev/cu.usbmodemXXXX write_flash 0x0 audio-use-sticks3-bridge48k-merged.bin
+```
+
+刷完拔线，必要时双击侧面 PWR 彻底断电，再重新连接。
+
+**后续升级并保留 Wi-Fi：**同一分区布局下，仅刷 Artifact 中的应用镜像 **`esp32_uac_call_poc.bin` 到 `0x10000`**，不执行整片擦除，即保留 NVS Wi-Fi、网关 URL 和 token。不要把合并镜像当成应用镜像刷到 `0x10000`。
+
+```bash
+python -m esptool --chip esp32s3 --port /dev/cu.usbmodemXXXX write_flash 0x10000 esp32_uac_call_poc.bin
+```
+
+## 4. SoftAP + NVS 网页配网
+
+`bridge` / `bridge48k` 没有 Wi-Fi 设置时：
+
+1. 在 Mac 或手机连接 **`AudioUse-Setup`**。
+2. 手动打开 **`http://192.168.4.1`**；不依赖系统自动弹出配网页面。
+3. 填入 Wi-Fi SSID/密码、**`ws://<Mac局域网IP>:8765/ws/device`** 及可选网关 token。
+4. 保存到 NVS 后自动重启；让 Mac 回到与板子互通的网络，在控制台确认端点状态。
+
+STA 多次联网失败会开启配网 AP；联网成功后关闭 AP 以减少 AP/STA 信道争用。STA 模式仍可在 **`http://<esp32-ip>/`** 修改设置，IP 可从控制台设备心跳或路由器查看。
+
+`sdkconfig.defaults` 已设 **`CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048`**，适配现代 Safari/Chrome 请求头。个人 Wi-Fi 设置无需编入固件；不要提交 NVS 导出或含个人凭据的构建产物。
+
+## 5. 在 Mac 检查 USB 音频
+
+```bash
+system_profiler SPUSBDataType
+```
+
+在系统设置 → 声音、音频 MIDI 设置中确认 **`AudioUse Headset`** 输入/输出。`tone440` 下可用 QuickTime 新建音频录制并选择该输入，检查间歇 440 Hz 音。回环测试刷 `loopback` / `loopback48k`，将播放和录音都路由至板子，检查延迟后的回录；使用耳机避免声学回授。
+
+已报告的 CoreAudio 结果：
+
+| 检查 | 实测 |
+|---|---|
+| 免驱枚举 | 已通过。 |
+| 2 秒 `tone440` 录音 | **64000/64000 B，peak=8000，440 Hz**。 |
+| 400 ms 全双工 loopback | **peak=9999/10000，660 Hz，0 dropouts**。 |
+
+QuickTime 录音适合人工听检；上述定量 PCM 结果不能仅从 QuickTime 文件大小推导。枚举失败时可在插拔时观察系统日志：
+
+```bash
+log stream --predicate 'subsystem == "com.apple.driver.AppleUSBAudio" OR process == "coreaudiod"' --info
+```
+
+## 6. 接 iPhone 实时通话
+
+将已配网的 **`bridge48k`** StickS3 接到 USB-C iPhone，在 Mac 控制台选择硬件端点与提供方并启动会话，按通话界面确认音频路由。硬件音频经 **UDP 8766**，每包 8 B `AU`/type/flags/seq_le 头 + 640 B PCM16；WebSocket 8765 只承担硬件 JSON 状态、flush、HID hook 控制。UDP 避免旧 TCP 音频通路的 HoL 阻塞，但不保证包送达。电脑虚拟声卡桥接仍使用 WebSocket 音频回退格式。
+
+**已验证：**USB-C iPhone + StickS3 `bridge48k`，Gemini Live 与 OpenAI Realtime GA，蜂窝电话及微信语音端到端通话；连续全双工通话记录 **165 秒、0 断连、0 `tx_fail`、0 削波**。该记录不代表每种组合都分别跑过 165 秒，也不是所有网络的稳定性保证。
+
+**HID 限制：**自动挂断已实现 Consumer Play/Pause **`0xCD`** + Telephony Drop **`0x26`**，但大陆版微信缺少 CallKit，自动挂断未验证；**iOS 蜂窝电话 HID 挂断仍在验证中**。Lightning iPhone 需 **OTG/Camera Adapter**，普通 USB-C 转 Lightning 充电线不能替代；Lightning 通话及 Android USB-C 真机结果尚未验证。
+
+## 7. 监听、遥测与本地分析
+
+控制台支持实时 Mac 双通道监听（对方 / AI），可在同一页面切换硬件或电脑桥接端点。网关提供 `UplinkAGC`、语言锁定，以及基于单调时钟的 20 ms 下行节拍器（初始短暂预填抖动缓冲）。
+
+结构化 JSONL 与双路 16 kHz WAV 输出至已忽略的 `gateway/logs/`。**WAV 默认录制**；在 `.env` 设置 `AUDIO_DEBUG_WAV=0` 后重启可禁用，JSONL 遥测仍保留。仅在参与者知情同意下录制，并在本地管理可能含通话内容的文件。
+
+从 `gateway/` 分析：
+
+```bash
+python analyze_call.py
+# 或指定日志文件：python analyze_call.py logs/<call-file>.jsonl
+```
+
+`/api/metrics` 提供当前指标；分析器汇总断连、`tx_fail`、节拍队列和 WAV 峰值/削波。`tx_fail=0` 不等于证明 UDP 零丢包。实现与完整验收矩阵见 [PROTOCOL.md](PROTOCOL.md)；零硬件 Mac 虚拟声卡接法见 [DESKTOP-WECHAT.md](DESKTOP-WECHAT.md)。
+
+## 8. 可选：本地 ESP-IDF 构建
+
+预编译桥接固件可通过网页配网，通常不需要本地编译。修改固件时使用 ESP-IDF v5.4，在仓库根目录执行：
+
+```bash
 source ~/esp/esp-idf/export.sh
-cd /path/to/esp32-uac-call-poc
+cd /path/to/audio-use
 idf.py set-target esp32s3
-idf.py menuconfig   # 进入 AudioUse UAC AI Bridge (StickS3) 填 Wi-Fi 与 ws://<Mac IP>:8765/ws/device
+idf.py menuconfig
 idf.py build
-idf.py -p /dev/cu.usbmodemXXXX flash
 ```
 
----
+菜单当前名为 `CallStick UAC AI Bridge (StickS3)`；保留 Wi-Fi 凭据为空并使用门户配网。构建 `bridge48k` 时使用 `CONFIG_UAC_SAMPLE_RATE=48000`；具体模式覆盖见 `.github/workflows/build.yml`。本地 `build/esp32_uac_call_poc.bin` 也可按上面的 `0x10000` 应用升级步骤刷入。
 
-## 六、Win / Mac 双端协作 Git 规范
-
-- 两边改完代码或文档前先 `git pull --rebase`；
-- `sdkconfig`（含 Wi-Fi 密码）和 `gateway/.env`（含 API Key）已被 `.gitignore` 忽略，**切勿强行 `git add -f`**；
-- 修改 `main/` 固件后推送到 `main`，GitHub Actions 会自动在云端重新编译三套 StickS3 固件，另一台电脑直接下载最新 Artifact 即可刷机。
+不要提交 `sdkconfig`、`.env`、日志/WAV 或本地启动/测试脚本。仓库 CI 配置五种固件构建与网关测试；构建通过不代替真实硬件验证。

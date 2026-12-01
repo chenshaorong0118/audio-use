@@ -2,131 +2,120 @@
 
 # audio-use
 
-**一颗 \$5–\$25 的 ESP32-S3，给任意设备装上硬件级 *Audio Use*。**
+**用 ESP32-S3 将 USB 耳麦音频接入实时语音 AI。**
 
-将 **ESP32-S3（M5Stack StickS3 / XIAO ESP32S3）** 变成一副免驱 **USB-C 全双工耳麦（UAC 2.0 + HID 线控）**，让实时语音大模型（**Gemini Live API** / **OpenAI Realtime API**）直接跨 **iOS / Android / macOS / Windows** 完成听、说、打断、按 DTMF 语音菜单与挂断——手机零 App、免越狱、不依赖辅助功能。
+M5Stack StickS3 作为免驱 **UAC 2.0 全双工耳麦 + HID** 插入手机或电脑，经 Wi-Fi 将通话音频交给 Python 网关，对接 **Gemini Live** 或 **OpenAI Realtime GA**。已测设备与剩余限制见下方矩阵。
 
 [![Build StickS3 Firmware & Test Gateway](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml/badge.svg)](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml)
-![Target](https://img.shields.io/badge/Hardware-ESP32--S3%20%2F%20StickS3-blue)
-![Protocol](https://img.shields.io/badge/USB-UAC%202.0%20Sync%20%2B%20HID%20Telephony-green)
-![AI](https://img.shields.io/badge/Voice%20AI-Gemini%20Live%20%7C%20OpenAI%20Realtime-orange)
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Windows 指南](docs/SETUP-WINDOWS.md) · [macOS 指南](docs/SETUP-MACOS.md) · [电脑微信/会议接管](docs/DESKTOP-WECHAT.md) · [协议与测试矩阵](docs/PROTOCOL.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Windows 指南](docs/SETUP-WINDOWS.md) · [macOS 指南](docs/SETUP-MACOS.md) · [电脑微信/会议](docs/DESKTOP-WECHAT.md) · [协议与测试矩阵](docs/PROTOCOL.md)
 
 </div>
 
----
+## 工作方式
 
-## 为什么做 *Audio Use*？
-
-今天大家都在谈 **Computer Use**、**Browser Use**、**Phone Use**——核心都是看屏幕、点按钮。  
-但现实世界里大量高频事务只发生在**实时声音通道**里：接快递/外卖电话、打客服过语音菜单、医院/餐厅预约、微信语音和线上会议。
-
-纯软件路线在这里处处碰壁：
-- 手机系统严格沙盒隔离通话音频，第三方 App 无法直接读取或注入蜂窝电话、微信、FaceTime 的实时语音；
-- 用 Live Captions + Live Speech 曲线拼接，每轮要等 5–10 秒，口音易错，强制播报转写提示，且 FaceTime 直接禁捕；
-- 走传统 SIP 语音网关要另买号码，根本接管不了你自己的微信、FaceTime 或个人手机号。
-
-**我们的思路极其朴素：插一根标准 USB-C 有线耳麦。**  
-对 iOS、Android、macOS、Windows 来说，它就是一副最普通的免驱耳麦（`0x0402`）带线控挂断键（`HID Telephony 0x0B`）。而在 USB-C 插头背后，ESP32-S3 把 20 ms 双向语音流经 Wi-Fi 交给轻量网关，无缝对接 Gemini Live 或 OpenAI Realtime。
-
-> **务实说明**：这是一个正在实测推进的硬核开源原型，不是画大饼的 PPT。下方[实机验证进度表](#实机验证进度)如实区分了“已真机验证”与“待逐台实测”的内容。
-
----
-
-## 为什么是 *Audio Use*（而不只是麦克风桥接器）
-
-| 能力原语 | 当前实现方式 |
-|---|---|
-| **四平台统一免驱音频** | 自定义 TinyUSB **UAC 2.0 Synchronous** 描述符（16 kHz / 16-bit 单声道，`0x0402` Headset 终端），**彻底移除 Explicit Feedback 端点**，避开 Windows（16.16）与 Apple（10.14）反馈格式分裂，一份固件通吃 Win / Mac / iOS / Android。 |
-| **真·实时打断（Barge-in）** | 对方插话时网关瞬间下发 `{"type":"flush"}`，ESP32-S3 立刻清空本地播放环形缓冲，避免 AI 继续抢话。 |
-| **通过声音执行动作（`press_dtmf`）** | 内置标准 ITU-T Q.23 双音多频音频合成器；遇到客服“转人工请按 0”，AI 直接调用 `press_dtmf("0")` 把按键音灌入电话上行，**完全不用碰手机屏幕**。 |
-| **硬件线控挂断（`hang_up`）** | 标准 USB **HID Telephony（`Usage Page 0x0B`）** 提供 Hook Switch（`0x20`）和 Phone Mute（`0x2F`），支持 AI 对话结束自动挂断或网页一键静音。 |
-| **双 Live 模型无缝切换** | 轻量 Python FastAPI 网关内置 **Gemini Live API**（`gemini-3.8-live`）与 **OpenAI Realtime API**（`gpt-realtime-2.1` / `2.1-mini`）适配器，自动完成 16k↔24k 连续重采样、实时双边字幕和通话中“机主文字提词”。 |
-| **同时支持零硬件电脑端模式** | 接管电脑版微信语音 / 腾讯会议 / Zoom 时，既可以直接插 StickS3 免装驱动，也可以用 `gateway/desktop_audio_bridge.py` + 虚拟声卡（VB-Cable / VoiceMeeter / BlackHole）零硬件运行。 |
-
----
-
-## 系统架构
+主机将板子识别为普通 USB 耳麦（`AudioUse Headset`，终端类型 `0x0402`），通过系统 USB 音频能力路由通话，无需手机 App 或越狱。兼容性取决于具体设备和通话软件；Android 尚未真机验证。
 
 ```text
-[iOS / Android / macOS / Windows]   (免驱插上即用 · 电话 / 微信 / FaceTime / 腾讯会议 / Zoom)
-        │  ▲  USB-C: Synchronous UAC 2.0 Headset (0x0402, 16kHz Mono) + HID Telephony (0x0B)
-        ▼  │
-[ESP32-S3 固件 (M5Stack StickS3 · 纯 ESP-IDF v5.4)]
-        │  ▲  Wi-Fi STA <-> WebSocket (20ms PCM16 二进制帧 + flush / hook JSON)
-        ▼  │
-[Audio Use Python 网关 (Windows / macOS / Linux)]
-  ├── Web 控制台（切模型 / 改通话任务 / 实时字幕 / 文字提词 / DTMF / 浏览器试聊）
-  ├── GeminiLiveProvider     (16k 入 / 24k 出, sessionResumption, interrupted, 工具调用)
-  ├── OpenAIRealtimeProvider (24k 入 / 24k 出, semantic_vad, 打断清空, 工具调用)
-  └── 可选 desktop_audio_bridge.py（电脑端虚拟声卡零硬件直连微信/会议）
+手机 / 电脑（USB 音频主机）
+        ⇅ USB-C：同步 UAC 2.0，PCM16 单声道，16 或 48 kHz + HID
+M5Stack StickS3（ESP32-S3，ESP-IDF v5.4）
+        ⇅ Wi-Fi：UDP 8766 — 20 ms、16 kHz PCM16 音频
+        ⇅ WebSocket 8765 /ws/device — JSON 状态、flush、HID hook
+Python 网关（macOS / Windows / Linux）
+        ├── Gemini Live：gemini-3.8-live（16 kHz 入 / 24 kHz 出）
+        ├── OpenAI Realtime GA：gpt-realtime-2.1（24 kHz 双向）
+        ├── Web 控制台：模型/音色、语言、端点切换、监听
+        └── 可选电脑虚拟声卡桥接：WebSocket 音频回退通路
 ```
 
----
+硬件音频已从 TCP 通路迁移到**无连接 UDP**，消除 TCP 队头阻塞（HoL）及旧音频通路中观测到的断连。每帧 **648 B**：8 B 头（`AU` + type + flags + `seq_le`，32 位小端序号）加 **640 B PCM16**（16 kHz 下 320 样本，即 20 ms）。UDP 不重传丢包，也不保证送达。WebSocket 保留 JSON 控制，并为电脑虚拟声卡桥接提供音频回退格式。详见[协议](docs/PROTOCOL.md)。
 
-## 实机验证进度
+## 网关能力
 
-严格区分**已实测事实**与**待真机验收项**：
+- **双实时提供方**：Gemini Live（`gemini-3.8-live`）和 OpenAI Realtime **GA**（`gpt-realtime-2.1`，默认音色 `marin`）。OpenAI 使用高 eagerness 的 `semantic_vad`，插话时显式发 `response.cancel`；打断会清空网关音频队列并向设备发 flush。
+- **音频处理**：16↔24 kHz 流式重采样、带噪声门与增益上限的 `UplinkAGC`、基于单调时钟的 **20 ms 下行节拍器**（启动时短暂突发填充设备抖动缓冲）。
+- **Web 控制台**：模型/音色下拉选择、中文/英文语言锁定或自动语言、实时双边字幕、机主文字提词、浏览器麦克风试聊、多硬件/电脑桥接端点切换。
+- **Mac 实时双通道通话监听**：在浏览器监听对方与 AI 两路音频；建议戴耳机避免声学回授。
+- **通话动作**：DTMF 合成（`press_dtmf`）与 HID 通话命令（`hang_up`）。命令已实现，但主机/软件能否真正挂断需逐项实测。
+- **诊断**：结构化 JSONL 遥测、`/api/metrics`，以及 `gateway/analyze_call.py` 本地双路 WAV 分析。输出位于已忽略的 `gateway/logs/`；WAV 录制默认开启（`AUDIO_DEBUG_WAV=1`），设 `AUDIO_DEBUG_WAV=0` 可关闭。
+- **零硬件电脑模式**：`gateway/desktop_audio_bridge.py` 通过 BlackHole / VB-Cable / VoiceMeeter 对接同一网关，见[电脑端指南](docs/DESKTOP-WECHAT.md)。
 
-| 验证项 | 状态 | 实测证据 / 备注 |
+## 实机验证矩阵
+
+以下是已报告的真实硬件结果，不代表全部系统、软件与 HID 操作均通过。165 秒是一次实测连续通话记录，不是所有网络条件下的保证。
+
+| 平台 / 项目 | 已验证结果 / 剩余工作 |
+|---|---|
+| **Windows 11 + StickS3** | 免驱枚举；2 秒 `tone440` 录音 **64000/64000 B**。 |
+| **macOS CoreAudio + StickS3** | 免驱枚举；2 秒 `tone440` 录音 **64000/64000 B、peak=8000、440 Hz**；全双工 **400 ms 回环：peak=9999/10000、660 Hz、0 dropouts**。这是本地音频测试，不代表所有 Mac 通话软件都已验证。 |
+| **iOS USB-C iPhone + StickS3 `bridge48k`** | 已验证经 **UDP 8766**，使用 **Gemini Live 与 OpenAI Realtime GA** 完成端到端**蜂窝电话及微信语音**。连续全双工通话记录：**165 秒、0 断连、0 `tx_fail`、0 削波**。 |
+| **HID 自动挂断** | 已实现 Consumer Play/Pause **`0xCD`** + Telephony Drop **`0x26`**。大陆版微信缺少 CallKit，自动挂断未验证；**iOS 蜂窝电话 HID 挂断仍在验证中**。 |
+| **Lightning iPhone** | 需要 **OTG/Camera Adapter（相机转接器）**，普通 USB-C 转 Lightning 充电线不能替代；此处不宣称 Lightning 通话已验证。 |
+| **Android USB-C** | **仍待真机验证**，包括 USB 音频路由及通话控制。 |
+
+CI 配置包含网关测试与下方五种固件构建；工作流配置本身不证明某次 GitHub Actions 已通过。硬件实测与 CI 检查分开记录。
+
+## 固件变体
+
+所有变体均为同步 UAC 2.0、PCM16 单声道 + HID，不设显式反馈端点。CI 使用 ESP-IDF v5.4，Artifact 名称为 `audio-use-sticks3-<variant>`。
+
+| 变体 | USB 采样率 | 用途 |
 |---|---|---|
-| **ESP-IDF v5.4 云端 CI 编译**（`bridge`/`loopback`/`tone440`） | ✅ 已验证 | GitHub Actions 4/4 全绿，每次推送自动产出可直接刷写的合并 `.bin` |
-| **网关 DSP（16k↔24k 重采样与 DTMF 合成）** | ✅ 已验证 | `gateway/tests/test_audio_dsp.py` CI 单元测试通过 |
-| **Windows 11 + M5Stack StickS3 免驱枚举** | ✅ 已验证 | 自动识别为 `耳机 (AudioUse Audio)` 播放+录音双端点及 `HID-compliant headset`，`ConfigManagerErrorCode = 0`（零黄标；更名前以 `CallStick` 字符串实测，描述符结构未变） |
-| **Windows 11 + StickS3 真实录音（`tone440`）** | ✅ 已验证 | WinMM 实录 2 秒：`64000 / 64000 bytes` 零丢包，`peak = 7961`（理论 8000），`active_ratio = 38.8%`（理论 40%） |
-| **macOS**（免驱识别 + FaceTime / 微信回环） | ⏳ 待真机实测 | 同份 Synchronous UAC 2.0 固件，步骤见 [docs/SETUP-MACOS.md](docs/SETUP-MACOS.md) |
-| **iOS USB-C**（语音备忘录 / 蜂窝电话 / 微信 / FaceTime） | ⏳ 待真机实测 | 需逐项核对双向路由与息屏稳定性 |
-| **Android USB-C**（录音机 / 蜂窝电话 / 微信） | ⏳ 待真机实测 | 验收矩阵见 [docs/PROTOCOL.md](docs/PROTOCOL.md) |
-| **端到端 AI 通话**（`bridge` + Gemini/OpenAI Live） | ⏳ 待真机实测 | 浏览器试聊模式现已可用，下一步接 StickS3 实战 |
+| `bridge` | 16 kHz | Wi-Fi 网关桥接，内部原生 16 kHz。 |
+| **`bridge48k`** | **48 kHz** | **推荐 iOS VoIP / 微信使用**。USB 48 kHz 与内部 16 kHz 之间进行相位连续 3:1 DSP（三样本均值抽取、线性插值）；网络音频始终为 16 kHz。 |
+| `loopback` | 16 kHz | 离线 400 ms 全双工数字回环。 |
+| `loopback48k` | 48 kHz | 离线回环，使用同一套 48↔16 kHz DSP。 |
+| `tone440` | 16 kHz | 离线 440 Hz 间歇麦克风测试音及扬声器电平监控。 |
 
----
+## 快速上手
 
-## 10 分钟快速上手
-
-### 1. 零硬件先跑通网关与双 Live API
+### 1. 启动网关
 
 ```bash
 git clone https://github.com/chenshaorong0118/audio-use.git
 cd audio-use/gateway
-python -m venv .venv
-# Windows: .\.venv\Scripts\Activate.ps1   |   macOS/Linux: source .venv/bin/activate
+python3 -m venv .venv
+source .venv/bin/activate  # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-cp .env.example .env   # 填入 GEMINI_API_KEY 和/或 OPENAI_API_KEY
+cp .env.example .env      # Windows PowerShell: Copy-Item .env.example .env
+# 编辑 .env：填 GEMINI_API_KEY 和/或 OPENAI_API_KEY
 python server.py
 ```
 
-浏览器打开 `http://127.0.0.1:8765`，选 **Gemini Live** 或 **OpenAI Realtime**，点 **启动 AI 通话会话** → **浏览器麦克风试聊**，不碰硬件就能先把双家 Live API、插话打断、文字提词和 DTMF 调通。
+打开 `http://127.0.0.1:8765`，选择提供方、模型、音色、语言及端点，启动会话。可先用浏览器麦克风试聊验证 API。硬件模式需在网关局域网接口放行 **TCP 8765 和 UDP 8766**。UDP 端口由 `GATEWAY_PORT + 1` 决定，没有单独的端口环境变量。
 
-### 2. 给 M5Stack StickS3 刷入现成固件（无需本地装 ESP-IDF）
+### 2. 下载并刷写固件
 
-从 [GitHub Actions](https://github.com/chenshaorong0118/audio-use/actions) 下载 `audio-use-sticks3-tone440-merged.bin` 或 `audio-use-sticks3-loopback-merged.bin`，长按 StickS3 侧面 PWR/Reset 键约 2 秒（绿灯闪进入下载模式），从 `0x0` 一键刷入：
+从成功的 [GitHub Actions](https://github.com/chenshaorong0118/audio-use/actions) 构建下载并解压 Artifact。iPhone 通话选 `bridge48k`；离线 USB 测试选 `tone440` / `loopback`。长按 StickS3 侧面 PWR/Reset 键约 2 秒，绿灯闪烁后选择出现的串口。
+
+首次安装：合并镜像刷到 **`0x0`**。
 
 ```bash
-esptool.py --chip esp32s3 --port <串口> write_flash 0x0 audio-use-sticks3-tone440-merged.bin
+python -m pip install esptool
+python -m esptool --chip esp32s3 --port <串口> write_flash 0x0 audio-use-sticks3-bridge48k-merged.bin
 ```
 
-详细文档：
-- **Windows 端完整手册**：[docs/SETUP-WINDOWS.md](docs/SETUP-WINDOWS.md)
-- **macOS 端完整手册**：[docs/SETUP-MACOS.md](docs/SETUP-MACOS.md)
-- **电脑端接管微信语音 / 腾讯会议 / Zoom**：[docs/DESKTOP-WECHAT.md](docs/DESKTOP-WECHAT.md)
-- **通信协议与四平台测试矩阵**：[docs/PROTOCOL.md](docs/PROTOCOL.md)
+后续同一分区布局的应用升级：仅将 Artifact 中的 **`esp32_uac_call_poc.bin` 刷到 `0x10000`**，保留 NVS 中的 Wi-Fi、网关 URL 与 token，不执行整片擦除。合并镜像用于首次安装，不作为保留 NVS 的升级步骤。
 
----
+```bash
+python -m esptool --chip esp32s3 --port <串口> write_flash 0x10000 esp32_uac_call_poc.bin
+```
 
-## 路线图
+### 3. 网页配网，无需重编译
 
-- [x] StickS3 四平台 Synchronous UAC 2.0（`0x0402`）+ HID Telephony（`0x0B`）固件
-- [x] 统一 Python 网关（Gemini Live + OpenAI Realtime + DTMF + Web 控制台）
-- [x] Windows 11 真机免驱枚举与 16 kHz 零丢包录音验证
-- [x] 电脑端零硬件虚拟声卡桥接（`desktop_audio_bridge.py`）
-- [ ] 完成 iOS（蜂窝/微信/FaceTime）、Android、macOS 真机双向路由矩阵实测
-- [ ] 软 AP 网页配网（NVS 保存家里 Wi-Fi + 手机热点，免重编换网）
-- [ ] 可选 IMA-ADPCM / Opus 压缩适配弱网手机热点
-- [ ] StickS3 屏幕实时状态显示 + 实体键一键静音/真人接管
+`bridge` / `bridge48k` 首次启动时连接 **`AudioUse-Setup`**，手动打开 **`http://192.168.4.1`**，填写 Wi-Fi、`ws://<网关局域网IP>:8765/ws/device` 及可选 token，保存到 NVS 后重启。STA 多次连接失败也会开启配网 AP；成功联网后切回 STA，仍可访问 **`http://<esp32-ip>/`** 修改设置。
 
----
+`sdkconfig.defaults` 已设 **`CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048`**，容纳现代 Safari/Chrome 请求头。无需将个人 Wi-Fi 凭据编入固件。
 
-## 合规提示
+`GATEWAY_TOKEN` 仅检查 `/ws/device` WebSocket；**不认证 UDP 音频或 Web 控制台**。当前网关及配网页面应在可信局域网使用。
 
-请遵守所在地区的通话录音与 AI 语音告知法规，仅在双方知情同意的通话中使用与测试。
+## 后续验证
+
+- Android USB-C 枚举、双向音频路由及真实通话。
+- iOS 蜂窝电话 HID 挂断，以及各通话软件的 HID 行为；大陆版微信无 CallKit 集成。
+- 更多设备、通话软件与超出当前测量时长的网络稳定性测试。
+
+## 使用与数据
+
+遵守当地通话录音及 AI 告知要求，仅在参与者知情同意的通话中使用和测试。本地遥测可能包含字幕及录音。不要提交 `.env`、个人 Wi-Fi 设置、日志、WAV 或本地启动/测试脚本。

@@ -2,131 +2,120 @@
 
 # audio-use
 
-**Hardware-level *Audio Use* for any device — powered by a $5–$25 ESP32-S3.**
+**A USB headset bridge for real-time voice AI, built on ESP32-S3.**
 
-Turn an ESP32-S3 (M5Stack StickS3 / XIAO ESP32S3) into a driverless **USB-C full-duplex headset (UAC 2.0 + HID Telephony)** so Realtime Voice AI agents (**Gemini Live API** / **OpenAI Realtime API**) can listen, speak, interrupt, navigate IVR menus via DTMF, and hang up across **iOS, Android, macOS, and Windows** — with zero phone apps, no jailbreak, and no Accessibility hacks.
+Connect a M5Stack StickS3 to a phone or computer as a driverless **UAC 2.0 full-duplex headset + HID**. The board carries call audio over Wi-Fi to a Python gateway running **Gemini Live** or **OpenAI Realtime GA**. See the verification matrix for tested devices and remaining limitations.
 
 [![Build StickS3 Firmware & Test Gateway](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml/badge.svg)](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml)
-![Target](https://img.shields.io/badge/Hardware-ESP32--S3%20%2F%20StickS3-blue)
-![Protocol](https://img.shields.io/badge/USB-UAC%202.0%20Sync%20%2B%20HID%20Telephony-green)
-![AI](https://img.shields.io/badge/Voice%20AI-Gemini%20Live%20%7C%20OpenAI%20Realtime-orange)
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Windows Setup](docs/SETUP-WINDOWS.md) · [macOS Setup](docs/SETUP-MACOS.md) · [Desktop WeChat / Meeting](docs/DESKTOP-WECHAT.md) · [Protocol & Matrix](docs/PROTOCOL.md)
 
 </div>
 
----
+## How it works
 
-## Why *Audio Use*?
-
-We already have **Computer Use**, **Browser Use**, and **Phone Use** — all built around pixels, clicks, and UI trees.  
-Yet a huge part of real-world tasks happens purely over **live audio**: phone calls, customer support IVR menus, courier/delivery calls, clinic appointments, and voice meetings.
-
-Software-only call agents hit hard OS walls:
-- Mobile OSes sandbox call audio (no app can capture/inject cellular or WeChat/FaceTime audio directly);
-- Workarounds like Live Captions + Live Speech add 5–10 seconds of turn latency, break on accents, announce transcription, and fail on FaceTime;
-- SIP trunking requires separate phone numbers and never touches your personal WeChat, FaceTime, or Teams calls.
-
-**Our approach is deliberately boring and universal:** plug in a standard USB-C wired headset.  
-To iOS, Android, macOS, and Windows, `audio-use` is just an ordinary class-compliant headset (`0x0402`) with a physical hook-switch button (`HID Telephony 0x0B`). Behind the USB-C plug, an ESP32-S3 streams 20 ms full-duplex PCM16 frames over Wi-Fi to a lightweight gateway driving Gemini Live or OpenAI Realtime.
-
-> **Honest status:** This is an active, working hardware/software prototype — not hypeware. See the [Verification Matrix](#verification-matrix) below for exactly what is verified on real hardware today and what still needs device-by-device testing.
-
----
-
-## What Makes It *Audio Use* (Not Just a Mic Bridge)
-
-| Primitive | How It Works |
-|---|---|
-| **Driverless Cross-Platform Audio** | Custom TinyUSB **UAC 2.0 Synchronous** descriptor (16 kHz / 16-bit mono, Terminal `0x0402` Headset) with **no Explicit Feedback EP**, avoiding the classic Windows (`16.16`) vs. Apple (`10.14`) feedback format split so one firmware targets Windows, macOS, iOS, and Android. |
-| **True Barge-In (Interrupt)** | When the human caller speaks over the AI, the gateway sends `{"type":"flush"}` and the ESP32-S3 immediately clears its playback ring buffer instead of talking over them. |
-| **Act Through Sound (`press_dtmf`)** | Built-in ITU-T Q.23 dual-tone synthesizer lets the AI call `press_dtmf("0")` to navigate phone trees ("Press 0 for operator") directly through audio — no screen touching required. |
-| **Hardware Call Control (`hang_up`)** | Standard USB **HID Telephony (`Usage Page 0x0B`)** exposes Hook Switch (`0x20`) and Phone Mute (`0x2F`) so the AI or operator can end calls cleanly. |
-| **Model-Agnostic Gateway** | Single Python FastAPI gateway with pluggable **Gemini Live API** (`gemini-3.8-live`) and **OpenAI Realtime API** (`gpt-realtime-2.1` / `2.1-mini`) adapters, streaming 16 kHz ↔ 24 kHz resampling, live transcripts, and real-time owner "whisper nudges". |
-| **Zero-Hardware Desktop Mode Too** | Want to connect desktop WeChat Voice, Tencent Meeting, or Zoom without a board? Use `gateway/desktop_audio_bridge.py` with VB-Cable / VoiceMeeter (Windows) or BlackHole (macOS) on the exact same gateway. |
-
----
-
-## Architecture
+The host sees an ordinary USB headset (`AudioUse Headset`, terminal `0x0402`). Audio routing uses the host's USB audio support, without a phone app or jailbreak. Compatibility depends on the device and call app; Android remains unverified.
 
 ```text
-[iOS / Android / macOS / Windows]   (Driverless · Phone, WeChat, FaceTime, Zoom, Teams)
-        │  ▲  USB-C: Synchronous UAC 2.0 Headset (0x0402, 16kHz Mono) + HID Telephony (0x0B)
-        ▼  │
-[ESP32-S3 Firmware (M5Stack StickS3 · Pure ESP-IDF v5.4)]
-        │  ▲  Wi-Fi STA <-> WebSocket (20ms PCM16 binary frames + flush / hook JSON)
-        ▼  │
-[Audio Use Python Gateway (Windows / macOS / Linux)]
-  ├── Web Console (switch provider, edit task prompt, live captions, whisper nudge, DTMF, browser-mic test)
-  ├── GeminiLiveProvider     (16k in / 24k out, sessionResumption, interrupted, tool calls)
-  ├── OpenAIRealtimeProvider (24k in / 24k out, semantic_vad, barge-in flush, tool calls)
-  └── Optional desktop_audio_bridge.py (zero-hardware virtual sound card for desktop WeChat / meetings)
+Phone / computer (USB audio host)
+        ⇅ USB-C: synchronous UAC 2.0, PCM16 mono, 16 or 48 kHz + HID
+M5Stack StickS3 (ESP32-S3, ESP-IDF v5.4)
+        ⇅ Wi-Fi: UDP 8766 — 20 ms, 16 kHz PCM16 audio
+        ⇅ WebSocket 8765 /ws/device — JSON status, flush, HID hook
+Python gateway (macOS / Windows / Linux)
+        ├── Gemini Live: gemini-3.8-live (16 kHz input / 24 kHz output)
+        ├── OpenAI Realtime GA: gpt-realtime-2.1 (24 kHz both ways)
+        ├── Web console: provider/model/voice, language, endpoint, monitor
+        └── Optional desktop virtual-audio bridge: WebSocket audio fallback
 ```
 
----
+Hardware audio uses **connectionless UDP**, replacing the TCP audio path and removing TCP head-of-line stalls and the audio disconnects observed with that path. Each audio datagram is **648 bytes**: an 8-byte header (`AU` + type + flags + `seq_le`, a 32-bit little-endian sequence number) and **640 bytes of PCM16** (320 samples, 20 ms at 16 kHz). UDP does not retransmit lost packets or guarantee delivery. WebSocket remains the control channel and carries fallback audio for the desktop virtual-audio bridge. See [the protocol](docs/PROTOCOL.md) for exact framing.
 
-## Verification Matrix
+## Gateway features
 
-We strictly separate **verified hardware facts** from **planned / in-progress tests**:
+- **Two live providers:** Gemini Live (`gemini-3.8-live`) and OpenAI Realtime **GA** (`gpt-realtime-2.1`, default voice `marin`). OpenAI uses `semantic_vad` with high eagerness and explicit `response.cancel` on barge-in; interruption clears queued audio and sends a device flush.
+- **Audio processing:** streaming 16↔24 kHz resampling, `UplinkAGC` with a noise gate and bounded gain, and a monotonic-clock **20 ms downlink pacer** with an initial jitter-buffer priming burst.
+- **Web console:** model/voice dropdowns, Chinese/English language lock or automatic language selection, live transcripts, owner text nudges, browser-microphone testing, and an active-endpoint switcher for hardware and desktop bridges.
+- **Real-time dual-channel Mac call monitor:** listen to caller and AI audio in the browser. Use headphones to avoid acoustic feedback.
+- **Call actions:** synthesized DTMF (`press_dtmf`) and HID call-control commands (`hang_up`); HID command delivery is implemented, but successful host/app hang-up is not universally verified.
+- **Diagnostics:** structured JSONL telemetry, `/api/metrics`, and local uplink/downlink WAV analysis via `gateway/analyze_call.py`. Logs and WAVs go to ignored `gateway/logs/`; WAV capture defaults to enabled (`AUDIO_DEBUG_WAV=1`), and can be disabled with `AUDIO_DEBUG_WAV=0`.
+- **Desktop mode:** `gateway/desktop_audio_bridge.py` connects virtual audio devices (BlackHole / VB-Cable / VoiceMeeter) to the same gateway without a board. See [desktop setup](docs/DESKTOP-WECHAT.md).
 
-| Target / Component | Status | Evidence / Notes |
+## Verification matrix
+
+These are the reported real-hardware results, not a claim that every OS, app, or HID action works. The 165 s result below is a measured call, not a guarantee for all networks.
+
+| Target | Verified result / remaining work |
+|---|---|
+| **Windows 11 + StickS3** | Driverless enumeration and 2 s `tone440` capture: **64000/64000 B**. |
+| **macOS CoreAudio + StickS3** | Driverless enumeration; 2 s `tone440` capture: **64000/64000 B, peak=8000, 440 Hz**. Full-duplex **400 ms loopback: peak=9999/10000, 660 Hz, 0 dropouts**. These are local audio tests, not verification of every Mac call app. |
+| **iOS USB-C iPhone + StickS3 `bridge48k`** | End-to-end **Cellular and WeChat Voice** calls with **Gemini Live and OpenAI Realtime GA** over **UDP 8766** verified. Recorded continuous full-duplex call: **165 s, 0 disconnects, 0 `tx_fail`, 0 clipping**. |
+| **HID auto hang-up** | Implemented: Consumer Play/Pause **`0xCD`** + Telephony Drop **`0x26`**. Mainland WeChat lacks CallKit; automatic WeChat hang-up is not verified. **iOS cellular HID hang-up remains under verification.** |
+| **Lightning iPhones** | Require an **OTG/Camera Adapter**, rather than a plain USB-C-to-Lightning charge cable. No Lightning call result is claimed here. |
+| **Android USB-C** | **Pending real-device verification**, including USB audio routing and call control. |
+
+CI is configured to run gateway tests and build the five firmware variants below. The workflow configuration alone is not evidence of a particular GitHub Actions run passing. Hardware results above are separate from CI checks.
+
+## Firmware variants
+
+All variants expose synchronous UAC 2.0, PCM16 mono, plus HID, without an explicit feedback endpoint. CI uses ESP-IDF v5.4 and publishes artifacts named `audio-use-sticks3-<variant>`.
+
+| Variant | USB rate | Purpose |
 |---|---|---|
-| **ESP-IDF v5.4 CI Builds** (`bridge`, `loopback`, `tone440`) | ✅ Verified | 4/4 GitHub Actions jobs passing; merged `.bin` artifacts published on every push |
-| **Gateway DSP (16k↔24k Resampler & DTMF)** | ✅ Verified | Unit tests passing in CI (`gateway/tests/test_audio_dsp.py`) |
-| **Windows 11 + M5Stack StickS3 USB Enumeration** | ✅ Verified | Driverless `耳机 (AudioUse Audio)` playback + capture endpoints & `HID-compliant headset`, `ConfigManagerErrorCode = 0` *(verified under prior `CallStick` string; descriptor layout unchanged)* |
-| **Windows 11 + StickS3 Audio Capture (`tone440`)** | ✅ Verified | 2 s WinMM capture: `64000 / 64000 bytes` (0 drops), `peak = 7961` (target `8000`), `active_ratio = 38.8%` (target `40%`) |
-| **macOS** (enumeration + FaceTime / WeChat loopback) | ⏳ Pending device test | Same Synchronous UAC 2.0 firmware; test steps in [docs/SETUP-MACOS.md](docs/SETUP-MACOS.md) |
-| **iOS USB-C** (Voice Memos / Cellular / WeChat / FaceTime) | ⏳ Pending device test | Must verify per-app bidirectional routing & lock-screen stability |
-| **Android USB-C** (Recorder / Cellular / WeChat) | ⏳ Pending device test | Same `tone440` / `loopback` test matrix in [docs/PROTOCOL.md](docs/PROTOCOL.md) |
-| **End-to-End Live Call** (`bridge` + Gemini/OpenAI Live) | ⏳ Pending device test | Browser-mic test mode ready today; full StickS3 live call test next |
+| `bridge` | 16 kHz | Wi-Fi gateway bridge, native internal 16 kHz audio. |
+| **`bridge48k`** | **48 kHz** | **Recommended for iOS VoIP / WeChat.** Phase-continuous 3:1 DSP between USB 48 kHz and internal 16 kHz (three-sample averaging down, linear interpolation up); network audio stays at 16 kHz. |
+| `loopback` | 16 kHz | Offline 400 ms digital full-duplex loopback. |
+| `loopback48k` | 48 kHz | Offline loopback with the same 48↔16 kHz DSP. |
+| `tone440` | 16 kHz | Offline pulsed 440 Hz microphone test tone and speaker level monitoring. |
 
----
+## Quick start
 
-## Quick Start (10 Minutes)
-
-### 1. Test Both Live APIs First (Zero Hardware Needed)
+### 1. Start the gateway
 
 ```bash
 git clone https://github.com/chenshaorong0118/audio-use.git
 cd audio-use/gateway
-python -m venv .venv
-# Windows: .\.venv\Scripts\Activate.ps1   |   macOS/Linux: source .venv/bin/activate
+python3 -m venv .venv
+source .venv/bin/activate  # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-cp .env.example .env   # Fill in GEMINI_API_KEY and/or OPENAI_API_KEY
+cp .env.example .env      # Windows PowerShell: Copy-Item .env.example .env
+# Edit .env: set GEMINI_API_KEY and/or OPENAI_API_KEY
 python server.py
 ```
 
-Open `http://127.0.0.1:8765`, pick **Gemini Live** or **OpenAI Realtime**, click **Start**, and click **Browser Mic Test** to verify voice, barge-in, whisper nudges, and DTMF before touching hardware.
+Open `http://127.0.0.1:8765`, choose a provider, model, voice, language and endpoint, then start the AI session. Browser Mic Test can check the provider before connecting hardware. For a board, allow inbound **TCP 8765 and UDP 8766** on the gateway's LAN interface. UDP uses `GATEWAY_PORT + 1`; it has no separate port environment variable.
 
-### 2. Flash Prebuilt Firmware to M5Stack StickS3 (No ESP-IDF Needed)
+### 2. Flash a firmware artifact
 
-Download `audio-use-sticks3-tone440-merged.bin` or `audio-use-sticks3-loopback-merged.bin` from [GitHub Actions](https://github.com/chenshaorong0118/audio-use/actions), put StickS3 in download mode (hold side PWR/Reset button ~2 s until green LED blinks), and flash at `0x0`:
+Download and extract the desired artifact from a successful [GitHub Actions run](https://github.com/chenshaorong0118/audio-use/actions). Use `bridge48k` for iPhone calls, or `tone440` / `loopback` for offline USB tests. Enter StickS3 download mode (hold the side PWR/Reset button about 2 s until the green LED blinks) and select the resulting serial port.
+
+First installation, using a merged image at **`0x0`**:
 
 ```bash
-esptool.py --chip esp32s3 --port <YOUR_PORT> write_flash 0x0 audio-use-sticks3-tone440-merged.bin
+python -m pip install esptool
+python -m esptool --chip esp32s3 --port <YOUR_PORT> write_flash 0x0 audio-use-sticks3-bridge48k-merged.bin
 ```
 
-Detailed guides:
-- **Windows:** [docs/SETUP-WINDOWS.md](docs/SETUP-WINDOWS.md)
-- **macOS:** [docs/SETUP-MACOS.md](docs/SETUP-MACOS.md)
-- **Desktop WeChat / Tencent Meeting / Zoom:** [docs/DESKTOP-WECHAT.md](docs/DESKTOP-WECHAT.md)
-- **Wire Protocol & 4-Platform Test Matrix:** [docs/PROTOCOL.md](docs/PROTOCOL.md)
+For subsequent app-only updates with the same partition layout, flash the artifact's **`esp32_uac_call_poc.bin` at `0x10000`**. This preserves NVS Wi-Fi, gateway URL and token settings; do not erase flash. Treat merged-image flashing as initial installation, not the NVS-preserving update procedure.
 
----
+```bash
+python -m esptool --chip esp32s3 --port <YOUR_PORT> write_flash 0x10000 esp32_uac_call_poc.bin
+```
 
-## Roadmap
+### 3. Provision Wi-Fi without rebuilding
 
-- [x] 4-platform Synchronous UAC 2.0 (`0x0402`) + HID Telephony (`0x0B`) firmware on StickS3
-- [x] Unified Python gateway supporting Gemini Live API & OpenAI Realtime API + DTMF + Web Console
-- [x] Windows 11 driverless enumeration & lossless 16 kHz capture verification
-- [x] Desktop virtual-audio bridge (`desktop_audio_bridge.py`) for zero-hardware PC WeChat / meetings
-- [ ] Real-device routing verification across iOS (Phone / WeChat / FaceTime), Android, and macOS
-- [ ] Captive-portal Wi-Fi provisioning (store home router + phone hotspot credentials in NVS without reflashing)
-- [ ] Optional IMA-ADPCM / Opus compression for weak mobile hotspots
-- [ ] StickS3 on-screen status UI + physical mute / takeover button
+With `bridge` / `bridge48k`, join **`AudioUse-Setup`** and open **`http://192.168.4.1`** manually. Enter Wi-Fi credentials, `ws://<gateway-lan-ip>:8765/ws/device`, and the optional gateway token. Save to NVS and reboot. The firmware also opens the setup AP after repeated STA connection failures; after joining Wi-Fi it returns to STA mode, with the portal available at **`http://<esp32-ip>/`**.
 
----
+`sdkconfig.defaults` sets **`CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048`** for modern Safari/Chrome request headers. NVS provisioning removes the need to compile personal Wi-Fi credentials into firmware.
 
-## Responsible Use Notice
+`GATEWAY_TOKEN` checks `/ws/device` WebSocket connections only; it does **not** authenticate UDP audio or the web console. Run the current gateway and provisioning portal on a trusted local network.
 
-Always comply with local call-recording and AI-disclosure laws. Test only on calls where all participants are informed and consenting.
+## Remaining verification
+
+- Android USB-C enumeration, audio routing and real calls.
+- iOS cellular HID hang-up and app-specific HID behavior; mainland WeChat has no CallKit integration.
+- Additional call apps, devices and longer network-stability runs beyond the measured results above.
+
+## Responsible use
+
+Follow applicable call-recording and AI-disclosure requirements. Use and test on calls where participants are informed and consenting; local telemetry can contain transcripts and audio. Never commit `.env`, personal Wi-Fi settings, logs, WAVs, or local launch/test scripts.
