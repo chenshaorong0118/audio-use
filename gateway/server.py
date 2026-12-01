@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 
-from audio_dsp import generate_dtmf, pcm16_rms
+from audio_dsp import UplinkAGC, generate_dtmf, pcm16_rms
 from providers import (
     GeminiLiveProvider,
     LiveCallbacks,
@@ -87,6 +87,7 @@ class CallHub:
         self._pacer_gen = 0
         self._lock = asyncio.Lock()
         self._ep_seq = 0
+        self.uplink_agc = UplinkAGC(target_rms=3200.0, noise_gate_rms=55.0, max_gain=4.0)
         self.telemetry = CallTelemetry(BASE_DIR / "logs")
 
     @property
@@ -339,6 +340,34 @@ class CallHub:
                 on_status=on_status,
             )
 
+            if cfg.language == "zh":
+                lang_guard = (
+                    "\n\n【严格语言锁定】对方全程讲中文普通话。无论电话音质有多模糊、声音多轻或带有口音/杂音，"
+                    "都绝对禁止切换到西班牙语、法语、英语或其他任何外语；全程严格只用自然中文普通话听懂并回复。"
+                    "如果某一句话实在没听清，请直接用中文自然地说一句“不好意思刚才有点小声没听清，你再说一遍？”。"
+                )
+                cfg = SessionConfig(
+                    provider=cfg.provider,
+                    model=cfg.model,
+                    voice=cfg.voice,
+                    system_prompt=cfg.system_prompt + lang_guard,
+                    language=cfg.language,
+                )
+            elif cfg.language == "en":
+                lang_guard = (
+                    "\n\n[Strict Language Lock] The caller is speaking English. "
+                    "Never switch to Spanish, French, or any other language even if the line is quiet or noisy. "
+                    "Always reply concisely in natural English."
+                )
+                cfg = SessionConfig(
+                    provider=cfg.provider,
+                    model=cfg.model,
+                    voice=cfg.voice,
+                    system_prompt=cfg.system_prompt + lang_guard,
+                    language=cfg.language,
+                )
+
+            self.uplink_agc.reset()
             if cfg.provider == "gemini":
                 api_key = os.getenv("GEMINI_API_KEY", "").strip()
                 prov: LiveProvider = GeminiLiveProvider(api_key, cfg, cbs)
@@ -441,7 +470,7 @@ async def ws_device(
             if "bytes" in msg and msg["bytes"]:
                 raw = msg["bytes"]
                 if raw[0] == WS_FRAME_UPLINK_CALLER and len(raw) > 1:
-                    pcm = raw[1:]
+                    pcm = hub.uplink_agc.process(raw[1:])
                     hub.telemetry.on_uplink_frame(ep_id, pcm, pcm16_rms(pcm))
                     if ep_id == hub.active_endpoint_id and hub.provider:
                         await hub.provider.send_audio_16k(pcm)
@@ -506,6 +535,7 @@ async def ws_ui(ws: WebSocket) -> None:
                             model=data["model"],
                             voice=data.get("voice", ""),
                             system_prompt=data.get("system_prompt", ""),
+                            language=data.get("language", "zh"),
                         )
                         await hub.start_session(cfg)
                     elif cmd == "stop":

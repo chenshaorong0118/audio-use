@@ -39,7 +39,11 @@ class OpenAIRealtimeProvider(LiveProvider):
                 "audio": {
                     "input": {
                         "format": {"type": "audio/pcm", "rate": 24000},
-                        "transcription": {"model": "gpt-4o-mini-transcribe"},
+                        "transcription": (
+                            {"model": "gpt-4o-mini-transcribe", "language": self.cfg.language}
+                            if self.cfg.language in ("zh", "en")
+                            else {"model": "gpt-4o-mini-transcribe"}
+                        ),
                         "turn_detection": {
                             "type": "semantic_vad",
                             "eagerness": "auto",

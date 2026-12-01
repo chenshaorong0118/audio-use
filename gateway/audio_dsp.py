@@ -130,3 +130,58 @@ def pcm16_rms(pcm: bytes) -> int:
         return 0
     acc = sum(s * s for s in samples)
     return int(math.sqrt(acc / len(samples)))
+
+
+class UplinkAGC:
+    """Gentle automatic gain control for quiet phone-call uplink audio.
+
+    Boosts soft caller speech (e.g. -20 dBFS from low iPhone earpiece volume)
+    up toward target RMS (~3200) with smooth attack/release and soft limiting,
+    while leaving silence/noise-floor untouched so VAD isn't false-triggered.
+    """
+
+    def __init__(
+        self,
+        target_rms: float = 3200.0,
+        noise_gate_rms: float = 55.0,
+        max_gain: float = 4.0,
+    ) -> None:
+        self.target_rms = target_rms
+        self.noise_gate_rms = noise_gate_rms
+        self.max_gain = max_gain
+        self._gain = 1.0
+
+    def reset(self) -> None:
+        self._gain = 1.0
+
+    def process(self, pcm: bytes) -> bytes:
+        samples = _pcm_to_array(pcm)
+        n = len(samples)
+        if n == 0:
+            return pcm
+        rms = math.sqrt(sum(s * s for s in samples) / n)
+        if rms >= self.noise_gate_rms:
+            desired = min(self.max_gain, max(1.0, self.target_rms / rms))
+            alpha = 0.25 if desired < self._gain else 0.08
+            self._gain += (desired - self._gain) * alpha
+        else:
+            # Gently decay toward 1.0 during silence so background hiss isn't amplified
+            self._gain += (1.0 - self._gain) * 0.03
+
+        g = self._gain
+        if g <= 1.02:
+            return pcm
+
+        out = array("h")
+        for s in samples:
+            v = int(round(s * g))
+            if v > 30000:
+                v = 30000 + int((v - 30000) * 0.15)
+                if v > 32767:
+                    v = 32767
+            elif v < -30000:
+                v = -30000 + int((v + 30000) * 0.15)
+                if v < -32768:
+                    v = -32768
+            out.append(v)
+        return out.tobytes()

@@ -11,6 +11,7 @@ class SessionConfig:
     model: str
     voice: str
     system_prompt: str
+    language: str = "zh"  # "zh" | "en" | "auto"
 
 
 @dataclass

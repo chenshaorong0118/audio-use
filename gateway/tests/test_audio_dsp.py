@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from audio_dsp import StreamingResampler, generate_dtmf, pcm16_rms
+from audio_dsp import StreamingResampler, UplinkAGC, generate_dtmf, pcm16_rms
 
 
 class AudioDspTests(unittest.TestCase):
@@ -44,6 +44,18 @@ class AudioDspTests(unittest.TestCase):
 
     def test_rms_silence_is_zero(self) -> None:
         self.assertEqual(pcm16_rms(b"\x00" * 640), 0)
+
+    def test_uplink_agc_boosts_quiet_speech_without_boosting_silence(self) -> None:
+        agc = UplinkAGC(target_rms=3200.0, noise_gate_rms=55.0, max_gain=4.0)
+        # Silence stays silent
+        self.assertEqual(pcm16_rms(agc.process(b"\x00" * 640)), 0)
+        # Quiet 440Hz speech (~700 RMS) gets smoothly boosted over ~20 frames
+        quiet = array("h", [int(1000 * math.sin(2 * math.pi * 440 * i / 16000)) for i in range(320)]).tobytes()
+        out = quiet
+        for _ in range(25):
+            out = agc.process(quiet)
+        self.assertGreater(pcm16_rms(out), pcm16_rms(quiet) * 2.0)
+        self.assertLessEqual(pcm16_rms(out), 3600)
 
 
 if __name__ == "__main__":

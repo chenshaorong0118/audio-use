@@ -86,12 +86,21 @@
         </select>
       </div>
       <div>
-        <label>模型 ID（可自由覆盖）</label>
-        <input id="model" value="gemini-3.8-live" />
+        <label>模型 ID（可选或手填）</label>
+        <input id="model" list="model-options" value="gemini-3.8-live" />
+        <datalist id="model-options"></datalist>
       </div>
       <div>
         <label>音色 Voice</label>
-        <input id="voice" value="Puck" />
+        <select id="voice"></select>
+      </div>
+      <div>
+        <label>语言锁定（防串语种）</label>
+        <select id="language">
+          <option value="zh" selected>强制中文普通话（推荐）</option>
+          <option value="en">强制英文 English</option>
+          <option value="auto">自动多语言</option>
+        </select>
       </div>
     </div>
 
@@ -289,6 +298,7 @@ function startSession() {
     provider: document.getElementById("provider").value,
     model: document.getElementById("model").value.trim(),
     voice: document.getElementById("voice").value.trim(),
+    language: document.getElementById("language").value,
     system_prompt: document.getElementById("prompt").value.trim(),
   }));
 }
@@ -339,24 +349,94 @@ async function toggleBrowserMic() {
   addLog("sys", "已开启浏览器 16kHz 麦克风 + 扬声器直连调试");
 }
 
+const PROVIDER_CATALOG = {
+  gemini: {
+    models: [
+      "gemini-3.8-live",
+      "gemini-3.1-flash-live-preview",
+      "gemini-2.5-flash-native-audio-latest"
+    ],
+    voices: [
+      { id: "Aoede",  label: "Aoede（女 · 温暖自然，推荐）" },
+      { id: "Puck",   label: "Puck（男 · 轻松自然，默认）" },
+      { id: "Kore",   label: "Kore（女 · 清晰干练）" },
+      { id: "Leda",   label: "Leda（女 · 柔和亲切）" },
+      { id: "Zephyr", label: "Zephyr（女 · 明快活泼）" },
+      { id: "Charon", label: "Charon（男 · 沉稳低沉）" },
+      { id: "Fenrir", label: "Fenrir（男 · 浑厚有力）" },
+      { id: "Orus",   label: "Orus（男 · 稳重专业）" }
+    ]
+  },
+  openai: {
+    models: [
+      "gpt-realtime-2.1",
+      "gpt-realtime-2.1-mini",
+      "gpt-realtime"
+    ],
+    voices: [
+      { id: "marin",   label: "marin（女 · 最新真人感，推荐）" },
+      { id: "cedar",   label: "cedar（男 · 最新真人感，推荐）" },
+      { id: "coral",   label: "coral（女 · 温暖明快）" },
+      { id: "sage",    label: "sage（女 · 冷静温柔）" },
+      { id: "shimmer", label: "shimmer（女 · 清亮柔和）" },
+      { id: "ballad",  label: "ballad（男 · 温和叙事）" },
+      { id: "ash",     label: "ash（男 · 干脆利落）" },
+      { id: "verse",   label: "verse（男 · 表现力强）" },
+      { id: "alloy",   label: "alloy（中性 · 经典）" },
+      { id: "echo",    label: "echo（男 · 经典）" }
+    ]
+  }
+};
+
+function populateProviderOptions(provider, preferredModel, preferredVoice) {
+  const cat = PROVIDER_CATALOG[provider] || PROVIDER_CATALOG.gemini;
+  const dl = document.getElementById("model-options");
+  dl.innerHTML = "";
+  for (const m of cat.models) {
+    const opt = document.createElement("option");
+    opt.value = m;
+    dl.appendChild(opt);
+  }
+  document.getElementById("model").value = preferredModel || cat.models[0];
+
+  const vsel = document.getElementById("voice");
+  vsel.innerHTML = "";
+  let matched = false;
+  for (const v of cat.voices) {
+    const opt = document.createElement("option");
+    opt.value = v.id;
+    opt.textContent = v.label;
+    if (preferredVoice && v.id === preferredVoice) {
+      opt.selected = true;
+      matched = true;
+    }
+    vsel.appendChild(opt);
+  }
+  if (preferredVoice && !matched) {
+    const opt = document.createElement("option");
+    opt.value = preferredVoice;
+    opt.textContent = `${preferredVoice}（自定义）`;
+    opt.selected = true;
+    vsel.appendChild(opt);
+  }
+}
+
 document.getElementById("provider").addEventListener("change", (e) => {
   if (e.target.value === "gemini") {
-    document.getElementById("model").value = defaults.gemini_model || "gemini-3.8-live";
-    document.getElementById("voice").value = defaults.gemini_voice || "Puck";
+    populateProviderOptions("gemini", defaults.gemini_model || "gemini-3.8-live", defaults.gemini_voice || "Aoede");
   } else {
-    document.getElementById("model").value = defaults.openai_model || "gpt-realtime-2.1-mini";
-    document.getElementById("voice").value = defaults.openai_voice || "alloy";
+    populateProviderOptions("openai", defaults.openai_model || "gpt-realtime-2.1", defaults.openai_voice || "marin");
   }
 });
 
 fetch("/api/defaults").then(r => r.json()).then(d => {
   defaults = d;
-  document.getElementById("model").value = d.gemini_model;
-  document.getElementById("voice").value = d.gemini_voice;
   if (!d.gemini_configured && d.openai_configured) {
     document.getElementById("provider").value = "openai";
-    document.getElementById("model").value = d.openai_model;
-    document.getElementById("voice").value = d.openai_voice;
+    populateProviderOptions("openai", d.openai_model, d.openai_voice);
+  } else {
+    document.getElementById("provider").value = "gemini";
+    populateProviderOptions("gemini", d.gemini_model, d.gemini_voice);
   }
   addLog("sys", `API Key 状态 — Gemini: ${d.gemini_configured ? "✓" : "未配"}, OpenAI: ${d.openai_configured ? "✓" : "未配"}`);
 });
