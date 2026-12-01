@@ -1,0 +1,219 @@
+"""OpenAI Realtime API WebSocket provider adapter (gpt-realtime-2.1 / mini)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+from typing import Any, Dict, Optional
+
+import websockets
+
+from audio_dsp import StreamingResampler
+from .base import LiveCallbacks, LiveProvider, SessionConfig
+
+logger = logging.getLogger("callstick.openai")
+
+OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
+
+
+class OpenAIRealtimeProvider(LiveProvider):
+    """Bridges 16kHz PCM16 audio <-> OpenAI Realtime API (24kHz PCM16 both ways)."""
+
+    def __init__(self, api_key: str, cfg: SessionConfig, cbs: LiveCallbacks) -> None:
+        super().__init__(api_key, cfg, cbs)
+        self._ws: Optional[Any] = None
+        self._rx_task: Optional[asyncio.Task[None]] = None
+        self._running = False
+        self._resampler_16_to_24 = StreamingResampler(16000, 24000)
+        self._resampler_24_to_16 = StreamingResampler(24000, 16000)
+
+    def _build_session_update(self) -> Dict[str, Any]:
+        return {
+            "type": "session.update",
+            "session": {
+                "modalities": ["audio", "text"],
+                "instructions": self.cfg.system_prompt,
+                "voice": self.cfg.voice or "alloy",
+                "input_audio_format": "pcm16",
+                "output_audio_format": "pcm16",
+                "input_audio_transcription": {"model": "whisper-1"},
+                "turn_detection": {
+                    "type": "semantic_vad",
+                    "eagerness": "auto",
+                    "create_response": True,
+                    "interrupt_response": True,
+                },
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "press_dtmf",
+                        "description": (
+                            "Send DTMF keypad tones into the phone call to navigate "
+                            "IVR voice menus (e.g. '0' for human operator)."
+                        ),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "digits": {
+                                    "type": "string",
+                                    "description": "Digits 0-9, *, #, or comma for 500ms pause",
+                                }
+                            },
+                            "required": ["digits"],
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "name": "hang_up",
+                        "description": "End the phone call via USB headset hook switch after saying goodbye.",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                ],
+                "tool_choice": "auto",
+            },
+        }
+
+    async def start(self) -> None:
+        if not self.api_key:
+            raise RuntimeError("OPENAI_API_KEY is not configured")
+        self._running = True
+        url = f"{OPENAI_REALTIME_URL}?model={self.cfg.model}"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "OpenAI-Beta": "realtime=v1",
+        }
+        await self.cbs.on_status(f"Connecting OpenAI Realtime ({self.cfg.model})...")
+        self._ws = await websockets.connect(
+            url, additional_headers=headers, max_size=8 * 1024 * 1024
+        )
+        self._resampler_16_to_24.reset()
+        self._resampler_24_to_16.reset()
+        await self._ws.send(json.dumps(self._build_session_update()))
+        self._rx_task = asyncio.create_task(self._recv_loop())
+
+    async def _recv_loop(self) -> None:
+        assert self._ws is not None
+        try:
+            async for raw in self._ws:
+                if not self._running:
+                    break
+                msg = json.loads(raw)
+                etype = msg.get("type", "")
+
+                if etype in ("session.created", "session.updated"):
+                    await self.cbs.on_status(f"OpenAI Realtime ready ({self.cfg.model})")
+                elif etype == "input_audio_buffer.speech_started":
+                    # Barge-in detected: immediately clear ESP32 / browser playback buffer
+                    self._resampler_24_to_16.reset()
+                    await self.cbs.on_flush()
+                elif etype in ("response.audio.delta", "response.output_audio.delta"):
+                    b64 = msg.get("delta", "")
+                    if b64:
+                        pcm24 = base64.b64decode(b64)
+                        pcm16 = self._resampler_24_to_16.process(pcm24)
+                        if pcm16:
+                            await self.cbs.on_audio_16k(pcm16)
+                elif etype in ("response.audio_transcript.delta", "response.output_audio_transcript.delta"):
+                    delta = msg.get("delta", "")
+                    if delta:
+                        await self.cbs.on_transcript("ai", delta, False)
+                elif etype in ("response.audio_transcript.done", "response.output_audio_transcript.done"):
+                    await self.cbs.on_transcript("ai", "", True)
+                elif etype == "conversation.item.input_audio_transcription.completed":
+                    tr = msg.get("transcript", "").strip()
+                    if tr:
+                        await self.cbs.on_transcript("caller", tr, True)
+                elif etype == "response.function_call_arguments.done":
+                    await self._handle_tool_call(msg)
+                elif etype == "error":
+                    err = msg.get("error", {})
+                    await self.cbs.on_status(f"OpenAI error: {err.get('message', err)}")
+
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.exception("OpenAI Realtime receive error")
+            await self.cbs.on_status(f"OpenAI Realtime disconnected: {exc}")
+
+    async def _handle_tool_call(self, msg: Dict[str, Any]) -> None:
+        if not self._ws:
+            return
+        call_id = msg.get("call_id", "")
+        name = msg.get("name", "")
+        try:
+            args = json.loads(msg.get("arguments") or "{}")
+        except json.JSONDecodeError:
+            args = {}
+        result_text = await self.cbs.on_tool_call(name, args)
+
+        await self._ws.send(
+            json.dumps(
+                {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": result_text,
+                    },
+                }
+            )
+        )
+        await self._ws.send(json.dumps({"type": "response.create"}))
+
+    async def send_audio_16k(self, pcm16: bytes) -> None:
+        if not self._ws or not self._running or not pcm16:
+            return
+        pcm24 = self._resampler_16_to_24.process(pcm16)
+        if not pcm24:
+            return
+        try:
+            await self._ws.send(
+                json.dumps(
+                    {
+                        "type": "input_audio_buffer.append",
+                        "audio": base64.b64encode(pcm24).decode("ascii"),
+                    }
+                )
+            )
+        except Exception:
+            pass
+
+    async def send_text_nudge(self, text: str) -> None:
+        if not self._ws or not self._running or not text.strip():
+            return
+        await self._ws.send(
+            json.dumps(
+                {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": f"[Whisper instruction from owner, speak naturally to the caller]: {text}",
+                            }
+                        ],
+                    },
+                }
+            )
+        )
+        await self._ws.send(json.dumps({"type": "response.create"}))
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._rx_task:
+            self._rx_task.cancel()
+            try:
+                await self._rx_task
+            except asyncio.CancelledError:
+                pass
+            self._rx_task = None
+        if self._ws:
+            try:
+                await self._ws.close()
+            except Exception:
+                pass
+            self._ws = None

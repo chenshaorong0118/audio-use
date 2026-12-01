@@ -1,4 +1,4 @@
-name: Build ESP32-S3 UAC PoC
+name: Build StickS3 Firmware & Test Gateway
 
 on:
   push:
@@ -7,17 +7,38 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
+  test-gateway:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install gateway dependencies and run unit tests
+        run: |
+          pip install -r gateway/requirements.txt
+          python -m unittest discover -s gateway/tests -v
+          python -m py_compile gateway/audio_dsp.py gateway/server.py gateway/providers/base.py gateway/providers/gemini_live.py gateway/providers/openai_realtime.py
+
+  build-firmware:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         mode:
-          - name: loopback
+          - name: bridge
             override: ""
+          - name: loopback
+            override: |
+              CONFIG_POC_MODE_BRIDGE=n
+              CONFIG_POC_MODE_LOOPBACK=y
           - name: tone440
             override: |
-              CONFIG_POC_MODE_LOOPBACK=n
+              CONFIG_POC_MODE_BRIDGE=n
               CONFIG_POC_MODE_TONE_440HZ=y
 
     steps:
@@ -31,7 +52,7 @@ jobs:
           ${{ matrix.mode.override }}
           EOF
 
-      - name: Build and merge ESP32-S3 firmware with ESP-IDF
+      - name: Build and merge StickS3 (ESP32-S3) firmware with ESP-IDF
         uses: espressif/esp-idf-ci-action@v1
         with:
           esp_idf_version: v5.4
@@ -41,14 +62,14 @@ jobs:
             idf.py set-target esp32s3
             idf.py build
             cd build
-            esptool.py --chip esp32s3 merge_bin -o esp32-uac-call-poc-${{ matrix.mode.name }}-merged.bin @flash_args
+            esptool.py --chip esp32s3 merge_bin -o callstick-sticks3-${{ matrix.mode.name }}-merged.bin @flash_args
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
-          name: esp32-uac-call-poc-${{ matrix.mode.name }}
+          name: callstick-sticks3-${{ matrix.mode.name }}
           path: |
-            build/esp32-uac-call-poc-${{ matrix.mode.name }}-merged.bin
+            build/callstick-sticks3-${{ matrix.mode.name }}-merged.bin
             build/esp32_uac_call_poc.bin
             build/bootloader/bootloader.bin
             build/partition_table/partition-table.bin

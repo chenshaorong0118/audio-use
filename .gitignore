@@ -5,3 +5,12 @@ sdkconfig
 sdkconfig.old
 *.bin
 .DS_Store
+
+# Python gateway & secrets
+.env
+gateway/.env
+.venv/
+gateway/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/

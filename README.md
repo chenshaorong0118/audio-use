@@ -1,51 +1,48 @@
-# esp32-uac-call-poc（路线 A · 阶段 1）
+# CallStick — 跨四平台免驱 USB-C AI 通话声卡（M5Stack StickS3 / ESP32-S3）
 
-将 ESP32-S3 模拟为纯 **USB-C 全双工 UAC 2.0 耳麦（16 kHz / 16-bit 单声道）** 的最小硬件验证工程，用于先证明 iPhone 蜂窝电话 / 微信语音 / FaceTime 的双向 USB 音频路由可行性，再进入阶段 2（Wi-Fi UDP 音频桥 + Realtime 语音模型）和阶段 3（与 `esp32-iphone-agent` 的 BLE HID 模式整合）。
+将一颗 **M5Stack StickS3（ESP32-S3）** 模拟为免驱 **USB-C 全双工 UAC 2.0 同步耳麦（Headset `0x0402`）+ USB HID 线控（`0x0B` 接听/挂断/静音）**，直插 **iOS / Android / macOS / Windows**，无需安装手机 App 或开启辅助功能，即可用 **Google Gemini Live API** 或 **OpenAI Realtime API** 实时接管蜂窝电话、微信语音、FaceTime、腾讯会议、Zoom 等任意通话。
 
-## 为什么走路线 A
+## 核心特点
 
-- ESP32-S3 仅支持 BLE 5.0（无经典蓝牙 BR/EDR），无法模拟蓝牙 HFP 通话耳机；USB-C UAC 是唯一硬件接管通路。
-- ESP32-S3 USB-OTG 只有 6 个物理端点（EP0 + 5）。路线 A 让 **USB-C 专跑纯 UAC 全双工耳麦**（仅占 3 个端点：`0x01` Speaker OUT、`0x81` Feedback IN、`0x82` Mic IN），后续操控交由上游已有的 **BLE HID** 模式，避免 CDC + HID + UAC 复合设备爆端点与 FIFO。
-- 默认开启 `CONFIG_UAC_SUPPORT_MACOS=y`（Apple Full-Speed 10.14 feedback 格式），日志走 `UART0` 避免抢占 USB-OTG。
-- **不依赖任何外部声卡 Codec 芯片**，XIAO ESP32S3 / M5Stack StickS3 / ESP32-S3-DevKitC 均可直接刷入验证。
+- **四平台统一免驱**：采用 **UAC 2.0 Synchronous（无 Explicit Feedback 端点）** + `0x0402` Headset 终端类型，彻底绕开 Windows `usbaudio2.sys`（16.16）与 Apple（10.14）显式反馈格式冲突，**一份固件通吃 Windows / macOS / iOS / Android**。
+- **双 Live API 无缝切换**：内置轻量 Python 网关（`gateway/`），支持 **Gemini Live API**（`gemini-3.8-live`）与 **OpenAI Realtime API**（`gpt-realtime-2.1-mini` / `2.1`），自动完成 16 kHz ↔ 24 kHz 连续重采样、打断清空队列（Barge-in）、实时双边字幕和通话中文字提词。
+- **语音过客服菜单 + 自动挂断**：支持 AI 通过 Tool Calling 调用 `press_dtmf`（数字合成标准双音多频按键音注入上行 Mic，自动走完 IVR 语音菜单）和 `hang_up`（触发 USB HID Telephony Hook Switch 挂断）。
+- **零硬件先调通 API**：Web 控制台自带**浏览器麦克风试聊模式**，在 Windows 或 macOS 上还没刷板子就能先验证两家 Live API 与提示词。
+- **多平台云端自动编译**：GitHub Actions CI 自动编译并打包 3 套 StickS3 可直接刷写的单文件固件（`bridge` / `loopback` / `tone440`），Win/Mac 本地零 ESP-IDF 环境也能直接刷机测试。
 
-## 三种内置验证模式
+## 系统架构
 
-可通过 `idf.py menuconfig` → `UAC Call PoC (Route A Stage 1)` 切换（GitHub Actions CI 默认同时产出 `loopback` 与 `tone440` 两份已合并固件）：
-
-1. **`LOOPBACK`（默认）**：400ms 延迟数字回环（iPhone 下行 Speaker PCM → 32KB 环形缓冲 → iPhone 上行 Mic 端点）。通话测试时对方说话 0.4 秒后若能听到清晰回声，一步证明全双工收发打通。
-2. **`TONE_440HZ`**：上行 Mic 端点持续发送 440Hz 间歇测试音（0.4s 响 / 0.6s 静，-12 dBFS），同时监测下行 Speaker 电平（`rms` / `peak`）。适合单机语音备忘录录放与通话单向排查。
-3. **`SILENCE_MONITOR`**：上行恒发静音帧（保持 iOS USB 时钟存活），专注监测下行 Speaker 流稳定性。
-
-## 构建与刷机（macOS / Linux / Windows ESP-IDF）
-
-```bash
-# 1. 准备 ESP-IDF >= 5.2（推荐 v5.4）
-idf.py set-target esp32s3
-idf.py build
-
-# 2. 按住板子 BOOT 键插入电脑进入 ROM 下载模式，然后刷机
-idf.py -p <串口> flash
+```text
+[iOS / Android / macOS / Windows]  (免驱插上即用，支持任意电话/会议软件)
+        │  ▲  USB-C: Synchronous UAC 2.0 Headset (16kHz Mono) + HID Telephony (0x0B)
+        ▼  │
+[M5Stack StickS3 (ESP32-S3 · 纯 ESP-IDF)]
+        │  ▲  Wi-Fi STA <-> WebSocket (20ms 16kHz PCM16 二进制帧 + flush/hook JSON)
+        ▼  │
+[CallStick Python 网关 (可运行在 Windows / macOS / Linux VPS)]
+  ├── Web 控制台 (选模型 / 改提示词 / 实时字幕 / 文字提词 / DTMF / 浏览器试聊)
+  ├── GeminiLiveProvider   (16k in / 24k out, sessionResumption, interrupted)
+  └── OpenAIRealtimeProvider (24k in/out, semantic_vad, barge-in flush)
 ```
 
-或直接从 GitHub Actions Artifact 下载已编译的 `esp32-uac-call-poc-loopback-merged.bin` / `esp32-uac-call-poc-tone440-merged.bin`：
+## 仓库目录
 
-```bash
-esptool.py --chip esp32s3 --port <串口> write_flash 0x0 esp32-uac-call-poc-loopback-merged.bin
-```
+| 路径 | 说明 |
+|---|---|
+| `main/` | StickS3 / ESP32-S3 纯 ESP-IDF 固件（自定义四平台 USB 描述符、HID Telephony、Wi-Fi WebSocket 桥） |
+| `gateway/` | 跨平台 Python FastAPI 中继网关、双 Live API 适配器、DSP 重采样/DTMF 与单文件 Web 控制台 |
+| `docs/SETUP-WINDOWS.md` | **Windows 端完整干活指南**（跑网关、刷 StickS3、设备管理器排雷） |
+| `docs/SETUP-MACOS.md` | **macOS 端完整干活指南**（跑网关、刷 StickS3、`log stream` 抓 CoreAudio 日志、接 iPhone 测试） |
+| `docs/PROTOCOL.md` | 通信协议规范、四平台真机验收矩阵与常见坑排查 |
+| `.github/workflows/build.yml` | 自动跑网关单测 + ESP-IDF v5.4 云端编译 StickS3 三套合并固件 |
 
-> **提示**：由于 USB-OTG 已被 TinyUSB UAC 占用，运行期日志输出在 `UART0`（TX/RX 引脚）。刷入新固件时按住板子 `BOOT` 键上电/按 `RST` 进入 ROM Bootloader 即可。
+## 推荐上手顺序（只需 10 分钟）
 
-## iPhone 真机 5 步验收测试矩阵（仅双方知情测试通话）
-
-| 序号 | 测试项 | 推荐模式 | 通过标准 |
-|---|---|---|---|
-| 1 | macOS 预检 | `tone440` | macOS 声音设置中出现 `ESP32 UAC Headset`（输入+输出），QuickTime 录到清晰 440Hz 哔声，播放音乐无报错 |
-| 2 | iPhone 语音备忘录 | `tone440` | 插上 iPhone（USB-C 直连），语音备忘录录到清晰间歇 440Hz 哔声 |
-| 3 | 蜂窝电话双向路由 | `loopback` | 拨打另一部自用测试手机，音频路由自动切到外接耳机（或点音频图标可选 `ESP32 UAC Headset`）；对方说话 0.4s 后能听到自己清晰回声，无严重爆音/卡顿 |
-| 4 | 微信语音 / FaceTime | `loopback` | 分别测试微信语音与 FaceTime，记录系统是否自动路由双工音频及是否需要手动切换 |
-| 5 | 息屏 / 锁屏 3 分钟稳定性 | `loopback` | 通话期间息屏、锁屏 3 分钟，回声保持连贯、不掉线不无声 |
-
-## 若实测 iOS 不自动路由通话的应急切换
-
-`espressif/usb_device_uac` 默认已声明 `AUDIO_FUNC_HEADSET`，但输入/输出终端类型为 `0x0201`（Generic Mic）与 `0x0301`（Generic Speaker）。如果第 3 步中 iPhone 仅把设备识别为普通外接声卡而不自动路由通话，下一步开启 `CONFIG_USB_DEVICE_UAC_AS_PART=y` 将终端类型改为 `0x0402`（Bi-directional Headset）并重测。
+1. **先不碰硬件，3 分钟跑通网关与双 Live API**：
+   - Windows 看 [docs/SETUP-WINDOWS.md](docs/SETUP-WINDOWS.md)，macOS 看 [docs/SETUP-MACOS.md](docs/SETUP-MACOS.md)。
+   - 复制 `gateway/.env.example` 为 `gateway/.env`，填入 `GEMINI_API_KEY` / `OPENAI_API_KEY`，启动网关后打开 `http://localhost:8765`，点**“浏览器麦克风试聊”**确认两家 Live API 语音对话与打断正常。
+2. **用 CI 现成固件测四平台 USB 声卡**：
+   - 从 GitHub Actions 下载 `callstick-sticks3-loopback-merged.bin` 和 `callstick-sticks3-tone440-merged.bin`，用 `esptool` 刷入 StickS3。
+   - 依次插上 Windows、macOS、iPhone、Android，按 [docs/PROTOCOL.md](docs/PROTOCOL.md) 里的 4 平台验收矩阵核对免驱识别与通话路由。
+3. **编译/刷入 `bridge` 固件联调真实 AI 通话**：
+   - 填入 Wi-Fi 名称/密码与网关局域网 IP（`ws://<你的Win或Mac局域网IP>:8765/ws/device`），编译刷入 `bridge` 模式，把 StickS3 插到手机或电脑上，直接发起双方知情测试通话！

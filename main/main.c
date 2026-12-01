@@ -1,20 +1,17 @@
 /*
- * Route A - Stage 1 PoC: ESP32-S3 Pure USB-C UAC 2.0 Full-Duplex Headset
+ * CallStick AI USB-C Headset Firmware (M5Stack StickS3 / ESP32-S3)
  *
- * Purpose:
- *   Validate iPhone / iOS USB-C UAC audio enumeration and bidirectional call
- *   audio routing (Voice Memos -> Phone -> FaceTime / WeChat -> Lock/Screen-off)
- *   before integrating Wi-Fi UDP audio transport and BLE HID.
- *
- * No external codec hardware is required; works on any ESP32-S3 board
- * (e.g., XIAO ESP32S3, M5Stack StickS3, ESP32-S3-DevKitC).
+ * Modes (Kconfig):
+ *   - BRIDGE     : USB-C UAC 2.0 Synchronous Headset <-> Wi-Fi WebSocket <-> AI Gateway
+ *                  + USB HID Telephony Hook Switch / Mute control
+ *   - LOOPBACK   : Offline 400ms digital loopback for 4-platform USB verification
+ *   - TONE_440HZ : Offline 440Hz pulsed tone + downlink RMS monitor
  */
 
 #include <inttypes.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "esp_err.h"
@@ -22,107 +19,154 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "hid_telephony.h"
 #include "sdkconfig.h"
+#include "tusb.h"
 #include "usb_device_uac.h"
+#include "wifi_ws_bridge.h"
 
-static const char *TAG = "uac_call_poc";
+static const char *TAG = "callstick";
 
-#define SAMPLE_RATE       CONFIG_UAC_SAMPLE_RATE
-#define BYTES_PER_SAMPLE  2U
-#define BYTES_PER_MS      ((SAMPLE_RATE / 1000U) * BYTES_PER_SAMPLE)
+#define SAMPLE_RATE        CONFIG_UAC_SAMPLE_RATE
+#define BYTES_PER_SAMPLE   2U
+#define BYTES_PER_MS       ((SAMPLE_RATE / 1000U) * BYTES_PER_SAMPLE)
+#define WS_CHUNK_BYTES     (20U * BYTES_PER_MS) /* 20ms = 640 bytes at 16kHz mono */
 
-/* Power-of-two ring buffer (~1.024 s at 16 kHz / 16-bit mono) in internal BSS */
-#define RING_SIZE         (32U * 1024U)
-#define RING_MASK         (RING_SIZE - 1U)
+/* 64 KB power-of-two playback jitter buffer (~2.048 s at 16 kHz / 16-bit mono) */
+#define PLAY_RING_SIZE     (64U * 1024U)
+#define PLAY_RING_MASK     (PLAY_RING_SIZE - 1U)
+
+/* 16 KB power-of-two uplink capture buffer (~512 ms) for decoupling UAC from Wi-Fi TX */
+#define CAP_RING_SIZE      (16U * 1024U)
+#define CAP_RING_MASK      (CAP_RING_SIZE - 1U)
 
 #if CONFIG_POC_MODE_LOOPBACK
-#define PREBUF_BYTES      ((uint32_t)CONFIG_POC_LOOPBACK_DELAY_MS * BYTES_PER_MS)
+#define PREBUF_BYTES       ((uint32_t)CONFIG_POC_LOOPBACK_DELAY_MS * BYTES_PER_MS)
+#elif CONFIG_POC_MODE_BRIDGE
+#define PREBUF_BYTES       ((uint32_t)CONFIG_POC_BRIDGE_PREBUF_MS * BYTES_PER_MS)
 #else
-#define PREBUF_BYTES      0U
+#define PREBUF_BYTES       0U
 #endif
 
-static uint8_t s_ring[RING_SIZE];
-static uint32_t s_ring_head = 0; /* write index */
-static uint32_t s_ring_tail = 0; /* read index */
-static bool s_loopback_primed = false;
+typedef struct {
+    uint8_t *buf;
+    uint32_t size;
+    uint32_t mask;
+    uint32_t head;
+    uint32_t tail;
+    uint32_t overruns;
+} ring_t;
+
+static EXT_RAM_BSS_ATTR uint8_t s_play_storage[PLAY_RING_SIZE];
+static EXT_RAM_BSS_ATTR uint8_t s_cap_storage[CAP_RING_SIZE];
+static ring_t s_play_ring = { .buf = s_play_storage, .size = PLAY_RING_SIZE, .mask = PLAY_RING_MASK };
+static ring_t s_cap_ring  = { .buf = s_cap_storage,  .size = CAP_RING_SIZE,  .mask = CAP_RING_MASK  };
+
+static bool s_play_primed = false;
+static volatile bool s_usb_mounted = false;
 static int64_t s_last_spk_us = 0;
+static int64_t s_last_mic_us = 0;
+static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 
 typedef struct {
     uint32_t spk_callbacks;
     uint32_t spk_bytes;
     uint32_t mic_callbacks;
     uint32_t mic_bytes;
-    uint32_t overruns;
-    uint32_t underruns;
+    uint32_t play_underruns;
+    uint32_t ws_tx_frames;
+    uint32_t ws_rx_frames;
+    uint32_t flushes;
     uint32_t spk_mute;
     uint32_t spk_volume;
     int64_t  spk_sq_sum;
     uint32_t spk_samples;
     int32_t  spk_peak;
-} poc_stats_t;
+} stats_t;
 
-static poc_stats_t s_stats;
-static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+static stats_t s_stats;
 
-static inline uint32_t ring_used_locked(void)
+/* ---- TinyUSB lifecycle callbacks (required when CONFIG_USB_DEVICE_UAC_AS_PART=y) ---- */
+void tud_mount_cb(void)
 {
-    return s_ring_head - s_ring_tail;
+    s_usb_mounted = true;
+    ESP_LOGI(TAG, "USB mounted (4-platform Synchronous UAC + HID Telephony)");
 }
 
-static void ring_write_locked(const uint8_t *data, size_t len)
+void tud_umount_cb(void)
 {
-    if (len >= RING_SIZE) {
-        data += (len - RING_SIZE);
-        len = RING_SIZE;
-        s_ring_tail = s_ring_head;
-        s_stats.overruns++;
+    s_usb_mounted = false;
+    ESP_LOGI(TAG, "USB unmounted");
+}
+
+void tud_suspend_cb(bool remote_wakeup_en)
+{
+    (void)remote_wakeup_en;
+    s_usb_mounted = false;
+    ESP_LOGI(TAG, "USB suspended");
+}
+
+void tud_resume_cb(void)
+{
+    s_usb_mounted = true;
+    ESP_LOGI(TAG, "USB resumed");
+}
+
+/* ---- Lock-held ring buffer helpers ---- */
+static inline uint32_t ring_used(const ring_t *r)
+{
+    return r->head - r->tail;
+}
+
+static void ring_clear(ring_t *r)
+{
+    r->tail = r->head;
+}
+
+static void ring_write(ring_t *r, const uint8_t *data, size_t len)
+{
+    if (len >= r->size) {
+        data += (len - r->size);
+        len = r->size;
+        r->tail = r->head;
+        r->overruns++;
     } else {
-        uint32_t free_space = RING_SIZE - ring_used_locked();
-        if (len > free_space) {
-            s_ring_tail += (uint32_t)(len - free_space);
-            s_stats.overruns++;
+        uint32_t free_sp = r->size - ring_used(r);
+        if (len > free_sp) {
+            r->tail += (uint32_t)(len - free_sp);
+            r->overruns++;
         }
     }
-
-    uint32_t pos = s_ring_head & RING_MASK;
-    size_t first = RING_SIZE - pos;
+    uint32_t pos = r->head & r->mask;
+    size_t first = r->size - pos;
     if (first > len) {
         first = len;
     }
-    memcpy(&s_ring[pos], data, first);
+    memcpy(&r->buf[pos], data, first);
     if (len > first) {
-        memcpy(&s_ring[0], data + first, len - first);
+        memcpy(&r->buf[0], data + first, len - first);
     }
-    s_ring_head += (uint32_t)len;
+    r->head += (uint32_t)len;
 }
 
-static size_t ring_read_locked(uint8_t *dst, size_t len)
+static size_t ring_read(ring_t *r, uint8_t *dst, size_t len)
 {
-    uint32_t used = ring_used_locked();
-    if (!s_loopback_primed) {
-        if (used < PREBUF_BYTES) {
-            return 0;
-        }
-        s_loopback_primed = true;
-    }
-
+    uint32_t used = ring_used(r);
     if (used == 0) {
-        s_loopback_primed = false;
         return 0;
     }
-
-    size_t to_read = (used < len) ? used : len;
-    uint32_t pos = s_ring_tail & RING_MASK;
-    size_t first = RING_SIZE - pos;
-    if (first > to_read) {
-        first = to_read;
+    size_t n = (used < len) ? used : len;
+    uint32_t pos = r->tail & r->mask;
+    size_t first = r->size - pos;
+    if (first > n) {
+        first = n;
     }
-    memcpy(dst, &s_ring[pos], first);
-    if (to_read > first) {
-        memcpy(dst + first, &s_ring[0], to_read - first);
+    memcpy(dst, &r->buf[pos], first);
+    if (n > first) {
+        memcpy(dst + first, &r->buf[0], n - first);
     }
-    s_ring_tail += (uint32_t)to_read;
-    return to_read;
+    r->tail += (uint32_t)n;
+    return n;
 }
 
 #if CONFIG_POC_MODE_TONE_440HZ
@@ -131,26 +175,24 @@ static void fill_pulsed_tone(uint8_t *buf, size_t len)
     static uint32_t sample_idx = 0;
     static const float TWO_PI = 6.28318530718f;
     static const float TONE_HZ = 440.0f;
-    static const float AMPLITUDE = 8000.0f; /* ~-12 dBFS, clear without clipping */
-    const uint32_t cycle_samples = SAMPLE_RATE;          /* 1000 ms */
-    const uint32_t on_samples = (SAMPLE_RATE * 4U) / 10U; /* 400 ms on, 600 ms off */
+    static const float AMPLITUDE = 8000.0f;
+    const uint32_t cycle = SAMPLE_RATE;
+    const uint32_t on_len = (SAMPLE_RATE * 4U) / 10U;
 
     int16_t *pcm = (int16_t *)buf;
     size_t count = len / BYTES_PER_SAMPLE;
     for (size_t i = 0; i < count; i++) {
-        uint32_t phase_in_cycle = sample_idx % cycle_samples;
-        if (phase_in_cycle < on_samples) {
-            float angle = TWO_PI * TONE_HZ * (float)phase_in_cycle / (float)SAMPLE_RATE;
-            pcm[i] = (int16_t)(sinf(angle) * AMPLITUDE);
-        } else {
-            pcm[i] = 0;
-        }
+        uint32_t ph = sample_idx % cycle;
+        pcm[i] = (ph < on_len)
+                     ? (int16_t)(sinf(TWO_PI * TONE_HZ * (float)ph / (float)SAMPLE_RATE) * AMPLITUDE)
+                     : 0;
         sample_idx++;
     }
 }
 #endif
 
-/* Downlink from iPhone (Host -> ESP32 Speaker endpoint) */
+/* ---- UAC callbacks ---- */
+/* Host -> ESP32 (Caller / Meeting audio arriving from Phone/PC Speaker endpoint) */
 static esp_err_t uac_output_cb(uint8_t *buf, size_t len, void *cb_ctx)
 {
     (void)cb_ctx;
@@ -179,44 +221,49 @@ static esp_err_t uac_output_cb(uint8_t *buf, size_t len, void *cb_ctx)
     }
     s_last_spk_us = now_us;
 #if CONFIG_POC_MODE_LOOPBACK
-    ring_write_locked(buf, len);
+    ring_write(&s_play_ring, buf, len);
+#elif CONFIG_POC_MODE_BRIDGE
+    ring_write(&s_cap_ring, buf, len);
 #endif
     portEXIT_CRITICAL(&s_lock);
     return ESP_OK;
 }
 
-/* Uplink to iPhone (ESP32 Mic endpoint -> Host) */
+/* ESP32 -> Host (AI voice sent into Phone/PC Mic endpoint) */
 static esp_err_t uac_input_cb(uint8_t *buf, size_t len, size_t *bytes_read, void *cb_ctx)
 {
     (void)cb_ctx;
-
-#if CONFIG_POC_MODE_LOOPBACK
     int64_t now_us = esp_timer_get_time();
-    size_t got = 0;
-    portENTER_CRITICAL(&s_lock);
-    /* Reset pre-buffer if speaker stream went idle for >250 ms */
-    if (s_last_spk_us != 0 && (now_us - s_last_spk_us) > 250000LL && ring_used_locked() == 0) {
-        s_loopback_primed = false;
-    }
-    got = ring_read_locked(buf, len);
-    if (got < len) {
-        memset(buf + got, 0, len - got);
-        if (s_loopback_primed) {
-            s_stats.underruns++;
-        }
-    }
-    s_stats.mic_callbacks++;
-    s_stats.mic_bytes += (uint32_t)len;
-    portEXIT_CRITICAL(&s_lock);
-#elif CONFIG_POC_MODE_TONE_440HZ
+
+#if CONFIG_POC_MODE_TONE_440HZ
     fill_pulsed_tone(buf, len);
     portENTER_CRITICAL(&s_lock);
     s_stats.mic_callbacks++;
     s_stats.mic_bytes += (uint32_t)len;
+    s_last_mic_us = now_us;
     portEXIT_CRITICAL(&s_lock);
 #else
-    memset(buf, 0, len);
+    size_t got = 0;
     portENTER_CRITICAL(&s_lock);
+    s_last_mic_us = now_us;
+    uint32_t used = ring_used(&s_play_ring);
+    if (!s_play_primed) {
+        if (used >= PREBUF_BYTES && used >= len) {
+            s_play_primed = true;
+        }
+    }
+    if (s_play_primed) {
+        got = ring_read(&s_play_ring, buf, len);
+        if (got < len) {
+            memset(buf + got, 0, len - got);
+            s_stats.play_underruns++;
+            if (got == 0) {
+                s_play_primed = false;
+            }
+        }
+    } else {
+        memset(buf, 0, len);
+    }
     s_stats.mic_callbacks++;
     s_stats.mic_bytes += (uint32_t)len;
     portEXIT_CRITICAL(&s_lock);
@@ -232,7 +279,6 @@ static void uac_set_mute_cb(uint32_t mute, void *cb_ctx)
     portENTER_CRITICAL(&s_lock);
     s_stats.spk_mute = mute;
     portEXIT_CRITICAL(&s_lock);
-    ESP_LOGI(TAG, "host set_mute=%" PRIu32, mute);
 }
 
 static void uac_set_volume_cb(uint32_t volume, void *cb_ctx)
@@ -241,17 +287,75 @@ static void uac_set_volume_cb(uint32_t volume, void *cb_ctx)
     portENTER_CRITICAL(&s_lock);
     s_stats.spk_volume = volume;
     portEXIT_CRITICAL(&s_lock);
-    ESP_LOGI(TAG, "host set_volume=%" PRIu32, volume);
 }
+
+/* ---- Bridge callbacks (Gateway -> ESP32) ---- */
+static void on_gateway_ai_audio(const uint8_t *pcm, size_t len)
+{
+    portENTER_CRITICAL(&s_lock);
+    ring_write(&s_play_ring, pcm, len);
+    s_stats.ws_rx_frames++;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+static void on_gateway_flush(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    ring_clear(&s_play_ring);
+    s_play_primed = false;
+    s_stats.flushes++;
+    portEXIT_CRITICAL(&s_lock);
+    ESP_LOGI(TAG, "Barge-in flush: playback queue cleared");
+}
+
+static void on_gateway_hook_cmd(const char *action)
+{
+    if (strcmp(action, "answer") == 0) {
+        hid_telephony_set_hook(true);
+    } else if (strcmp(action, "hangup") == 0) {
+        hid_telephony_set_hook(false);
+    } else if (strcmp(action, "pulse") == 0) {
+        hid_telephony_pulse_hook();
+    } else if (strcmp(action, "mute") == 0) {
+        hid_telephony_toggle_mute();
+    }
+}
+
+#if CONFIG_POC_MODE_BRIDGE
+/* Drains captured caller audio in 20ms chunks and pushes over WebSocket */
+static void ws_tx_task(void *arg)
+{
+    (void)arg;
+    static uint8_t frame[WS_CHUNK_BYTES];
+    while (1) {
+        size_t got = 0;
+        portENTER_CRITICAL(&s_lock);
+        if (ring_used(&s_cap_ring) >= WS_CHUNK_BYTES) {
+            got = ring_read(&s_cap_ring, frame, WS_CHUNK_BYTES);
+        }
+        portEXIT_CRITICAL(&s_lock);
+
+        if (got == WS_CHUNK_BYTES) {
+            if (wifi_ws_bridge_send_caller_audio(frame, got)) {
+                portENTER_CRITICAL(&s_lock);
+                s_stats.ws_tx_frames++;
+                portEXIT_CRITICAL(&s_lock);
+            }
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+    }
+}
+#endif
 
 static const char *mode_name(void)
 {
-#if CONFIG_POC_MODE_LOOPBACK
+#if CONFIG_POC_MODE_BRIDGE
+    return "BRIDGE";
+#elif CONFIG_POC_MODE_LOOPBACK
     return "LOOPBACK";
-#elif CONFIG_POC_MODE_TONE_440HZ
-    return "TONE_440HZ";
 #else
-    return "SILENCE_MONITOR";
+    return "TONE_440HZ";
 #endif
 }
 
@@ -261,14 +365,19 @@ static void stats_task(void *arg)
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(CONFIG_POC_STATS_INTERVAL_MS));
 
-        poc_stats_t snap;
-        uint32_t buf_bytes = 0;
-        bool primed = false;
+        stats_t snap;
+        uint32_t play_buf = 0, cap_buf = 0, play_ovf = 0, cap_ovf = 0;
+        int64_t now_us = esp_timer_get_time();
+        bool spk_active = false, mic_active = false;
 
         portENTER_CRITICAL(&s_lock);
         snap = s_stats;
-        buf_bytes = ring_used_locked();
-        primed = s_loopback_primed;
+        play_buf = ring_used(&s_play_ring);
+        cap_buf = ring_used(&s_cap_ring);
+        play_ovf = s_play_ring.overruns;
+        cap_ovf = s_cap_ring.overruns;
+        spk_active = (s_last_spk_us != 0 && (now_us - s_last_spk_us) < 1000000LL);
+        mic_active = (s_last_mic_us != 0 && (now_us - s_last_mic_us) < 1000000LL);
         s_stats.spk_callbacks = 0;
         s_stats.spk_bytes = 0;
         s_stats.mic_callbacks = 0;
@@ -278,30 +387,30 @@ static void stats_task(void *arg)
         s_stats.spk_peak = 0;
         portEXIT_CRITICAL(&s_lock);
 
-        uint32_t rms = 0;
-        if (snap.spk_samples > 0) {
-            rms = (uint32_t)sqrtf((float)snap.spk_sq_sum / (float)snap.spk_samples);
-        }
-        uint32_t buf_ms = buf_bytes / BYTES_PER_MS;
+        uint32_t rms = snap.spk_samples > 0
+                           ? (uint32_t)sqrtf((float)snap.spk_sq_sum / (float)snap.spk_samples)
+                           : 0;
 
         ESP_LOGI(TAG,
-                 "mode=%s spk_cb=%" PRIu32 " spk_B=%" PRIu32 " rms=%" PRIu32 " peak=%" PRId32
-                 " | mic_cb=%" PRIu32 " mic_B=%" PRIu32
-                 " | buf=%" PRIu32 "ms(primed=%d) ovf=%" PRIu32 " udf=%" PRIu32
-                 " | mute=%" PRIu32 " vol=%" PRIu32,
-                 mode_name(),
-                 snap.spk_callbacks, snap.spk_bytes, rms, snap.spk_peak,
-                 snap.mic_callbacks, snap.mic_bytes,
-                 buf_ms, (int)primed, snap.overruns, snap.underruns,
-                 snap.spk_mute, snap.spk_volume);
+                 "mode=%s usb=%d ws=%d | spk_B=%" PRIu32 " rms=%" PRIu32 " peak=%" PRId32
+                 " | mic_B=%" PRIu32 " | play=%" PRIu32 "ms(ovf=%" PRIu32 ",udf=%" PRIu32 ")"
+                 " cap=%" PRIu32 "ms(ovf=%" PRIu32 ") | tx=%" PRIu32 " rx=%" PRIu32 " flush=%" PRIu32,
+                 mode_name(), (int)s_usb_mounted, (int)wifi_ws_bridge_is_connected(),
+                 snap.spk_bytes, rms, snap.spk_peak, snap.mic_bytes,
+                 play_buf / BYTES_PER_MS, play_ovf, snap.play_underruns,
+                 cap_buf / BYTES_PER_MS, cap_ovf,
+                 snap.ws_tx_frames, snap.ws_rx_frames, snap.flushes);
+
+#if CONFIG_POC_MODE_BRIDGE
+        wifi_ws_bridge_send_status(s_usb_mounted, spk_active, mic_active, rms);
+#endif
     }
 }
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "Starting ESP32-S3 UAC Headset PoC (Route A Stage 1)");
-    ESP_LOGI(TAG, "Audio: %d Hz, 16-bit mono full-duplex, mode=%s, prebuf=%u ms",
-             SAMPLE_RATE, mode_name(), (unsigned)(PREBUF_BYTES / BYTES_PER_MS));
+    ESP_LOGI(TAG, "=== CallStick AI USB-C Headset (StickS3 / ESP32-S3) ===");
+    ESP_LOGI(TAG, "Mode=%s | 16kHz 16-bit mono Synchronous UAC 2.0 (0x0402) + HID Telephony", mode_name());
 
     uac_device_config_t uac_cfg = {
         .skip_tinyusb_init = false,
@@ -310,8 +419,21 @@ void app_main(void)
         .set_mute_cb = uac_set_mute_cb,
         .set_volume_cb = uac_set_volume_cb,
         .cb_ctx = NULL,
+        .spk_itf_num = ITF_NUM_AUDIO_STREAMING_SPK,
+        .mic_itf_num = ITF_NUM_AUDIO_STREAMING_MIC,
     };
 
     ESP_ERROR_CHECK(uac_device_init(&uac_cfg));
-    xTaskCreate(stats_task, "uac_stats", 3072, NULL, 2, NULL);
+
+#if CONFIG_POC_MODE_BRIDGE
+    bridge_callbacks_t cbs = {
+        .on_ai_audio = on_gateway_ai_audio,
+        .on_flush = on_gateway_flush,
+        .on_hook_cmd = on_gateway_hook_cmd,
+    };
+    ESP_ERROR_CHECK(wifi_ws_bridge_start(&cbs));
+    xTaskCreatePinnedToCore(ws_tx_task, "ws_tx", 4096, NULL, 4, NULL, 0);
+#endif
+
+    xTaskCreatePinnedToCore(stats_task, "stats", 3072, NULL, 2, NULL, 0);
 }

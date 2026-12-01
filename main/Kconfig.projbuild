@@ -1,44 +1,69 @@
-menu "UAC Call PoC (Route A Stage 1)"
+menu "CallStick UAC AI Bridge (StickS3)"
 
     choice POC_AUDIO_MODE
-        prompt "Default Audio Verification Mode"
-        default POC_MODE_LOOPBACK
+        prompt "Operating Mode"
+        default POC_MODE_BRIDGE
         help
-            Select how the ESP32-S3 UAC headset handles audio streams during
-            Stage 1 iPhone call-routing verification.
+            Select whether ESP32-S3 bridges audio to the AI Gateway over Wi-Fi WebSocket,
+            or runs offline USB self-tests for 4-platform verification.
+
+        config POC_MODE_BRIDGE
+            bool "Wi-Fi WebSocket AI Gateway Bridge (Live Call Mode)"
+            help
+                Connects to Wi-Fi and streams 20ms 16kHz PCM16 frames to/from the
+                CallStick Gateway (Gemini Live / OpenAI Realtime).
 
         config POC_MODE_LOOPBACK
-            bool "Delayed Digital Loopback (Speaker -> RingBuffer -> Mic)"
+            bool "Offline 400ms Digital Loopback (4-Platform Audio Test)"
             help
-                Feeds downlink PCM from iPhone back into the uplink Mic endpoint
-                after a configurable delay. Best for verifying full-duplex call
-                routing in a single test call.
+                Echoes downlink Speaker audio back into Mic after 400ms delay.
+                No Wi-Fi required.
 
         config POC_MODE_TONE_440HZ
-            bool "440Hz Pulsed Test Tone on Mic + Downlink RMS Monitor"
+            bool "Offline 440Hz Pulsed Test Tone + Downlink RMS Monitor"
             help
-                Sends a 440Hz pulsed sine wave (400ms on / 600ms off) to iPhone
-                Mic while measuring downlink Speaker RMS/peak levels.
-
-        config POC_MODE_SILENCE_MONITOR
-            bool "Silence on Mic + Downlink RMS Monitor"
-            help
-                Continuously feeds zero PCM to Mic (keeping iOS USB clock alive)
-                while logging downlink Speaker traffic.
+                Sends 440Hz pulsed beep to Mic while monitoring Speaker RMS/peak.
+                No Wi-Fi required.
     endchoice
+
+    config POC_WIFI_SSID
+        string "Wi-Fi SSID (for Bridge Mode)"
+        default ""
+        help
+            Default Wi-Fi SSID (router or phone hotspot). Leave empty to disable Wi-Fi.
+
+    config POC_WIFI_PASSWORD
+        string "Wi-Fi Password"
+        default ""
+
+    config POC_GATEWAY_WS_URL
+        string "Gateway WebSocket URL"
+        default "ws://192.168.1.100:8765/ws/device"
+        help
+            Example: ws://192.168.1.100:8765/ws/device or wss://your-host/ws/device
+
+    config POC_GATEWAY_TOKEN
+        string "Gateway Shared Token (optional)"
+        default ""
 
     config POC_LOOPBACK_DELAY_MS
         int "Loopback pre-buffer delay (ms)"
         depends on POC_MODE_LOOPBACK
         range 40 800
         default 400
+
+    config POC_BRIDGE_PREBUF_MS
+        int "Bridge playback jitter pre-buffer (ms)"
+        depends on POC_MODE_BRIDGE
+        range 20 200
+        default 60
         help
-            Pre-buffer delay before playing downlink audio back into the Mic
-            endpoint so the remote caller clearly hears their own voice echoed.
+            Initial playback buffer before feeding AI voice to Mic endpoint.
+            60ms (3 frames) balances smooth playback and ultra-low latency.
 
     config POC_STATS_INTERVAL_MS
         int "UART0 statistics log interval (ms)"
-        range 500 10000
+        range 1000 10000
         default 2000
 
 endmenu

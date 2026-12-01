@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>CallStick AI 通话控制台</title>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --border: #334155;
+      --text: #f1f5f9; --muted: #94a3b8;
+      --primary: #3b82f6; --green: #22c55e; --red: #ef4444; --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.45;
+    }
+    .wrap { max-width: 960px; margin: 0 auto; padding: 16px; display: grid; gap: 14px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 14px 16px;
+    }
+    h1 { margin: 0; font-size: 1.2rem; display: flex; align-items: center; gap: 10px; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; font-size: 0.82rem; }
+    .badge {
+      padding: 3px 10px; border-radius: 999px; background: #0b1220;
+      border: 1px solid var(--border); color: var(--muted);
+    }
+    .badge.ok { border-color: var(--green); color: #86efac; }
+    .badge.warn { border-color: var(--amber); color: #fde68a; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
+    label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; }
+    input, select, textarea {
+      width: 100%; background: #0b1220; color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 0.92rem;
+    }
+    textarea { min-height: 86px; resize: vertical; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    button {
+      border: 0; border-radius: 8px; padding: 8px 14px; font-size: 0.9rem;
+      cursor: pointer; background: #334155; color: var(--text); font-weight: 500;
+    }
+    button.primary { background: var(--primary); }
+    button.danger { background: var(--red); }
+    button.success { background: #16a34a; }
+    button.small { padding: 5px 10px; font-size: 0.8rem; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    #log {
+      height: 280px; overflow-y: auto; background: #0b1220;
+      border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+      font-size: 0.9rem; display: flex; flex-direction: column; gap: 6px;
+    }
+    .msg { padding: 6px 10px; border-radius: 8px; max-width: 92%; word-break: break-word; }
+    .msg.caller { background: #1e3a5f; align-self: flex-start; }
+    .msg.ai { background: #14532d; align-self: flex-end; }
+    .msg.owner { background: #4c1d95; align-self: flex-end; }
+    .msg.sys { background: transparent; color: var(--muted); font-size: 0.8rem; padding: 2px 4px; }
+    .dtmf-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; margin-top: 8px; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>CallStick AI 通话控制台 <span style="font-size:0.78rem;color:var(--muted)">StickS3 · 四平台免驱 USB-C 耳麦</span></h1>
+    <div class="badges">
+      <span id="b-ws" class="badge">网关: 连接中</span>
+      <span id="b-dev" class="badge">StickS3: 离线</span>
+      <span id="b-usb" class="badge">USB 音频: 未挂载</span>
+      <span id="b-sess" class="badge">AI 会话: 未启动</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="grid">
+      <div>
+        <label>语音大模型 Provider</label>
+        <select id="provider">
+          <option value="gemini">Google Gemini Live API</option>
+          <option value="openai">OpenAI Realtime API</option>
+        </select>
+      </div>
+      <div>
+        <label>模型 ID（可自由覆盖）</label>
+        <input id="model" value="gemini-3.8-live" />
+      </div>
+      <div>
+        <label>音色 Voice</label>
+        <input id="voice" value="Puck" />
+      </div>
+    </div>
+
+    <div style="margin-top:10px">
+      <label>本通电话任务 / 人设（System Prompt）</label>
+      <div class="row" style="margin:0 0 6px 0">
+        <button class="small" onclick="applyPreset('delivery')">预设：接外卖/快递</button>
+        <button class="small" onclick="applyPreset('support')">预设：打客服/过语音菜单</button>
+        <button class="small" onclick="applyPreset('booking')">预设：英文餐厅预约</button>
+      </div>
+      <textarea id="prompt">你是机主的私人语音助理，正在代为接听/拨打电话。请用简洁、自然、礼貌的口语交流，每次只说一两句，不要长篇大论。如果遇到语音导航提示按键，可调用 press_dtmf 工具；聊完道别后可调用 hang_up 工具挂断。</textarea>
+    </div>
+
+    <div class="row">
+      <button id="btn-start" class="primary" onclick="startSession()">启动 AI 通话会话</button>
+      <button id="btn-stop" class="danger" onclick="stopSession()" disabled>停止会话</button>
+      <button id="btn-mic" class="success" onclick="toggleBrowserMic()">浏览器麦克风试聊（免硬件调试）</button>
+      <button onclick="sendHook('answer')">HID 接听</button>
+      <button onclick="sendHook('hangup')">HID 挂断</button>
+      <button onclick="sendHook('mute')">HID 静音</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <label>实时字幕与事件流</label>
+    <div id="log"></div>
+    <div class="row">
+      <input id="nudge" placeholder="通话中实时文字提词（回车发送，AI 会立刻自然转述给对方）" style="flex:1"
+             onkeydown="if(event.key==='Enter') sendNudge()" />
+      <button class="primary" onclick="sendNudge()">提词注入</button>
+    </div>
+    <div style="margin-top:10px">
+      <label>手动发送 DTMF 按键音（直注电话上行）</label>
+      <div class="dtmf-grid">
+        <button onclick="sendDtmf('1')">1</button><button onclick="sendDtmf('2')">2</button><button onclick="sendDtmf('3')">3</button>
+        <button onclick="sendDtmf('4')">4</button><button onclick="sendDtmf('5')">5</button><button onclick="sendDtmf('6')">6</button>
+        <button onclick="sendDtmf('7')">7</button><button onclick="sendDtmf('8')">8</button><button onclick="sendDtmf('9')">9</button>
+        <button onclick="sendDtmf('*')">*</button><button onclick="sendDtmf('0')">0</button><button onclick="sendDtmf('#')">#</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const PRESETS = {
+  delivery: "你是机主的语音助理，正在帮机主接外卖或快递电话。请礼貌告诉对方：直接放门口/快递柜即可，不用敲门，谢谢。如果对方问门牌号或验证码，先如实记下并告知稍后联系机主。说完道别后可调用 hang_up。",
+  support: "你是机主的助理，正在拨打客服电话。遇到语音菜单提示按键（例如转人工按0）时，直接调用 press_dtmf 工具发送对应按键。接通人工后简洁说明来意，绝不擅自承诺付费或修改密码。",
+  booking: "You are calling on behalf of the user to book a table for 2 people tonight at 7:00 PM. Keep replies brief, polite, and natural (1-2 short sentences). Confirm the booking time and name, say thank you and goodbye, then call hang_up."
+};
+
+let defaults = {};
+let ws = null;
+let audioCtx = null;
+let nextPlayAt = 0;
+let micStream = null;
+let micProc = null;
+let lastAiEl = null;
+
+function applyPreset(key) { document.getElementById("prompt").value = PRESETS[key]; }
+
+function addLog(cls, text) {
+  const box = document.getElementById("log");
+  const div = document.createElement("div");
+  div.className = "msg " + cls;
+  div.textContent = text;
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+  return div;
+}
+
+function updateDeviceBadge(st) {
+  const dev = document.getElementById("b-dev");
+  const usb = document.getElementById("b-usb");
+  if (st && st.connected) {
+    dev.className = "badge ok";
+    dev.textContent = `StickS3: 在线 (RSSI ${st.rssi ?? "--"} dBm)`;
+    usb.className = st.usb_mounted ? "badge ok" : "badge warn";
+    usb.textContent = st.usb_mounted
+      ? `USB 音频: 已挂载 (RMS ${st.spk_rms ?? 0})`
+      : "USB 音频: 未挂载";
+  } else {
+    dev.className = "badge";
+    dev.textContent = "StickS3: 离线（可用浏览器试聊）";
+    usb.className = "badge";
+    usb.textContent = "USB 音频: 未挂载";
+  }
+}
+
+function updateSessionBadge(active, label) {
+  const el = document.getElementById("b-sess");
+  el.className = active ? "badge ok" : "badge";
+  el.textContent = active ? `AI 会话: 运行中 (${label || ""})` : "AI 会话: 未启动";
+  document.getElementById("btn-start").disabled = active;
+  document.getElementById("btn-stop").disabled = !active;
+}
+
+function playPcm16(buf) {
+  if (!audioCtx) return;
+  const view = new Int16Array(buf);
+  const f32 = new Float32Array(view.length);
+  for (let i = 0; i < view.length; i++) f32[i] = view[i] / 32768;
+  const ab = audioCtx.createBuffer(1, f32.length, 16000);
+  ab.copyToChannel(f32, 0);
+  const src = audioCtx.createBufferSource();
+  src.buffer = ab;
+  src.connect(audioCtx.destination);
+  const now = audioCtx.currentTime;
+  if (nextPlayAt < now) nextPlayAt = now + 0.04;
+  src.start(nextPlayAt);
+  nextPlayAt += ab.duration;
+}
+
+function connectWs() {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws/ui`);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => {
+    const b = document.getElementById("b-ws");
+    b.className = "badge ok"; b.textContent = "网关: 已连接";
+  };
+  ws.onclose = () => {
+    const b = document.getElementById("b-ws");
+    b.className = "badge warn"; b.textContent = "网关: 重连中...";
+    setTimeout(connectWs, 1500);
+  };
+  ws.onmessage = (ev) => {
+    if (ev.data instanceof ArrayBuffer) {
+      const u8 = new Uint8Array(ev.data);
+      if (u8[0] === 0x02 && audioCtx) playPcm16(ev.data.slice(1));
+      return;
+    }
+    const msg = JSON.parse(ev.data);
+    if (msg.type === "init") {
+      updateDeviceBadge(msg.device);
+      updateSessionBadge(msg.session_active);
+    } else if (msg.type === "device") {
+      updateDeviceBadge(msg.status);
+    } else if (msg.type === "session") {
+      updateSessionBadge(msg.active, `${msg.provider}/${msg.model || ""}`);
+    } else if (msg.type === "status") {
+      addLog("sys", "• " + msg.message);
+    } else if (msg.type === "flush") {
+      nextPlayAt = 0;
+      addLog("sys", "⚡ 检测到插话，已清空播放队列");
+    } else if (msg.type === "tool") {
+      addLog("sys", `🛠 AI 调用工具: ${msg.name}(${JSON.stringify(msg.args)})`);
+    } else if (msg.type === "transcript") {
+      if (msg.role === "ai") {
+        if (!lastAiEl && msg.text) lastAiEl = addLog("ai", "AI: " + msg.text);
+        else if (lastAiEl && msg.text) lastAiEl.textContent += msg.text;
+        if (msg.final) lastAiEl = null;
+      } else if (msg.text) {
+        lastAiEl = null;
+        addLog(msg.role, (msg.role === "caller" ? "对方: " : "提词: ") + msg.text);
+      }
+    }
+  };
+}
+
+function startSession() {
+  ws.send(JSON.stringify({
+    cmd: "start",
+    provider: document.getElementById("provider").value,
+    model: document.getElementById("model").value.trim(),
+    voice: document.getElementById("voice").value.trim(),
+    system_prompt: document.getElementById("prompt").value.trim(),
+  }));
+}
+function stopSession() { ws.send(JSON.stringify({ cmd: "stop" })); }
+function sendHook(action) { ws.send(JSON.stringify({ cmd: "hook", action })); }
+function sendDtmf(digits) { ws.send(JSON.stringify({ cmd: "dtmf", digits })); }
+function sendNudge() {
+  const el = document.getElementById("nudge");
+  if (!el.value.trim()) return;
+  ws.send(JSON.stringify({ cmd: "nudge", text: el.value.trim() }));
+  el.value = "";
+}
+
+async function toggleBrowserMic() {
+  const btn = document.getElementById("btn-mic");
+  if (micStream) {
+    micProc && micProc.disconnect();
+    micStream.getTracks().forEach(t => t.stop());
+    micStream = null; micProc = null;
+    btn.textContent = "浏览器麦克风试聊（免硬件调试）";
+    addLog("sys", "已关闭浏览器麦克风调试");
+    return;
+  }
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  const src = audioCtx.createMediaStreamSource(micStream);
+  micProc = audioCtx.createScriptProcessor(1024, 1, 1);
+  micProc.onaudioprocess = (e) => {
+    if (!ws || ws.readyState !== 1) return;
+    const f32 = e.inputBuffer.getChannelData(0);
+    const out = new Uint8Array(1 + f32.length * 2);
+    out[0] = 0x01;
+    const dv = new DataView(out.buffer);
+    for (let i = 0; i < f32.length; i++) {
+      const s = Math.max(-1, Math.min(1, f32[i]));
+      dv.setInt16(1 + i * 2, s < 0 ? s * 32768 : s * 32767, true);
+    }
+    ws.send(out);
+  };
+  src.connect(micProc);
+  micProc.connect(audioCtx.destination);
+  btn.textContent = "停止浏览器麦克风试聊";
+  addLog("sys", "已开启浏览器 16kHz 麦克风 + 扬声器直连调试");
+}
+
+document.getElementById("provider").addEventListener("change", (e) => {
+  if (e.target.value === "gemini") {
+    document.getElementById("model").value = defaults.gemini_model || "gemini-3.8-live";
+    document.getElementById("voice").value = defaults.gemini_voice || "Puck";
+  } else {
+    document.getElementById("model").value = defaults.openai_model || "gpt-realtime-2.1-mini";
+    document.getElementById("voice").value = defaults.openai_voice || "alloy";
+  }
+});
+
+fetch("/api/defaults").then(r => r.json()).then(d => {
+  defaults = d;
+  document.getElementById("model").value = d.gemini_model;
+  document.getElementById("voice").value = d.gemini_voice;
+  if (!d.gemini_configured && d.openai_configured) {
+    document.getElementById("provider").value = "openai";
+    document.getElementById("model").value = d.openai_model;
+    document.getElementById("voice").value = d.openai_voice;
+  }
+  addLog("sys", `API Key 状态 — Gemini: ${d.gemini_configured ? "✓" : "未配"}, OpenAI: ${d.openai_configured ? "✓" : "未配"}`);
+});
+connectWs();
+</script>
+</body>
+</html>
