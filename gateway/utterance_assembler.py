@@ -3,6 +3,8 @@
 import json
 import time
 from collections import OrderedDict, deque
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 
 if __package__:
@@ -29,6 +31,19 @@ class UtteranceAssembler:
         self._max_text_bytes = max_text_bytes
         self._seq = 0
         self._utterance_count = 0
+        self._subscribers: set[Callable[[SessionEvent], None]] = set()
+
+    @contextmanager
+    def subscribe(
+        self, notify: Callable[[SessionEvent], None], after_seq: int,
+    ) -> Iterator[tuple[SessionEvent, ...]]:
+        """Capture history and subscribe at the same high-water mark on the owning loop."""
+        history = tuple(event for event in self._events if event.seq > after_seq)
+        self._subscribers.add(notify)
+        try:
+            yield history
+        finally:
+            self._subscribers.discard(notify)
 
     @property
     def latest_seq(self) -> int:
@@ -75,6 +90,8 @@ class UtteranceAssembler:
             self._streams.move_to_end(stream)
             if len(self._streams) > self._max_streams:
                 self._streams.popitem(last=False)
+        for notify in self._subscribers:
+            notify(event)
         return event
 
     def page(self, after_seq: int = 0, limit: int = 100, byte_budget: int = 65_536) -> EventPage:

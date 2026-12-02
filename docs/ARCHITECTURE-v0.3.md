@@ -109,7 +109,7 @@ All endpoints return fast (never block until call ends):
 
 ## 4. Milestones & Delivery Cadence
 
-- **M1 — Gateway Control Plane (PRs: M1-1 Registry/Assembler [DONE `fcc79aa`] → M1-2 Nudge/Epoch → M1-3 Dual-Port 8767 API & SSE)**
+- **M1 — Gateway Control Plane (PRs: M1-1 Registry/Assembler [DONE `fcc79aa`] → M1-2 Nudge/Epoch [DONE `f397ada`] → M1-3 Dual-Port 8767 API & SSE)**
   - `LICENSE` (MIT) + `THIRD_PARTY_NOTICES.md`.
   - `SessionRegistry`, `UtteranceAssembler`, `CommandQueue`, `AudioEndpoint` Protocol, Nudge full-chain flush, single-process dual-port `127.0.0.1:8767` `/v1/*` + SSE.
   - Only update docs directly tied to M1 APIs. All existing 10 gateway test suites + Web UI + simulated disconnect/reconnect tests must pass with zero regression.

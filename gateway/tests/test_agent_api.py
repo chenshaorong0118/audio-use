@@ -1,0 +1,377 @@
+import asyncio
+import json
+import os
+import socket
+import stat
+import sys
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+os.environ["AUDIO_USE_DISABLE_LOGS"] = "1"
+
+import agent_api
+import server
+from events import TranscriptUpdate
+
+
+TOKEN = "agent-test-token"
+HOST = "127.0.0.1:8767"
+
+
+async def asgi_request(app, path, *, body=None, host=HOST, token=TOKEN, headers=(), send=None):
+    path, _, query = path.partition("?")
+    request_headers = [] if host is None else [(b"host", host.encode())]
+    if token is not None:
+        request_headers.append((b"authorization", f"Bearer {token}".encode()))
+    if body is not None:
+        request_headers.append((b"content-type", b"application/json"))
+    request_headers.extend(headers)
+    messages = []
+    delivered = False
+
+    async def receive():
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": json.dumps(body).encode() if body is not None else b""}
+        await asyncio.Future()
+
+    async def capture(message):
+        messages.append(message)
+
+    await app({
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1", "scheme": "http", "method": "POST" if body is not None else "GET",
+        "path": path, "query_string": query.encode(), "headers": request_headers,
+    }, receive, send or capture)
+    if send is None:
+        return messages[0]["status"], json.loads(b"".join(msg["body"] for msg in messages[1:]))
+
+
+class Provider:
+    def __init__(self, start_gate):
+        self.start_gate = start_gate
+        self.defer_nudge = AsyncMock(return_value="accepted")
+        self.stop = AsyncMock()
+
+    async def start(self):
+        await self.start_gate.wait()
+
+
+class TokenTests(unittest.TestCase):
+    def test_configured_token_and_persistent_private_fallback(self):
+        with patch.dict(os.environ, {"AGENT_API_TOKEN": TOKEN}):
+            self.assertEqual(agent_api.resolve_agent_token(), TOKEN)
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "AGENT_API_TOKEN": "", "LOCALAPPDATA": directory,
+        }), patch.object(Path, "home", return_value=Path(directory)):
+            token = agent_api.resolve_agent_token()
+            self.assertGreaterEqual(len(token), 43)
+            self.assertEqual(agent_api.resolve_agent_token(), token)
+            files = list(Path(directory).glob("*/agent_token"))
+            self.assertEqual(len(files), 1)
+            self.assertEqual(files[0].read_text().strip(), token)
+            self.assertEqual(list(files[0].parent.iterdir()), files)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(files[0].stat().st_mode), 0o600)
+
+
+class AgentApiTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.hub = server.CallHub()
+        self.app = agent_api.create_agent_app(self.hub, token=TOKEN)
+
+    async def test_auth_and_exact_host_origin(self):
+        path = "/v1/endpoints"
+        for token in (None, "wrong"):
+            self.assertEqual((await asgi_request(self.app, path, token=token))[0], 401)
+        for host in (None, "rebind.invalid:8767", "127.0.0.1", "127.0.0.1:8765"):
+            self.assertEqual((await asgi_request(self.app, path, host=host))[0], 400)
+        self.assertEqual((await asgi_request(self.app, path, headers=[(b"host", HOST.encode())]))[0], 400)
+        for origin in (b"null", b"http://attacker.invalid", b"http://localhost:8767", b"https://127.0.0.1:8767"):
+            self.assertEqual((await asgi_request(self.app, path, headers=[(b"origin", origin)]))[0], 403)
+        self.assertEqual((await asgi_request(self.app, path))[0], 200)
+        for host in (HOST, "localhost:8767", "[::1]:8767"):
+            self.assertEqual((await asgi_request(
+                self.app, path, host=host, headers=[(b"origin", f"http://{host}".encode())],
+            ))[0], 200)
+        with self.assertRaises(ValueError):
+            agent_api.create_agent_app(self.hub, token=TOKEN, host="0.0.0.0")
+
+    async def test_session_lifecycle_and_receipts(self):
+        desktop = AsyncMock()
+        sticks3 = AsyncMock()
+        self.hub.register_endpoint(desktop, "desktop")
+        self.hub.register_endpoint(sticks3, "sticks3")
+        code, endpoints = await asgi_request(self.app, "/v1/endpoints")
+        self.assertEqual(code, 200)
+        self.assertEqual(endpoints["active_endpoint_id"], "sticks3")
+        flags = {ep["id"]: ep["capabilities"] for ep in endpoints["endpoints"]}
+        self.assertEqual(set(flags["desktop"]), {
+            "full_duplex", "capture", "playback", "process_isolated", "hardware_hook", "dtmf_inband", "flush_ack",
+        })
+        self.assertFalse(flags["desktop"]["hardware_hook"])
+        self.assertTrue(flags["sticks3"]["hardware_hook"])
+
+        start_gate = asyncio.Event()
+        provider = Provider(start_gate)
+        body = {
+            "request_id": "start", "provider": "gemini", "model": "fake", "wait_for_answer": False,
+        }
+        async with self.app.router.lifespan_context(self.app):
+            with patch.object(server, "GeminiLiveProvider", return_value=provider) as factory:
+                code, starting = await asyncio.wait_for(asgi_request(self.app, "/v1/sessions", body=body), 2)
+                self.assertEqual(code, 202)
+                self.assertEqual(starting["state"], "starting")
+                self.assertEqual(starting["remote_call_state"], "unknown")
+                self.assertEqual(starting["next_cursor"], 0)
+                self.assertIn("gate_state", starting)
+                self.assertFalse(start_gate.is_set())
+                results = await asyncio.gather(*(
+                    asgi_request(self.app, "/v1/sessions", body=params)
+                    for params in (body, {**body, "request_id": "second"}, {**body, "model": "other"})
+                ))
+                self.assertEqual(results[0], (202, starting))
+                self.assertEqual([code for code, _ in results[1:]], [409, 409])
+                session_id = starting["session_id"]
+                path = f"/v1/sessions/{session_id}"
+                start_gate.set()
+                async def wait_ready():
+                    while self.hub.registry.get(session_id).state != "ready":
+                        await asyncio.sleep(0)
+                await asyncio.wait_for(wait_ready(), 2)
+                callbacks = factory.call_args.args[2]
+                for text in ("first", "second"):
+                    await callbacks.on_transcript_metadata(TranscriptUpdate("caller", text, final=True))
+                code, first = await asgi_request(self.app, f"{path}?limit=1")
+                self.assertEqual(code, 200)
+                self.assertEqual((first["state"], first["gate_state"], first["remote_call_state"]), ("ready", "open", "unknown"))
+                self.assertFalse(first["provider_sleeping"])
+                self.assertEqual((first["provider"], first["model"]), ("gemini", "fake"))
+                self.assertTrue(first["has_more"])
+                self.assertFalse(first["gap_detected"] or first["text_truncated"])
+                _, second = await asgi_request(self.app, f"{path}?after_seq={first['next_cursor']}")
+                self.assertEqual([event["text"] for event in second["events"]], ["second"])
+                self.assertFalse(second["has_more"])
+                self.assertEqual((await asgi_request(self.app, "/v1/sessions/missing"))[0], 404)
+
+                nudge = {"request_id": "n", "text": "verify", "timing": "next_turn"}
+                code, unsupported = await asgi_request(self.app, f"{path}/nudges", body={**nudge, "scope": "next_turn"})
+                self.assertEqual(code, 422)
+                self.assertEqual(unsupported["supported_scopes"], ["session"])
+                receipt = await asgi_request(self.app, f"{path}/nudges", body=nudge)
+                self.assertEqual((receipt[0], receipt[1]["status"]), (200, "accepted"))
+                self.assertEqual(await asgi_request(self.app, f"{path}/nudges", body=nudge), receipt)
+                self.assertEqual((await asgi_request(self.app, f"{path}/nudges", body={**nudge, "text": "different"}))[0], 409)
+                provider.defer_nudge.assert_awaited_once()
+
+                # Complete the DTMF output boundary without a physical audio endpoint.
+                with patch.object(self.hub, "_start_dtmf") as start_dtmf:
+                    completion = asyncio.get_running_loop().create_future()
+                    start_dtmf.return_value = completion
+                    dtmf = {"request_id": "d", "digits": "2#"}
+                    with patch.object(agent_api, "_COMMAND_WAIT", 0.05):
+                        code, pending = await asgi_request(self.app, f"{path}/dtmf", body=dtmf)
+                    self.assertEqual((code, pending["status"]), (202, "accepted"))
+                    completion.set_result("forwarded")
+                    code, tone = await asgi_request(self.app, f"{path}/dtmf", body=dtmf)
+                    start_dtmf.assert_called_once()
+                self.assertEqual((code, tone["status"]), (200, "forwarded"))
+                code, stopped = await asgi_request(self.app, f"{path}/stop", body={"request_id": "end"})
+                self.assertEqual((code, stopped["status"]), (200, "flush_sent"))
+                self.assertEqual(self.hub.registry.get(session_id).state, "stopped")
+                self.assertEqual(self.hub.registry.get(session_id).remote_call_state, "unknown")
+                provider.stop.assert_awaited_once()
+                self.assertFalse(any('"type": "hook"' in call.args[0] for call in sticks3.send_text.await_args_list))
+
+                hook = {"request_id": "h", "action": "pulse"}
+                self.assertEqual((await asgi_request(self.app, "/v1/endpoints/desktop/call-control", body=hook))[0], 422)
+                result = await asgi_request(self.app, "/v1/endpoints/sticks3/call-control", body=hook)
+                self.assertEqual((result[0], result[1]["status"]), (200, "forwarded"))
+                self.assertEqual(await asgi_request(self.app, "/v1/endpoints/sticks3/call-control", body=hook), result)
+                self.assertEqual((await asgi_request(self.app, "/v1/endpoints/sticks3/call-control", body={**hook, "action": "answer"}))[0], 409)
+                self.assertEqual(sum('"type": "hook"' in call.args[0] for call in sticks3.send_text.await_args_list), 1)
+
+    async def test_sse_history_live_replay_and_keepalive(self):
+        session = self.hub.registry.start("openai", "fake")
+        path = f"/v1/sessions/{session.session_id}/events?after_seq=0"
+        store = self.hub.registry.transcripts(session.session_id)
+        store.ingest(TranscriptUpdate("caller", "past", final=True))
+        chunks = asyncio.Queue()
+
+        async def send(message):
+            await chunks.put(message)
+
+        async def next_frame():
+            return (await asyncio.wait_for(chunks.get(), 2))["body"].decode()
+
+        with patch.object(agent_api, "_SSE_KEEPALIVE", 0.02):
+            task = asyncio.create_task(asgi_request(self.app, path, send=send))
+            try:
+                response = await asyncio.wait_for(chunks.get(), 2)
+                self.assertIn((b"content-type", b"text/event-stream; charset=utf-8"), response["headers"])
+                self.assertIn("id: 1\nevent: transcript", await next_frame())
+                store.ingest(TranscriptUpdate("assistant", "实时", final=True))
+                self.assertIn('"text":"实时"', await next_frame())
+                self.assertEqual(await next_frame(), ": keepalive\n\n")
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+            task = asyncio.create_task(asgi_request(
+                self.app, path, headers=[(b"last-event-id", b"1")], send=send,
+            ))
+            try:
+                self.assertEqual((await asyncio.wait_for(chunks.get(), 2))["status"], 200)
+                self.assertIn("id: 2\n", await next_frame())
+            finally:
+                self.app.state.close_event_streams()
+                await asyncio.wait_for(task, 2)
+
+    async def test_sse_overflow_disconnect_preserves_store(self):
+        session = self.hub.registry.start("openai", "fake")
+        path = f"/v1/sessions/{session.session_id}"
+        store = self.hub.registry.transcripts(session.session_id)
+        store.ingest(TranscriptUpdate("caller", "first", final=True))
+        sending = asyncio.Event()
+        release = asyncio.Event()
+        sent = []
+
+        async def send(message):
+            if message.get("body"):
+                sending.set()
+                await release.wait()
+                sent.append(message["body"])
+
+        with patch.object(agent_api, "_SSE_QUEUE_SIZE", 2):
+            task = asyncio.create_task(asgi_request(self.app, f"{path}/events", send=send))
+            try:
+                await asyncio.wait_for(sending.wait(), 2)
+                for number in range(2, 6):
+                    store.ingest(TranscriptUpdate("caller", str(number), final=True))
+                release.set()
+                await asyncio.wait_for(task, 2)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(len(sent), 1)
+        _, replay = await asgi_request(self.app, f"{path}?after_seq=1")
+        self.assertEqual([event["seq"] for event in replay["events"]], [2, 3, 4, 5])
+
+    async def test_sse_send_deadline_releases_subscription(self):
+        session = self.hub.registry.start("openai", "fake")
+        store = self.hub.registry.transcripts(session.session_id)
+        store.ingest(TranscriptUpdate("caller", "first", final=True))
+        sent_headers = asyncio.Event()
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                sent_headers.set()
+            else:
+                await asyncio.Future()
+
+        with patch.object(agent_api, "_SSE_SEND_TIMEOUT", 0.02):
+            await asyncio.wait_for(asgi_request(
+                self.app, f"/v1/sessions/{session.session_id}/events", send=send,
+            ), 2)
+        self.assertTrue(sent_headers.is_set())
+        self.assertFalse(store._subscribers)
+
+
+def available_ports():
+    # Reserve LAN TCP/UDP and a distinct Agent TCP while choosing the numbers.
+    with ExitStack() as stack:
+        for _ in range(30):
+            lan = stack.enter_context(socket.create_server(("127.0.0.1", 0)))
+            lan_port = lan.getsockname()[1]
+            udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            try:
+                udp.bind(("127.0.0.1", lan_port + 1))
+            except OSError:
+                continue
+            agent = stack.enter_context(socket.create_server(("127.0.0.1", 0)))
+            return lan_port, agent.getsockname()[1]
+    raise RuntimeError("No pair of temporary gateway ports available")
+
+
+async def http_get(port, path):
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write((
+            f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+        ).encode())
+        await writer.drain()
+        headers, content = (await reader.read()).split(b"\r\n\r\n", 1)
+        return int(headers.split()[1]), json.loads(content)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+class DualServerTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def config(lan, agent):
+        return {
+            "GATEWAY_HOST": "127.0.0.1", "GATEWAY_PORT": str(lan), "AGENT_API_HOST": "127.0.0.1",
+            "AGENT_API_PORT": str(agent), "AGENT_API_TOKEN": TOKEN,
+        }
+
+    async def test_same_process_loop_and_registry(self):
+        lan, agent = available_ports()
+        hub = server.CallHub()
+        session = hub.registry.start("openai", "shared-model")
+        hub.register_endpoint(AsyncMock(), "shared-endpoint")
+        loop = asyncio.get_running_loop()
+        observed_apps = []
+        create = agent_api.create_agent_app
+
+        def capture(hub_arg, **kwargs):
+            self.assertIs(hub_arg, hub)
+            self.assertIs(asyncio.get_running_loop(), loop)
+            app = create(hub_arg, **kwargs)
+            observed_apps.append(app)
+            return app
+
+        stop = asyncio.Event()
+        with patch.dict(os.environ, self.config(lan, agent)), patch.object(server, "hub", hub), patch.object(
+            agent_api, "create_agent_app", side_effect=capture,
+        ):
+            task = asyncio.create_task(server.serve_gateway(shutdown_event=stop))
+
+            async def read_agent():
+                while not task.done():
+                    try:
+                        return await http_get(agent, "/v1/endpoints")
+                    except OSError:
+                        await asyncio.sleep(0.01)
+                await task
+                self.fail("Gateway exited before listening")
+
+            try:
+                code, endpoints = await asyncio.wait_for(read_agent(), 5)
+                self.assertEqual(code, 200)
+                self.assertEqual(endpoints["active_endpoint_id"], "shared-endpoint")
+                self.assertIs(observed_apps[0].state.registry, hub.registry)
+                self.assertIs(hub.udp_transport._loop, loop)
+                self.assertEqual((await http_get(lan, "/v1/endpoints"))[0], 404)
+                self.assertEqual((await http_get(agent, f"/v1/sessions/{session.session_id}"))[1]["model"], "shared-model")
+            finally:
+                stop.set()
+                await asyncio.wait_for(task, 5)
+            self.assertIsNone(hub.udp_transport)
+            for port in (lan, agent):
+                with self.assertRaises(OSError):
+                    await asyncio.open_connection("127.0.0.1", port)
+
+    async def test_failed_agent_bind_releases_lan_without_starting_udp(self):
+        lan, agent = available_ports()
+        with socket.create_server(("127.0.0.1", agent)), patch.dict(os.environ, self.config(lan, agent)):
+            with self.assertRaises(OSError):
+                await server.serve_gateway()
+        with socket.create_server(("127.0.0.1", lan)), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.bind(("127.0.0.1", lan + 1))

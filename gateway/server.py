@@ -18,12 +18,16 @@ import asyncio
 import json
 import logging
 import os
-from contextlib import asynccontextmanager
+import signal
+import socket
+import threading
+from contextlib import ExitStack, asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional, Set
 from uuid import uuid4
 
+import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
@@ -69,7 +73,7 @@ from providers import (
     OpenAIRealtimeProvider,
     SessionConfig,
 )
-from session_registry import SessionConflictError, SessionRegistry
+from session_registry import SessionConflictError, SessionRegistry, SessionSnapshot
 from telemetry import CallTelemetry
 from udp_transport import UdpAudioProtocol as _UdpAudioProtocol
 
@@ -460,14 +464,15 @@ class CallHub(CallGateMixin):
         self.stream_epoch += 1
         finish_dtmf(self)
 
-    async def send_hook(self, action: str) -> str:
-        ep = self.active_endpoint
+    async def send_hook(self, action: str, *, endpoint_id: str | None = None) -> str:
+        ep = self.active_endpoint if endpoint_id is None else self.endpoints.get(endpoint_id)
         if not ep:
             return "no_device_connected"
         if action not in VALID_HOOK_ACTIONS:
             raise ValueError("Unsupported hook action")
         await asyncio.wait_for(ep.ws.send_text(json.dumps({"type": "hook", "action": action})), WS_SEND_TIMEOUT)
-        await self.broadcast_ui({"type": "status", "message": f"Sent USB HID hook ({ep.endpoint_id}): {action}"})
+        if endpoint_id is None:
+            await self.broadcast_ui({"type": "status", "message": f"Sent USB HID hook ({ep.endpoint_id}): {action}"})
         return f"hook_{action}_sent"
 
     def _start_dtmf(self, pcm: bytes) -> asyncio.Future[CommandStatus]:
@@ -642,13 +647,21 @@ class CallHub(CallGateMixin):
         gate_mode: Literal["auto_smart", "manual", "auto_mic"] = "auto_smart",
         *,
         replace_active: bool = True,
+        on_reserved: Callable[[SessionSnapshot], None] | None = None,
     ) -> None:
         if gate_mode not in VALID_GATE_MODES:
             raise ValueError(f"Unsupported gate mode: {gate_mode}")
         async with self._session_start_lock(replace_active) as revision:
             if revision != self._session_revision:
                 return
-            await self._stop_session_locked()
+            # A reserved non-replacing start has no previous provider to stop.
+            # Admit it before waiting for any endpoint I/O.
+            reserve_first = not replace_active and on_reserved is not None
+            if reserve_first:
+                self._advance_stream_epoch()
+                self._provider_needs_reconnect = False
+            else:
+                await self._stop_session_locked()
             session = self.registry.start(cfg.provider, cfg.model)
             transcripts = self.registry.transcripts(session.session_id)
             session_id = session.session_id
@@ -665,6 +678,8 @@ class CallHub(CallGateMixin):
                 except KeyError:
                     del self._commands[previous]
                     del self._nudge_submitted_at[previous]
+            if on_reserved is not None:
+                on_reserved(session)
 
             async def on_audio(pcm16: bytes) -> None:
                 if self.provider is prov and not self._provider_needs_reconnect and self.call_state == "live":
@@ -759,6 +774,9 @@ class CallHub(CallGateMixin):
             self.ai_speak_first = ai_speak_first
             self.gate_mode = gate_mode
             try:
+                if reserve_first and not wait_for_answer:
+                    # Arming already flushes. A direct open needs its own flush.
+                    await self.send_flush()
                 await self._set_call_state("armed" if wait_for_answer else "live")
                 await prov.start()
                 if revision != self._session_revision:
@@ -1020,16 +1038,111 @@ async def ws_ui(ws: WebSocket) -> None:
             await asyncio.gather(task, return_exceptions=True)
 
 
-if __name__ == "__main__":
-    import uvicorn
+class _GatewayServer(uvicorn.Server):
+    """Leave process signals to serve_gateway and expose lifespan startup completion."""
+
+    def __init__(self, config: uvicorn.Config) -> None:
+        super().__init__(config)
+        self.startup_finished = asyncio.Event()
+
+    def capture_signals(self):
+        return nullcontext()
+
+    def install_signal_handlers(self) -> None:
+        pass
+
+    async def startup(self, sockets=None) -> None:
+        try:
+            await super().startup(sockets=sockets)
+        finally:
+            self.startup_finished.set()
+
+
+def _listen(host: str, port: int) -> socket.socket:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    return socket.create_server((host, port), family=family, backlog=2048)
+
+
+async def serve_gateway(*, shutdown_event: asyncio.Event | None = None) -> None:
+    """Serve the LAN and loopback apps with one hub and one asyncio event loop."""
+    from agent_api import create_agent_app, resolve_agent_token
 
     host = os.getenv("GATEWAY_HOST", "0.0.0.0")
     port = int(os.getenv("GATEWAY_PORT", "8765"))
-    uvicorn.run(
-        "server:app",
-        host=host,
-        port=port,
-        reload=False,
+    agent_host = os.getenv("AGENT_API_HOST", "127.0.0.1")
+    agent_port = int(os.getenv("AGENT_API_PORT") or port + 2)
+    agent_app = create_agent_app(hub, token=resolve_agent_token(), host=agent_host, port=agent_port)
+    lan = _GatewayServer(uvicorn.Config(
+        app, host=host, port=port, lifespan="on",
         ws_ping_interval=None,
         ws_ping_timeout=None,
-    )
+    ))
+    agent = _GatewayServer(uvicorn.Config(
+        agent_app, host=agent_host, port=agent_port, lifespan="on",
+        access_log=False, proxy_headers=False, timeout_graceful_shutdown=3,
+    ))
+    stop = shutdown_event if shutdown_event is not None else asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def request_stop(signum, frame) -> None:
+        loop.call_soon_threadsafe(stop.set)
+
+    async def run(server: _GatewayServer, listener: socket.socket) -> None:
+        try:
+            await server.serve(sockets=[listener])
+        except SystemExit:
+            raise RuntimeError("Gateway listener startup failed") from None
+        finally:
+            # Config loading can fail before Uvicorn reaches startup().
+            server.startup_finished.set()
+        if not server.started:
+            raise RuntimeError("Gateway listener startup failed")
+
+    with ExitStack() as resources:
+        # Claim both TCP ports before starting either lifespan.
+        lan_socket = resources.enter_context(_listen(host, port))
+        agent_socket = resources.enter_context(_listen(
+            "127.0.0.1" if agent_host == "localhost" else agent_host, agent_port,
+        ))
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                previous = signal.signal(signum, request_stop)
+                resources.callback(signal.signal, signum, previous)
+        if stop.is_set():
+            return
+        stop_task = asyncio.create_task(stop.wait())
+        lan_task = asyncio.create_task(run(lan, lan_socket))
+        lan_startup = asyncio.create_task(lan.startup_finished.wait())
+        agent_task = None
+        try:
+            await asyncio.wait((lan_startup, lan_task, stop_task), return_when=asyncio.FIRST_COMPLETED)
+            if lan_task.done():
+                await lan_task
+            if not stop.is_set():
+                if not lan.started:
+                    await lan_task
+                    raise RuntimeError("LAN listener startup failed")
+                agent_task = asyncio.create_task(run(agent, agent_socket))
+                done, _ = await asyncio.wait((lan_task, agent_task, stop_task), return_when=asyncio.FIRST_COMPLETED)
+                for task in (lan_task, agent_task):
+                    if task in done:
+                        await task
+        finally:
+            agent_app.state.close_event_streams()
+            if agent_task is not None and not agent_task.done():
+                await agent.startup_finished.wait()
+                agent.should_exit = True
+            try:
+                if agent_task is not None:
+                    await asyncio.gather(agent_task, return_exceptions=True)
+            finally:
+                if not lan_task.done():
+                    await lan.startup_finished.wait()
+                    lan.should_exit = True
+                stop_task.cancel()
+                lan_startup.cancel()
+                await asyncio.gather(lan_task, stop_task, lan_startup, return_exceptions=True)
+
+
+if __name__ == "__main__":
+    asyncio.run(serve_gateway())
