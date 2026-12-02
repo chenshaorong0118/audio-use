@@ -7,11 +7,12 @@ import base64
 import json
 import logging
 from typing import Any, Dict, Optional
+from uuid import uuid4
 
 import websockets
 
 from audio_dsp import StreamingResampler
-from .base import LiveCallbacks, LiveProvider, SessionConfig, TranscriptUpdate
+from .base import AudioStream, LiveCallbacks, LiveProvider, Nudge, OutputAudio, SessionConfig, TranscriptUpdate
 
 logger = logging.getLogger("callstick.openai")
 
@@ -30,6 +31,13 @@ class OpenAIRealtimeProvider(LiveProvider):
         self._running = False
         self._ready = False
         self._response_active = False
+        self._response_id: str | None = None
+        self._response_epoch = self.stream_epoch
+        self._waiting_for_response = False
+        self._expected_nudge_epoch: int | None = None
+        self._caller_speaking = False
+        self._next_context: list[str] = []
+        self._response_context: list[str] = []
         self._resampler_16_to_24 = StreamingResampler(16000, 24000)
         self._resampler_24_to_16 = StreamingResampler(24000, 16000)
 
@@ -143,20 +151,59 @@ class OpenAIRealtimeProvider(LiveProvider):
                     await self.cbs.on_status(f"OpenAI Realtime ready ({self.cfg.model})")
                 elif etype == "response.created":
                     self._response_active = True
+                    response = msg.get("response") or {}
+                    self._response_id = response.get("id")
+                    self._waiting_for_response = False
+                    if (self._expected_nudge_epoch is not None
+                            and (response.get("metadata") or {}).get("audio_use_epoch") == str(self._expected_nudge_epoch)):
+                        self._expected_nudge_epoch = None
+                        self._response_epoch = self.stream_epoch
+                    elif not self._cutting_output and self._expected_nudge_epoch is None:
+                        self._response_epoch = self.stream_epoch
+                    else:
+                        self._response_epoch = -1
+                    self._response_context, self._next_context = self._next_context, []
                 elif etype == "response.done":
-                    self._response_active = False
+                    response_id = (msg.get("response") or {}).get("id")
+                    if not response_id or response_id == self._response_id:
+                        self._response_active = False
+                        context, self._response_context = self._response_context, []
+                        for item_id in context:
+                            await self._send_json({"type": "conversation.item.delete", "item_id": item_id})
+                        await self._drain_nudges()
                 elif etype == "input_audio_buffer.speech_started":
                     # Barge-in detected: cancel active response + immediately clear playback queue
+                    self._caller_speaking = True
                     self._resampler_24_to_16.reset()
-                    await self.cancel_response()
-                    await self.cbs.on_flush()
+                    if not self._cutting_output:
+                        await self.cancel_response()
+                        await self.cbs.on_flush()
+                elif etype in ("input_audio_buffer.speech_stopped", "input_audio_buffer.committed"):
+                    self._caller_speaking = False
                 elif etype in ("response.audio.delta", "response.output_audio.delta"):
                     b64 = msg.get("delta", "")
-                    if b64:
+                    response_id = msg.get("response_id") or self._response_id
+                    if (b64 and not self._cutting_output and self._response_epoch == self.stream_epoch
+                            and self._expected_nudge_epoch is None
+                            and (self._response_id is None or response_id == self._response_id)):
                         pcm24 = base64.b64decode(b64)
+                        index = msg.get("content_index", 0)
+                        item_id = msg.get("item_id")
+                        stream = AudioStream(
+                            self.stream_epoch, response_id,
+                            item_id if isinstance(item_id, str) and item_id.strip() else None,
+                            index if type(index) is int and index >= 0 else None,
+                        )
+                        previous = self.output_audio
+                        if previous is not None and previous.stream == stream:
+                            generated = previous.pcm24_bytes
+                        else:
+                            self._resampler_24_to_16.reset()
+                            generated = 0
+                        self.output_audio = OutputAudio(stream, generated + len(pcm24))
                         pcm16 = self._resampler_24_to_16.process(pcm24)
                         if pcm16:
-                            await self.cbs.on_audio_16k(pcm16)
+                            await self._emit_audio(pcm16, stream)
                 elif etype in ("response.audio_transcript.delta", "response.output_audio_transcript.delta"):
                     delta = msg.get("delta", "")
                     if delta:
@@ -183,7 +230,8 @@ class OpenAIRealtimeProvider(LiveProvider):
                     if tr:
                         await self.cbs.on_transcript("caller", tr, True)
                 elif etype == "response.function_call_arguments.done":
-                    await self._handle_tool_call(msg)
+                    if not self._cutting_output and self._response_epoch == self.stream_epoch:
+                        await self._handle_tool_call(msg)
                 elif etype == "error":
                     err = msg.get("error", {})
                     # An invalid cancel can race with response.done; it does
@@ -224,7 +272,10 @@ class OpenAIRealtimeProvider(LiveProvider):
             args = {}
         if not isinstance(args, dict):
             args = {}
+        epoch = self.stream_epoch
         result_text = await self.cbs.on_tool_call(name, args)
+        if epoch != self.stream_epoch or self._cutting_output:
+            return
 
         if await self._send_json({
             "type": "conversation.item.create",
@@ -234,7 +285,7 @@ class OpenAIRealtimeProvider(LiveProvider):
                 "output": result_text,
             },
         }):
-            await self._send_json({"type": "response.create"})
+            await self._create_response()
 
     async def send_audio_16k(self, pcm16: bytes) -> None:
         if not self._ws or not self._running or not self._ready or not pcm16:
@@ -248,33 +299,109 @@ class OpenAIRealtimeProvider(LiveProvider):
         })
 
     async def cancel_response(self) -> None:
+        await self.cancel_output()
+
+    async def cancel_output(self) -> bool:
         if not self._ws or not self._running or not self._response_active:
-            return
+            return True
         self._response_active = False
-        await self._send_json({"type": "response.cancel"})
+        self._response_epoch = -1
+        payload = {"type": "response.cancel"}
+        if self._response_id:
+            payload["response_id"] = self._response_id
+        return await self._send_json(payload)
+
+    def begin_output_cut(self, stream_epoch: int) -> None:
+        super().begin_output_cut(stream_epoch)
+        self._expected_nudge_epoch = None
+        self._resampler_24_to_16.reset()
+
+    async def reconcile_output(self, audio: OutputAudio | None, estimated_played_ms: int | None) -> bool:
+        if self.output_audio is audio:
+            self.output_audio = None
+        if audio is None or not audio.stream.item_id or audio.stream.content_index is None:
+            return True
+        return await self._send_json({
+            "type": "conversation.item.truncate",
+            "item_id": audio.stream.item_id,
+            "content_index": audio.stream.content_index,
+            "audio_end_ms": min(audio.generated_audio_ms, max(0, estimated_played_ms or 0)),
+        })
+
+    async def _create_response(self, response: Dict[str, Any] | None = None) -> bool:
+        payload: Dict[str, Any] = {"type": "response.create"}
+        if response is not None:
+            payload["response"] = response
+        self._waiting_for_response = True
+        sent = await self._send_json(payload)
+        if not sent:
+            self._waiting_for_response = False
+        return sent
+
+    async def _insert_nudge(self, text: str, *, item_id: str | None = None) -> bool:
+        item: Dict[str, Any] = {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        }
+        if item_id is not None:
+            item["id"] = item_id
+        return await self._send_json({"type": "conversation.item.create", "item": item})
+
+    async def apply_nudge(self, nudge: Nudge) -> bool:
+        self.validate_nudge_scope(nudge.scope)
+        if not self._ready:
+            return False
+        response: Dict[str, Any] = {"metadata": {"audio_use_epoch": str(self.stream_epoch)}}
+        if nudge.scope == "next_turn":
+            response["instructions"] = f"{self.cfg.system_prompt}\n\n{nudge.instruction}"
+        elif not await self._insert_nudge(nudge.instruction):
+            return False
+        self._expected_nudge_epoch = self.stream_epoch
+        self.end_output_cut()
+        sent = await self._create_response(response)
+        if not sent:
+            self._expected_nudge_epoch = None
+        return sent
+
+    def _nudge_safe(self) -> bool:
+        return (super()._nudge_safe() and not self._response_active
+                and not self._waiting_for_response and not self._caller_speaking)
+
+    async def _apply_deferred_nudge(self, nudge: Nudge) -> bool:
+        if nudge.scope == "session":
+            return await self._insert_nudge(nudge.instruction)
+        # Semantic VAD still owns the next response. Remove this context item
+        # after the one response that could use it.
+        item_id = f"item_{uuid4().hex}"
+        self._next_context.append(item_id)
+        sent = await self._insert_nudge(f"For the next reply only: {nudge.instruction}", item_id=item_id)
+        if not sent and item_id in self._next_context:
+            self._next_context.remove(item_id)
+        return sent
 
     async def send_text_nudge(self, text: str) -> None:
         if not self._ws or not self._running or not self._ready or not text.strip():
             return
         if self._response_active:
             await self.cancel_response()
-        if await self._send_json({
-            "type": "conversation.item.create",
-            "item": {
-                "type": "message",
-                "role": "user",
-                "content": [{
-                    "type": "input_text",
-                    "text": f"[Whisper instruction from owner, speak naturally to the caller]: {text}",
-                }],
-            },
-        }):
-            await self._send_json({"type": "response.create"})
+        if await self._insert_nudge(f"[Whisper instruction from owner, speak naturally to the caller]: {text}"):
+            await self._create_response()
 
     async def stop(self) -> None:
         self._running = False
         self._ready = False
+        self.end_output_cut()
         self._response_active = False
+        self._response_id = None
+        self._response_epoch = self.stream_epoch
+        self.output_audio = None
+        self._waiting_for_response = False
+        self._expected_nudge_epoch = None
+        self._caller_speaking = False
+        self._next_context.clear()
+        self._response_context.clear()
+        self._discard_pending_nudges()
         task, self._rx_task = self._rx_task, None
         if task and task is not asyncio.current_task():
             task.cancel()

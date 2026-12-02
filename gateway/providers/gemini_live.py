@@ -11,7 +11,7 @@ from typing import Any, Dict, Optional
 import websockets
 
 from audio_dsp import StreamingResampler
-from .base import LiveCallbacks, LiveProvider, SessionConfig, TranscriptUpdate
+from .base import AudioStream, LiveCallbacks, LiveProvider, Nudge, NudgeScope, SessionConfig, TranscriptUpdate
 
 logger = logging.getLogger("callstick.gemini")
 
@@ -25,6 +25,7 @@ class GeminiLiveProvider(LiveProvider):
     """Bridges 16kHz PCM16 audio <-> Gemini Live API (16kHz in / 24kHz out)."""
 
     PROVIDES_TRANSCRIPT_METADATA = True
+    SUPPORTED_NUDGE_SCOPES: tuple[NudgeScope, ...] = ("session",)
 
     def __init__(self, api_key: str, cfg: SessionConfig, cbs: LiveCallbacks) -> None:
         super().__init__(api_key, cfg, cbs)
@@ -34,6 +35,10 @@ class GeminiLiveProvider(LiveProvider):
         self._ready = False
         self._resampler_24_to_16 = StreamingResampler(24000, 16000)
         self._resumption_handle: Optional[str] = None
+        self._turn_active = False
+        self._turn_number = 0
+        self._blocked_turn = False
+        self._replacement_pending = False
 
     def _model_resource(self) -> str:
         m = self.cfg.model.strip()
@@ -171,16 +176,24 @@ class GeminiLiveProvider(LiveProvider):
                     continue
 
                 if "toolCall" in msg:
-                    await self._handle_tool_calls(msg["toolCall"])
+                    self._turn_active = True
+                    if not self._blocked_turn and not self._cutting_output:
+                        await self._handle_tool_calls(msg["toolCall"])
                     continue
 
                 sc = msg.get("serverContent")
                 if not sc:
                     continue
 
+                if sc.get("modelTurn") or sc.get("outputTranscription"):
+                    self._turn_active = True
+                    if self._cutting_output:
+                        self._blocked_turn = True
                 if sc.get("interrupted"):
                     self._resampler_24_to_16.reset()
-                    await self.cbs.on_flush()
+                    if not self._blocked_turn and not self._cutting_output:
+                        await self.cbs.on_flush()
+                    self._blocked_turn = True
 
                 interim = sc.get("interimInputTranscription")
                 if on_metadata is not None and interim and interim.get("text"):
@@ -198,7 +211,7 @@ class GeminiLiveProvider(LiveProvider):
                 if in_tr and in_tr.get("text"):
                     await self.cbs.on_transcript("caller", in_tr["text"], False)
 
-                out_tr = sc.get("outputTranscription")
+                out_tr = None if self._blocked_turn else sc.get("outputTranscription")
                 if on_metadata is not None and out_tr:
                     text = out_tr.get("text") or ""
                     final = bool(out_tr.get("finished") or out_tr.get("final"))
@@ -210,8 +223,9 @@ class GeminiLiveProvider(LiveProvider):
                 if out_tr and out_tr.get("text"):
                     await self.cbs.on_transcript("ai", out_tr["text"], False)
 
-                mt = sc.get("modelTurn")
+                mt = None if self._blocked_turn else sc.get("modelTurn")
                 if mt:
+                    stream = AudioStream(self.stream_epoch, response_id=f"gemini-{self._turn_number}")
                     for part in mt.get("parts", []):
                         inline = part.get("inlineData")
                         if inline and inline.get("data"):
@@ -220,13 +234,18 @@ class GeminiLiveProvider(LiveProvider):
                                 pcm24 = base64.b64decode(inline["data"])
                                 pcm16 = self._resampler_24_to_16.process(pcm24)
                                 if pcm16:
-                                    await self.cbs.on_audio_16k(pcm16)
+                                    await self._emit_audio(pcm16, stream)
                         elif part.get("text"):
                             if on_metadata is not None and not output_transcription_seen:
                                 await on_metadata(TranscriptUpdate("assistant", part["text"]))
                             await self.cbs.on_transcript("ai", part["text"], False)
 
                 if sc.get("turnComplete"):
+                    self._turn_active = self._replacement_pending
+                    self._replacement_pending = False
+                    self._blocked_turn = False
+                    self._turn_number += 1
+                    self._resampler_24_to_16.reset()
                     if on_metadata is not None:
                         # Explicit input interim updates can outlast an output turn.
                         if not caller_interim:
@@ -234,6 +253,7 @@ class GeminiLiveProvider(LiveProvider):
                         await on_metadata(TranscriptUpdate("assistant", "", final=True))
                         output_transcription_seen = False
                     await self.cbs.on_transcript("ai", "", True)
+                    await self._drain_nudges()
 
         except asyncio.CancelledError:
             self._running = False
@@ -252,6 +272,7 @@ class GeminiLiveProvider(LiveProvider):
         if not self._ws:
             return
         responses = []
+        epoch = self.stream_epoch
         for fc in tool_call.get("functionCalls", []):
             call_id = fc.get("id", "")
             name = fc.get("name", "")
@@ -259,6 +280,8 @@ class GeminiLiveProvider(LiveProvider):
             if not isinstance(args, dict):
                 args = {}
             result_text = await self.cbs.on_tool_call(name, args)
+            if epoch != self.stream_epoch or self._cutting_output:
+                return
             responses.append(
                 {
                     "id": call_id,
@@ -285,6 +308,27 @@ class GeminiLiveProvider(LiveProvider):
     async def send_text_nudge(self, text: str) -> None:
         if not self._ws or not self._running or not self._ready or not text.strip():
             return
+        await self._send_nudge_text(f"[Whisper instruction from owner, speak naturally to the caller]: {text}")
+
+    def begin_output_cut(self, stream_epoch: int) -> None:
+        super().begin_output_cut(stream_epoch)
+        self._blocked_turn = self._turn_active or self._blocked_turn
+        self._resampler_24_to_16.reset()
+
+    async def apply_nudge(self, nudge: Nudge) -> bool:
+        self.validate_nudge_scope(nudge.scope)
+        if not self._ready:
+            return False
+        self.end_output_cut()
+        return await self._send_nudge_text(nudge.instruction)
+
+    def _nudge_safe(self) -> bool:
+        return super()._nudge_safe() and not self._turn_active and not self._blocked_turn
+
+    async def _apply_deferred_nudge(self, nudge: Nudge) -> bool:
+        return await self._send_nudge_text(nudge.instruction)
+
+    async def _send_nudge_text(self, text: str) -> bool:
         payload = {
             "clientContent": {
                 "turns": [
@@ -292,7 +336,7 @@ class GeminiLiveProvider(LiveProvider):
                         "role": "user",
                         "parts": [
                             {
-                                "text": f"[Whisper instruction from owner, speak naturally to the caller]: {text}"
+                                "text": text,
                             }
                         ],
                     }
@@ -300,11 +344,25 @@ class GeminiLiveProvider(LiveProvider):
                 "turnComplete": True,
             }
         }
-        await self._send_json(payload)
+        # ClientContent interrupts conversational generation. Keep the old
+        # turn blocked through its terminal marker, including after interrupted.
+        was_active = self._turn_active
+        self._replacement_pending = self._blocked_turn
+        self._turn_active = True
+        sent = await self._send_json(payload)
+        if not sent:
+            self._replacement_pending = False
+            self._turn_active = was_active
+        return sent
 
     async def stop(self) -> None:
         self._running = False
         self._ready = False
+        self.end_output_cut()
+        self._turn_active = False
+        self._blocked_turn = False
+        self._replacement_pending = False
+        self._discard_pending_nudges()
         task, self._rx_task = self._rx_task, None
         if task and task is not asyncio.current_task():
             task.cancel()

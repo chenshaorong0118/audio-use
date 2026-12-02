@@ -19,8 +19,10 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Set
+from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional, Set
+from uuid import uuid4
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
@@ -28,9 +30,11 @@ from fastapi.responses import FileResponse, Response
 
 from audio_dsp import CallAnswerDetector, UplinkAGC, generate_dtmf, pcm16_rms
 from call_gate import CallGateMixin
+from command_queue import CommandQueue
 from endpoints import AudioEndpoint, EndpointConnAdapter
-from events import TranscriptUpdate
-from pacer import flush_downlink, run_downlink_pacer
+from endpoints.base import FlushStatus
+from events import CommandKind, CommandReceipt, CommandStatus, TranscriptUpdate
+from pacer import DtmfSegment, PlaybackProgress, PlaybackTracker, finish_dtmf, flush_downlink, run_downlink_pacer
 from protocol import (
     BURST_STEP_S,
     CHUNK_FRAME_BYTES,
@@ -57,6 +61,7 @@ from protocol import (
     json_object as _json_object,
     validate_command,
 )
+from providers.base import AudioStream, Nudge, NudgeScope, NudgeScopeError
 from providers import (
     GeminiLiveProvider,
     LiveCallbacks,
@@ -76,6 +81,8 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("audiouse.gateway")
+UiAudio = bytes | tuple[bytes, Callable[[], None]]
+_stop_flush: ContextVar[asyncio.Future[FlushStatus] | None] = ContextVar("stop_flush", default=None)
 
 
 def json_object(raw: str) -> Dict[str, Any]:
@@ -113,10 +120,13 @@ async def lifespan(app: FastAPI):
             if hub._udp_flush_handle:
                 hub._udp_flush_handle.cancel()
                 hub._udp_flush_handle = None
+                if hub._udp_flush_result is not None and not hub._udp_flush_result.done():
+                    hub._udp_flush_result.set_result(False)
             await asyncio.gather(*tasks, return_exceptions=True)
             hub._pacer_task = hub._metrics_task = None
             hub._ui_audio_tasks.clear()
             hub._ui_audio_queues.clear()
+            hub._ui_send_locks.clear()
             hub.ui_clients.clear()
             hub.monitor_clients.clear()
             hub.udp_transport = None
@@ -131,12 +141,15 @@ class CallHub(CallGateMixin):
         self.endpoints: Dict[str, EndpointConn] = {}
         self._audio_endpoints: Dict[str, AudioEndpoint] = {}
         self.registry = SessionRegistry()
+        self._commands: dict[str, CommandQueue] = {}
+        self._nudge_submitted_at: dict[str, dict[str, float]] = {}
         self._pending_session_starts = 0
         self.active_endpoint_id: Optional[str] = None
         self.preferred_endpoint_id: Optional[str] = None
         self.ui_clients: Set[WebSocket] = set()
-        self._ui_audio_queues: Dict[WebSocket, asyncio.Queue[bytes]] = {}
+        self._ui_audio_queues: Dict[WebSocket, asyncio.Queue[UiAudio]] = {}
         self._ui_audio_tasks: Dict[WebSocket, asyncio.Task[None]] = {}
+        self._ui_send_locks: dict[WebSocket, asyncio.Lock] = {}
         self.monitor_clients: Set[WebSocket] = set()
         self.provider: Optional[LiveProvider] = None
         self.active_cfg: Optional[SessionConfig] = None
@@ -159,9 +172,17 @@ class CallHub(CallGateMixin):
         self._pacer_task: Optional[asyncio.Task[None]] = None
         self._metrics_task: Optional[asyncio.Task[None]] = None
         self._pacer_gen = 0
+        self.stream_epoch = 0
+        self._out_epoch = 0
+        self._playback = PlaybackTracker()
+        self._flushing = 0
+        self._dtmf: DtmfSegment | None = None
+        self._dtmf_preempted = False
+        self._endpoint_send_lock = asyncio.Lock()
         self._out_last_audio_at: Optional[float] = None
         self._last_downlink_sent_at: Optional[float] = None
         self._udp_flush_handle: Optional[asyncio.TimerHandle] = None
+        self._udp_flush_result: asyncio.Future[bool] | None = None
         self._lock = asyncio.Lock()
         self._ep_seq = 0
         self.udp_transport: Optional[asyncio.DatagramTransport] = None
@@ -300,33 +321,87 @@ class CallHub(CallGateMixin):
     def register_ui(self, ws: WebSocket) -> None:
         self.ui_clients.add(ws)
         if ws not in self._ui_audio_queues:
-            queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=UI_AUDIO_QUEUE_SIZE)
+            queue: asyncio.Queue[UiAudio] = asyncio.Queue(maxsize=UI_AUDIO_QUEUE_SIZE)
             self._ui_audio_queues[ws] = queue
+            self._ui_send_locks[ws] = asyncio.Lock()
             self._ui_audio_tasks[ws] = asyncio.create_task(self._ui_audio_sender(ws, queue))
 
     def unregister_ui(self, ws: WebSocket) -> None:
         self.ui_clients.discard(ws)
         self.monitor_clients.discard(ws)
         self._ui_audio_queues.pop(ws, None)
+        self._ui_send_locks.pop(ws, None)
         task = self._ui_audio_tasks.pop(ws, None)
         if task is not None and task is not asyncio.current_task():
             task.cancel()
 
-    async def _ui_audio_sender(self, ws: WebSocket, queue: asyncio.Queue[bytes]) -> None:
+    async def _ui_audio_sender(self, ws: WebSocket, queue: asyncio.Queue[UiAudio]) -> None:
+        lock = self._ui_send_locks[ws]
         try:
             while True:
-                await ws.send_bytes(await queue.get())
+                item = await queue.get()
+                packet, on_sent = item if isinstance(item, tuple) else (item, None)
+                generation = self._pacer_gen
+                async with lock:
+                    if generation == self._pacer_gen and self._out_epoch == self.stream_epoch:
+                        await ws.send_bytes(packet)
+                        if on_sent is not None and generation == self._pacer_gen and self._out_epoch == self.stream_epoch:
+                            on_sent()
         except Exception:
             self.unregister_ui(ws)
 
-    def _enqueue_ui_audio(self, packet: bytes) -> None:
+    async def _send_ordered_ui(
+        self, ws: WebSocket, lock: asyncio.Lock, payload: str | bytes, segment: DtmfSegment | None = None,
+    ) -> bool:
+        async def send() -> bool:
+            async with lock:
+                if ws not in self.ui_clients or (segment is not None and self._dtmf is not segment):
+                    return False
+                if isinstance(payload, bytes):
+                    await ws.send_bytes(payload)
+                else:
+                    await ws.send_text(payload)
+                return True
+        try:
+            return await asyncio.wait_for(send(), WS_SEND_TIMEOUT)
+        except Exception:
+            self.unregister_ui(ws)
+            return False
+
+    async def _flush_ui_audio(self) -> tuple[bool, bool]:
+        message = json.dumps({"type": "flush"})
+        results = await asyncio.gather(
+            *(self._send_ordered_ui(ws, lock, message) for ws, lock in self._ui_send_locks.items())
+        )
+        return bool(results), all(results)
+
+    async def _send_ui_dtmf(self, packet: bytes) -> bool:
+        segment = self._dtmf
+        if segment is not None and segment.offset == 0:
+            for queue in self._ui_audio_queues.values():
+                while not queue.empty():
+                    queue.get_nowait()
+
+        results = await asyncio.gather(
+            *(self._send_ordered_ui(ws, lock, packet, segment) for ws, lock in self._ui_send_locks.items())
+        )
+        return bool(results) and all(results)
+
+    def _enqueue_ui_audio(self, packet: bytes, *, on_sent: Callable[[], None] | None = None) -> None:
         """UI monitoring is best effort and must never backpressure the UDP pacer."""
+        def first_send() -> None:
+            nonlocal on_sent
+            if on_sent is not None:
+                callback, on_sent = on_sent, None
+                callback()
+
+        item = (packet, first_send) if on_sent is not None else packet
         for ws in list(self.ui_clients):
             self.register_ui(ws)
             queue = self._ui_audio_queues[ws]
             if queue.full():
                 queue.get_nowait()
-            queue.put_nowait(packet)
+            queue.put_nowait(item)
 
     def _ensure_pacer(self) -> None:
         if self._out_event is None:
@@ -349,9 +424,13 @@ class CallHub(CallGateMixin):
             get_tail_idle_s=lambda: TAIL_IDLE_S,
         )
 
-    async def broadcast_audio_downlink(self, pcm16: bytes) -> None:
+    async def broadcast_audio_downlink(
+        self, pcm16: bytes, *, stream_epoch: int | None = None, stream: AudioStream | None = None,
+    ) -> None:
         """Enqueue 16kHz PCM16 for paced 20ms streaming to active endpoint & UI clients."""
-        if not pcm16 or self.call_state == "armed":
+        if (not pcm16 or self.call_state == "armed" or self._out_epoch != self.stream_epoch
+                or (stream_epoch is not None and stream_epoch != self.stream_epoch)
+                or (stream is not None and stream.stream_epoch != self.stream_epoch)):
             return
         self._ensure_pacer()
         aligned = len(pcm16) & ~1
@@ -362,13 +441,24 @@ class CallHub(CallGateMixin):
         if not accepted:
             return
         self._out_buf.extend(accepted)
+        self._playback.enqueue(len(accepted), stream)
         self._out_last_audio_at = asyncio.get_running_loop().time()
         self.telemetry.on_ai_audio_enqueued(accepted, len(self._out_buf))
         assert self._out_event is not None
         self._out_event.set()
 
     async def send_flush(self) -> None:
-        await flush_downlink(self)
+        stop_flush = _stop_flush.get()
+        result = await flush_downlink(self, wait_for_repeat=stop_flush is not None)
+        if stop_flush is not None and not stop_flush.done():
+            stop_flush.set_result(result)
+
+    def playback_progress(self, stream: AudioStream | None = None) -> PlaybackProgress | None:
+        return self._playback.snapshot(stream)
+
+    def _advance_stream_epoch(self) -> None:
+        self.stream_epoch += 1
+        finish_dtmf(self)
 
     async def send_hook(self, action: str) -> str:
         ep = self.active_endpoint
@@ -380,13 +470,35 @@ class CallHub(CallGateMixin):
         await self.broadcast_ui({"type": "status", "message": f"Sent USB HID hook ({ep.endpoint_id}): {action}"})
         return f"hook_{action}_sent"
 
-    async def inject_dtmf(self, digits: str) -> str:
+    def _start_dtmf(self, pcm: bytes) -> asyncio.Future[CommandStatus]:
+        self._ensure_pacer()
+        result = asyncio.get_running_loop().create_future()
+        if self._dtmf is not None or self._out_epoch != self.stream_epoch or self.call_state == "armed":
+            result.set_result("accepted")
+            return result
+        self._dtmf = DtmfSegment(pcm, self.stream_epoch, self.active_endpoint, self.active_endpoint_id, result)
+        assert self._out_event is not None
+        self._out_event.set()
+        return result
+
+    async def inject_dtmf(self, digits: str, *, wait: bool = True) -> str:
         pcm = generate_dtmf(digits, sample_rate=16000)
-        if not pcm:
+        if not any(pcm):
             return "invalid_dtmf_digits"
         await self.broadcast_ui({"type": "status", "message": f"Injecting DTMF tones: {digits}"})
-        await self.broadcast_audio_downlink(pcm)
-        return f"dtmf_{digits}_sent"
+        session = self.registry.active
+        if session is None:
+            result = self._start_dtmf(pcm)
+        elif not wait:
+            asyncio.create_task(self.submit_dtmf(session.session_id, uuid4().hex, digits))
+            return f"dtmf_{digits}_queued"
+        else:
+            receipt = await self.submit_dtmf(session.session_id, uuid4().hex, digits)
+            return f"dtmf_{digits}_{'sent' if receipt.status == 'forwarded' else receipt.status}"
+        if not wait:
+            return f"dtmf_{digits}_queued"
+        status = await asyncio.shield(result)
+        return f"dtmf_{digits}_{'sent' if status == 'forwarded' else status}"
 
     async def inject_test_tone(self) -> str:
         ep = self.active_endpoint
@@ -395,6 +507,116 @@ class CallHub(CallGateMixin):
         await self.broadcast_ui({"type": "status", "message": f"Injecting 3s clean 440Hz test tone -> {target}"})
         await self.broadcast_audio_downlink(pcm)
         return "test_tone_sent"
+
+    async def _submit_command(
+        self, session_id: str, request_id: str, command: CommandKind, params: dict[str, Any],
+        *, preempt_dtmf: bool = False,
+    ) -> CommandReceipt:
+        queue = self._commands[session_id]
+        session = self.registry.active
+        if not preempt_dtmf or session is None or session.session_id != session_id:
+            return await queue.submit(request_id, command, params)
+        submission = asyncio.create_task(queue.submit(request_id, command, params))
+        # Admission runs before the queue awaits the receipt. Conflicts raise
+        # at admission, before an unrelated request can cut the running tones.
+        def preempt() -> None:
+            active = self.registry.active
+            if (self._dtmf is not None and not submission.done()
+                    and active is not None and active.session_id == session_id):
+                self._dtmf_preempted = True
+                finish_dtmf(self)
+
+        asyncio.get_running_loop().call_soon(preempt)
+        return await asyncio.shield(submission)
+
+    async def submit_nudge(
+        self, session_id: str, request_id: str, text: str, *,
+        timing: Literal["now", "next_turn"] = "now",
+        scope: NudgeScope | None = None, ttl_ms: int = 10_000,
+    ) -> CommandReceipt:
+        if (not isinstance(request_id, str) or not request_id.strip()
+                or not isinstance(text, str) or not text.strip()
+                or timing not in ("now", "next_turn") or type(ttl_ms) is not int or ttl_ms <= 0):
+            raise ValueError("Nudge requires request_id, text, valid timing, and a positive integer ttl_ms")
+        session = self.registry.get(session_id)
+        supported = (("session",) if session.provider == "gemini" else ("next_turn", "session"))
+        if scope is not None and scope not in supported:
+            raise NudgeScopeError(scope, supported)
+        self._nudge_submitted_at[session_id].setdefault(request_id, asyncio.get_running_loop().time())
+        return await self._submit_command(session_id, request_id, "nudge", {
+            "request_id": request_id, "text": text, "timing": timing,
+            "scope": scope, "ttl_ms": ttl_ms,
+        }, preempt_dtmf=timing == "now")
+
+    async def submit_dtmf(self, session_id: str, request_id: str, digits: str) -> CommandReceipt:
+        if not isinstance(digits, str) or len(digits) > 64 or not any(c.upper() in "0123456789*#ABCD" for c in digits):
+            raise ValueError("Expected at most 64 DTMF characters with at least one tone")
+        return await self._submit_command(session_id, request_id, "dtmf", {"digits": digits})
+
+    async def submit_stop(self, session_id: str, request_id: str) -> CommandReceipt:
+        return await self._submit_command(session_id, request_id, "stop", {}, preempt_dtmf=True)
+
+    async def submit_interrupt(self, session_id: str, request_id: str) -> CommandReceipt:
+        return await self._submit_command(session_id, request_id, "interrupt", {}, preempt_dtmf=True)
+
+    async def _execute_command(
+        self, session_id: str, command: CommandKind, params: dict[str, Any],
+    ) -> CommandStatus:
+        session = self.registry.active
+        if session is None or session.session_id != session_id:
+            return "accepted"
+        if command == "stop":
+            result = asyncio.get_running_loop().create_future()
+            token = _stop_flush.set(result)
+            try:
+                await self.stop_session(session_id=session_id)
+            finally:
+                _stop_flush.reset(token)
+            return result.result() if result.done() else "accepted"
+        if command == "dtmf":
+            if self.call_state != "live":
+                return "accepted"
+            pcm = generate_dtmf(params["digits"], sample_rate=16000)
+            return await asyncio.shield(self._start_dtmf(pcm))
+        provider = self.provider
+        if provider is None or session.state != "ready" or self._provider_needs_reconnect:
+            return "accepted"
+        if command == "interrupt":
+            return await self._cut_output(provider)
+
+        request_id = params["request_id"]
+        start = self._nudge_submitted_at[session_id][request_id]
+        nudge = Nudge(
+            request_id, params["text"],
+            params["scope"] or ("session" if session.provider == "gemini" else "next_turn"),
+            start + params["ttl_ms"] / 1000,
+        )
+        if params["timing"] == "next_turn":
+            return await provider.defer_nudge(nudge)
+        return await self._cut_output(provider, nudge)
+
+    async def _cut_output(self, provider: LiveProvider, nudge: Nudge | None = None) -> CommandStatus:
+        self._advance_stream_epoch()
+        epoch = self.stream_epoch
+        audio = provider.output_audio
+        provider.begin_output_cut(epoch)
+        progress = self.playback_progress(audio.stream) if audio is not None else None
+        flushed: FlushStatus = "outcome_unknown"
+        try:
+            try:
+                cancelled = await provider.cancel_output()
+            finally:
+                if self.provider is provider and self.stream_epoch == epoch:
+                    flushed = await flush_downlink(self)
+            if self.provider is not provider or self.stream_epoch != epoch:
+                return "outcome_unknown"
+            reconciled = await provider.reconcile_output(audio, progress.estimated_played_ms if progress else None)
+            if self.provider is not provider or self.stream_epoch != epoch:
+                return "outcome_unknown"
+            injected = nudge is None or await provider.apply_nudge(nudge)
+            return flushed if cancelled and reconciled and injected else "outcome_unknown"
+        finally:
+            provider.end_output_cut()
 
     @asynccontextmanager
     async def _session_start_lock(self, replace_active: bool) -> AsyncIterator[int]:
@@ -429,10 +651,28 @@ class CallHub(CallGateMixin):
             await self._stop_session_locked()
             session = self.registry.start(cfg.provider, cfg.model)
             transcripts = self.registry.transcripts(session.session_id)
+            session_id = session.session_id
+
+            async def handle_command(command: CommandKind, params: dict[str, Any]) -> CommandStatus:
+                return await self._execute_command(session_id, command, params)
+
+            self._commands[session_id] = CommandQueue(session_id, handle_command)
+            self._nudge_submitted_at[session_id] = {}
+            # Match SessionRegistry retention so terminal request IDs can replay.
+            for previous in tuple(self._commands):
+                try:
+                    self.registry.get(previous)
+                except KeyError:
+                    del self._commands[previous]
+                    del self._nudge_submitted_at[previous]
 
             async def on_audio(pcm16: bytes) -> None:
                 if self.provider is prov and not self._provider_needs_reconnect and self.call_state == "live":
                     await self.broadcast_audio_downlink(pcm16)
+
+            async def on_audio_stream(pcm16: bytes, stream: AudioStream) -> None:
+                if self.provider is prov and not self._provider_needs_reconnect and self.call_state == "live":
+                    await self.broadcast_audio_downlink(pcm16, stream=stream)
 
             async def on_flush() -> None:
                 if self.provider is prov:
@@ -460,7 +700,7 @@ class CallHub(CallGateMixin):
                 logger.info("AI tool call: %s(%s)", name, args)
                 await self.broadcast_ui({"type": "tool", "name": name, "args": args})
                 if name == "press_dtmf":
-                    res = await self.inject_dtmf(str(args.get("digits", "")))
+                    res = await self.inject_dtmf(str(args.get("digits", "")), wait=False)
                 elif name == "hang_up":
                     res = await self.send_hook("hangup")
                 else:
@@ -478,6 +718,11 @@ class CallHub(CallGateMixin):
             async def on_disconnect(reason: str) -> None:
                 await self._provider_disconnected(prov, reason)
 
+            def on_nudge_status(request_id: str, status: CommandStatus, detail: str) -> None:
+                self.telemetry.on_provider_event("nudge", {
+                    "session_id": session_id, "request_id": request_id, "status": status, "detail": detail,
+                })
+
             cbs = LiveCallbacks(
                 on_audio_16k=on_audio,
                 on_flush=on_flush,
@@ -486,6 +731,8 @@ class CallHub(CallGateMixin):
                 on_status=on_status,
                 on_disconnect=on_disconnect,
                 on_transcript_metadata=on_transcript_metadata,
+                on_audio_stream=on_audio_stream,
+                on_nudge_status=on_nudge_status,
             )
 
             try:
@@ -506,6 +753,7 @@ class CallHub(CallGateMixin):
                 raise
 
             self.provider = prov
+            prov.stream_epoch = self.stream_epoch
             self.active_cfg = cfg
             self.wait_for_answer = wait_for_answer
             self.ai_speak_first = ai_speak_first
@@ -534,6 +782,7 @@ class CallHub(CallGateMixin):
             self.registry.begin_stop(session.session_id)
         provider = self.provider
         self.provider = None
+        self._advance_stream_epoch()
         self.active_cfg = None
         self._provider_needs_reconnect = False
         self._reset_answer_detector()
@@ -550,10 +799,15 @@ class CallHub(CallGateMixin):
             if session is not None:
                 self.registry.finish(session.session_id, failed=failed)
 
-    async def stop_session(self) -> None:
+    async def stop_session(self, *, session_id: str | None = None) -> None:
         self._call_generation += 1
         self._session_revision += 1
+        finish_dtmf(self)
         async with self._lock:
+            if session_id is not None:
+                active = self.registry.active
+                if active is None or active.session_id != session_id:
+                    return
             await self._stop_session_locked()
             await self.broadcast_ui({"type": "session", "active": False})
             await self.broadcast_ui({"type": "status", "message": "AI session stopped"})
@@ -709,7 +963,11 @@ async def ws_ui(ws: WebSocket) -> None:
                             gate_mode=data.get("gate_mode", "auto_smart"),
                         )
                     elif cmd == "stop":
-                        await hub.stop_session()
+                        session = hub.registry.active
+                        if session is not None:
+                            await hub.submit_stop(session.session_id, uuid4().hex)
+                        else:
+                            await hub.stop_session()
                     elif cmd == "call_answered":
                         await hub.activate_call("manual")
                     elif cmd == "arm_call":
@@ -724,18 +982,26 @@ async def ws_ui(ws: WebSocket) -> None:
                         else:
                             hub.monitor_clients.discard(ws)
                     elif cmd == "interrupt":
-                        if hub.provider:
-                            await hub.provider.cancel_response()
-                        await hub.send_flush()
+                        session = hub.registry.active
+                        if session is not None:
+                            await hub.submit_interrupt(session.session_id, uuid4().hex)
+                        else:
+                            if hub.provider:
+                                await hub.provider.cancel_response()
+                            await hub.send_flush()
                     elif cmd == "nudge" and hub.provider:
                         txt = str(data.get("text", "")).strip()
                         if txt:
-                            await hub.provider.send_text_nudge(txt)
+                            session = hub.registry.active
+                            if session is not None:
+                                await hub.submit_nudge(session.session_id, uuid4().hex, txt, scope="session")
+                            else:
+                                await hub.provider.send_text_nudge(txt)
                             await hub.broadcast_ui(
                                 {"type": "transcript", "role": "owner", "text": txt, "final": True}
                             )
                     elif cmd == "dtmf":
-                        await hub.inject_dtmf(str(data.get("digits", "")))
+                        await hub.inject_dtmf(str(data.get("digits", "")), wait=False)
                     elif cmd == "hook":
                         await hub.send_hook(str(data.get("action", "pulse")))
                 except Exception as exc:
