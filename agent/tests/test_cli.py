@@ -1,6 +1,7 @@
 import io
 import json
 import sys
+import shlex
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import AsyncMock, patch
@@ -15,6 +16,89 @@ class CLITests(unittest.TestCase):
         with redirect_stdout(stdout), redirect_stderr(stderr):
             code = main(list(args))
         return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_providers_and_custom_start_options(self):
+        with patch("agent.cli.AgentClient") as client:
+            client.return_value.providers = AsyncMock(return_value={"providers": []})
+            code, output, error = self.invoke("providers", "--json")
+            self.assertEqual((code, json.loads(output), error), (0, {"providers": []}, ""))
+            client.return_value.providers.assert_awaited_once_with()
+            client.return_value.start = AsyncMock(return_value={"session_id": "s"})
+            self.assertEqual(self.invoke("start", "--provider", "custom_voice", "--options-json", '{"voice_id":"42"}', "--json")[0], 0)
+            self.assertEqual(client.return_value.start.await_args.kwargs["options"], {"voice_id": "42"})
+            self.assertEqual(client.return_value.start.await_args.kwargs["provider"], "custom_voice")
+        for value in ("{", "[]", "null", "true", '"string"'):
+            with self.subTest(value=value), patch("agent.cli.AgentClient") as client:
+                code, output, error = self.invoke("start", "--provider", "custom", "--options-json", value, "--json")
+                self.assertEqual((code, error), (2, ""))
+                self.assertEqual(json.loads(output)["error"]["type"], "arguments")
+                client.assert_not_called()
+        self.assertEqual(self.invoke("start", "--provider", " ", "--json")[0], 2)
+
+    def test_dial_is_local_and_preview_by_default(self):
+        with patch("agent.cli.AgentClient") as client, patch("agent.cli.prepare_dial", return_value={"launched": False}) as dial:
+            for launch in (False, True):
+                args = ["--launch"] if launch else []
+                code, output, error = self.invoke("dial", "--channel", "wechat", "--target", "Alice", *args, "--json")
+                self.assertEqual((code, json.loads(output), error), (0, {"launched": False}, ""))
+                dial.assert_called_with(channel="wechat", target="Alice", launch=launch)
+            client.assert_not_called()
+        for args in ([], ["--channel", "phone"], ["--channel", "unknown", "--target", "112"]):
+            self.assertEqual(self.invoke("dial", *args, "--json")[0], 2)
+        code, output, _ = self.invoke("dial", "--channel", "meeting", "--target", "file:///tmp/a", "--json")
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(output)["error"]["type"], "dial")
+
+    def test_mcp_config_for_all_clients_and_transports(self):
+        for name in ("codex", "claude", "cursor", "antigravity", "generic"):
+            for transport in ("stdio", "streamable-http"):
+                with self.subTest(client=name, transport=transport), patch("agent.cli.AgentClient") as client:
+                    code, output, error = self.invoke("mcp-config", "--client", name, "--command", "/a path/audio-use-mcp",
+                                                       "--transport", transport, "--json")
+                    self.assertEqual((code, error), (0, ""))
+                    result = json.loads(output)
+                    self.assertEqual(result["client"], name)
+                    self.assertEqual(result["command"], "/a path/audio-use-mcp")
+                    self.assertEqual(result["args"], ["--transport", transport])
+                    self.assertTrue(result["notes"])
+                    if name == "codex":
+                        # The generated values use JSON strings/arrays, a TOML subset (also on Python 3.10).
+                        lines = result["config_snippet"].splitlines()
+                        self.assertEqual(lines[0], "[mcp_servers.audio-use]")
+                        config = {key.strip(): json.loads(value) for key, value in
+                                  (line.split("=", 1) for line in lines[1:])}
+                        if transport == "stdio":
+                            self.assertEqual(config, {"command": result["command"], "args": result["args"]})
+                            self.assertEqual(shlex.split(result["cli_command"]),
+                                             ["codex", "mcp", "add", "audio-use", "--", result["command"], *result["args"]])
+                        else:
+                            self.assertEqual(config, {"url": "http://127.0.0.1:8768/mcp"})
+                    else:
+                        entry = result["config_snippet"]["mcpServers"]["audio-use"]
+                        if transport == "stdio":
+                            self.assertEqual(entry, {"command": result["command"], "args": result["args"]})
+                        else:
+                            self.assertEqual(entry.get("serverUrl" if name == "antigravity" else "url"), "http://127.0.0.1:8768/mcp")
+                            if name == "claude":
+                                self.assertEqual(entry["type"], "http")
+                    client.assert_not_called()
+
+    def test_mcp_config_detects_both_executables_and_falls_back(self):
+        for paths, executable, args in (
+            ({"audio-use-mcp": "/env/bin/audio-use-mcp", "audio-use": "/env/bin/audio-use"}, "/env/bin/audio-use-mcp", ["--transport", "stdio"]),
+            ({"audio-use": "/env/bin/audio-use"}, "/env/bin/audio-use", ["mcp", "--transport", "stdio"]),
+            ({}, "audio-use-mcp", ["--transport", "stdio"]),
+        ):
+            with self.subTest(paths=paths), patch("agent.cli.shutil.which", side_effect=paths.get):
+                code, output, error = self.invoke("mcp-config", "--json")
+                self.assertEqual((code, error), (0, ""))
+                result = json.loads(output)
+                self.assertEqual((result["client"], result["command"], result["args"]), ("generic", executable, args))
+        for executable in ("/env/bin/audio-use", r"C:\Audio Use\audio-use.exe"):
+            code, output, _ = self.invoke("mcp-config", "--command", executable, "--json")
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(output)["args"], ["mcp", "--transport", "stdio"])
+        self.assertEqual(self.invoke("mcp-config", "--command", " ", "--json")[0], 2)
 
     def test_desktop_commands_and_bound_session(self):
         cases = [

@@ -2,7 +2,8 @@
 
 from typing import Any, Literal, TypedDict
 
-Provider = Literal["openai", "gemini"]
+Provider = str
+DialChannel = Literal["phone", "facetime", "facetime_audio", "meeting", "wechat"]
 GateMode = Literal["auto_smart", "manual", "auto_mic"]
 NudgeTiming = Literal["now", "next_turn"]
 NudgeScope = Literal["next_turn", "session"]

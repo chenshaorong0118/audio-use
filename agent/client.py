@@ -215,6 +215,9 @@ class AgentClient:
     async def devices(self) -> JsonObject:
         return await self._request("GET", "/v1/endpoints")
 
+    async def providers(self) -> JsonObject:
+        return await self._request("GET", "/v1/providers")
+
     async def desktop_targets(self, *, preset: DesktopPreset | None = None) -> JsonObject:
         params = {"preset": preset} if preset is not None else None
         return await self._request("GET", "/v1/desktop/targets", params=params)
@@ -266,17 +269,20 @@ class AgentClient:
         prompt: str | None = None, language: str | None = None, wait_for_answer: bool | None = None,
         ai_speak_first: bool | None = None, gate_mode: GateMode | None = None,
         request_id: str | None = None, endpoint_id: str | None = None,
+        options: JsonObject | None = None,
     ) -> JsonObject:
-        if provider not in _MODELS:
-            raise AgentError("configuration", "Provider must be openai or gemini")
-        if model is None:
+        if not isinstance(provider, str) or not provider.strip():
+            raise AgentError("configuration", "Provider must be a non-empty string")
+        if options is not None and not isinstance(options, dict):
+            raise AgentError("configuration", "options must be a JSON object")
+        if model is None and provider in _MODELS:
             variable, default = _MODELS[provider]
             model = os.getenv(variable, "").strip() or default
         fields = {
             "provider": provider, "model": model, "voice": voice, "system_prompt": prompt,
             "language": language, "wait_for_answer": wait_for_answer,
             "ai_speak_first": ai_speak_first, "gate_mode": gate_mode,
-            "endpoint_id": endpoint_id,
+            "endpoint_id": endpoint_id, "options": options,
         }
         return await self._request(
             "POST", "/v1/sessions",

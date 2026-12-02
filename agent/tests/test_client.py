@@ -82,6 +82,35 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             transport=transport, **options,
         ))
 
+    async def test_provider_discovery_custom_engines_and_options(self):
+        calls = []
+        discovery = {"providers": [{"id": "custom_voice", "option_schema": {"type": "object"}}]}
+
+        def respond(request):
+            calls.append((request.method, request.url.path, json.loads(request.content) if request.content else None))
+            return httpx.Response(200, json=discovery if request.method == "GET" else {})
+
+        options = {"backend": "local", "settings": {"voice": "Alice"}}
+        with self.transport(respond):
+            client = AgentClient(token="test")
+            self.assertEqual(await client.providers(), discovery)
+            await client.start("custom_voice", options=options, request_id="custom")
+            await client.start("custom_voice", model="custom-model", options={}, request_id="model")
+            await client.start("openai", options=options, request_id="builtin")
+            for value in ([], "{}", True, 3):
+                with self.subTest(value=value), self.assertRaisesRegex(AgentError, "options must"):
+                    await client.start("custom_voice", options=value)
+            for provider in ("", "  ", None):
+                with self.subTest(provider=provider), self.assertRaises(AgentError):
+                    await client.start(provider)
+        self.assertEqual(calls[0], ("GET", "/v1/providers", None))
+        self.assertEqual(calls[1], ("POST", "/v1/sessions", {
+            "provider": "custom_voice", "options": options, "request_id": "custom",
+        }))
+        self.assertEqual(calls[2][2], {"provider": "custom_voice", "model": "custom-model", "options": {}, "request_id": "model"})
+        self.assertEqual(calls[3][2]["options"], options)
+        self.assertEqual(len(calls), 4)
+
     async def test_desktop_routes_and_endpoint_binding(self):
         calls = []
 

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
 import inspect
+import sys
 from typing import Any, Literal
 
 from .client import AgentClient, AgentError, validate_loopback
 from .doctor import diagnose
-from .schemas import CallAction, DesktopPreset, GateMode, JsonObject, NudgeScope, NudgeTiming, Provider
+from .dialer import prepare_dial
+from .schemas import CallAction, DesktopPreset, DialChannel, GateMode, JsonObject, NudgeScope, NudgeTiming, Provider
 
 _INSTALL = 'pip install -e ".[mcp]"'
 _RECEIPTS = (
@@ -48,6 +51,24 @@ def register_tools(server: Any, client: AgentClient) -> None:
     async def audio_devices() -> JsonObject:
         return await forward(client.devices)
 
+    @server.tool(description=(
+        "List runnable realtime engines plus reserved TTS pipeline and Web Voice Bridge slots, "
+        "including availability, capabilities, and option schemas."
+    ), **annotations(read_only=True))
+    async def audio_providers() -> JsonObject:
+        return await forward(client.providers)
+
+    @server.tool(description=(
+        "Prepare a call: launch=False previews safe URI/steps; launch=True opens the OS URL handler "
+        "for tel:/facetime:/facetime-audio:/https:. WeChat always stays human-in-the-loop due to "
+        "anti-automation risk controls; its UI is never automated."
+    ), **annotations(read_only=False, destructive=False))
+    async def audio_dial_prepare(channel: DialChannel, target: str, launch: bool = False) -> JsonObject:
+        try:
+            return prepare_dial(channel, target, launch=launch)
+        except AgentError as exc:
+            return {"error": exc.payload}
+
     @server.tool(description="Check local gateway, provider configuration, and desktop audio setup.",
                  **annotations(read_only=True))
     async def audio_doctor() -> JsonObject:
@@ -78,18 +99,19 @@ def register_tools(server: Any, client: AgentClient) -> None:
 
     @server.tool(description=(
         "Request an AI session and return promptly after reservation, while the session is starting. "
-        "Use audio_read to check session state."
+        "Use audio_read to check session state; discover provider IDs and engine-specific options with audio_providers."
     ), **annotations())
     async def audio_start(
         provider: Provider, model: str | None = None, voice: str | None = None,
         prompt: str | None = None, language: str | None = None, wait_for_answer: bool | None = None,
         ai_speak_first: bool | None = None, gate_mode: GateMode | None = None,
         request_id: str | None = None, endpoint_id: str | None = None,
+        options: JsonObject | None = None,
     ) -> JsonObject:
         return await forward(
             client.start, provider, model=model, voice=voice, prompt=prompt, language=language,
             wait_for_answer=wait_for_answer, ai_speak_first=ai_speak_first, gate_mode=gate_mode,
-            request_id=request_id, endpoint_id=endpoint_id,
+            request_id=request_id, endpoint_id=endpoint_id, options=options,
         )
 
     @server.tool(description=(
@@ -152,18 +174,19 @@ def run_mcp(
     *, transport: Literal["stdio", "streamable-http"] = "stdio",
     mcp_host: str = "127.0.0.1", mcp_port: int = 8768, token: str | None = None,
 ) -> None:
+    if transport not in ("stdio", "streamable-http"):
+        raise AgentError("arguments", "Transport must be stdio or streamable-http")
     mcp_port = validate_loopback(mcp_host, mcp_port)
     server_cls = _load_mcp_server_class()
     try:
         init_params = inspect.signature(server_cls).parameters
     except (TypeError, ValueError):
         init_params = {}
+    run_kwargs: dict[str, Any] = {"transport": transport}
     if "host" in init_params and "port" in init_params:
         server = server_cls("audio-use", host=mcp_host, port=mcp_port)
-        run_kwargs: dict[str, Any] = {"transport": transport}
     else:
         server = server_cls("audio-use")
-        run_kwargs = {"transport": transport}
         if transport == "streamable-http":
             run_kwargs.update({"host": mcp_host, "port": mcp_port})
     if transport == "streamable-http" and not (
@@ -172,3 +195,31 @@ def run_mcp(
         raise AgentError("dependency", "Streamable HTTP requires a newer MCP SDK. Run: pip install -U mcp")
     register_tools(server, AgentClient(host="127.0.0.1", port=8767, token=token))
     server.run(**run_kwargs)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the standalone MCP executable, keeping diagnostics off protocol stdout."""
+    class Parser(argparse.ArgumentParser):
+        def error(self, message: str) -> None:
+            raise AgentError("arguments", message)
+
+    parser = Parser(prog="audio-use-mcp", description="Run the local Audio Use MCP server.")
+    parser.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
+    parser.add_argument("--mcp-host", default="127.0.0.1")
+    parser.add_argument("--mcp-port", type=int, default=8768)
+    parser.add_argument("--token")
+    try:
+        run_mcp(**vars(parser.parse_args(argv)))
+    except AgentError as exc:
+        print(f"audio-use-mcp: {exc}", file=sys.stderr)
+        return 2 if exc.payload["type"] == "arguments" else 1
+    except (OSError, RuntimeError, ValueError):
+        print("audio-use-mcp: Could not start MCP server; check dependencies and listener configuration", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

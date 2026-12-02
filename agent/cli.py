@@ -5,18 +5,38 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
+import shlex
+import shutil
 import sys
 from contextlib import aclosing
 from typing import get_args
 
 from .client import AgentClient, AgentError
 from .doctor import diagnose
-from .schemas import DesktopPreset, JsonObject
+from .dialer import prepare_dial
+from .schemas import DesktopPreset, DialChannel, JsonObject
 
 
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
         raise AgentError("arguments", message)
+
+
+def _nonempty(value: str) -> str:
+    if not value.strip():
+        raise AgentError("arguments", "Expected a non-empty string")
+    return value
+
+
+def _options_json(value: str) -> JsonObject:
+    try:
+        parsed = json.loads(value)
+    except (ValueError, RecursionError):
+        raise AgentError("arguments", "--options-json must contain a valid JSON object") from None
+    if not isinstance(parsed, dict):
+        raise AgentError("arguments", "--options-json must contain a JSON object")
+    return parsed
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -30,6 +50,17 @@ def _parser() -> argparse.ArgumentParser:
 
     commands.add_parser("doctor", parents=[connection], help="Check local gateway and audio setup.")
     commands.add_parser("devices", parents=[connection], help="List connected audio endpoints.")
+    commands.add_parser("providers", parents=[connection], help="Discover engines and their option schemas.")
+
+    dial = commands.add_parser("dial", parents=[connection], help="Prepare a call; optionally open its native handler.")
+    dial.add_argument("--channel", choices=get_args(DialChannel), required=True)
+    dial.add_argument("--target", required=True)
+    dial.add_argument("--launch", action="store_true", default=False)
+
+    config = commands.add_parser("mcp-config", parents=[connection], help="Print ready-to-use MCP configuration.")
+    config.add_argument("--client", choices=("codex", "claude", "cursor", "antigravity", "generic"), default="generic")
+    config.add_argument("--command", dest="mcp_command", type=_nonempty)
+    config.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
 
     desktop_targets = commands.add_parser("desktop-targets", parents=[connection], help="List audio processes.")
     desktop_targets.add_argument("--preset", choices=get_args(DesktopPreset))
@@ -51,7 +82,8 @@ def _parser() -> argparse.ArgumentParser:
     desktop_stop.add_argument("--request-id")
 
     start = commands.add_parser("start", parents=[connection], help="Request a new AI session.")
-    start.add_argument("--provider", choices=("openai", "gemini"), required=True)
+    start.add_argument("--provider", type=_nonempty, required=True)
+    start.add_argument("--options-json", type=_options_json, dest="options", default=argparse.SUPPRESS)
     start.add_argument("--model")
     start.add_argument("--voice")
     start.add_argument("--prompt")
@@ -109,9 +141,57 @@ def _print_json(result: JsonObject, *, compact: bool, file=None) -> None:
         print(json.dumps(result, indent=2), file=file)
 
 
+def _mcp_config(*, client: str, mcp_command: str | None, transport: str) -> JsonObject:
+    executable = mcp_command or shutil.which("audio-use-mcp") or shutil.which("audio-use") or "audio-use-mcp"
+    basename = executable.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    args = (["mcp"] if basename in ("audio-use", "audio-use.exe", "audio-use.cmd") else [])
+    args += ["--transport", transport]
+    url = "http://127.0.0.1:8768/mcp"
+    notes = [
+        "Start the gateway at 127.0.0.1:8767 first; MCP uses its local token file or AGENT_API_TOKEN.",
+        "Use an absolute executable path if the MCP client does not inherit your shell PATH.",
+        "This command only prints configuration; it does not edit client settings or start a server.",
+    ]
+    if transport == "streamable-http":
+        notes.append("Run command with args separately and keep it running before connecting to " + url + ".")
+        notes.append("For Claude Desktop use stdio; HTTP configuration targets clients with Streamable HTTP support.")
+    if client == "codex":
+        if transport == "stdio":
+            snippet = f'[mcp_servers.audio-use]\ncommand = {json.dumps(executable)}\nargs = {json.dumps(args)}\n'
+            cli_args = ["codex", "mcp", "add", "audio-use", "--", executable, *args]
+        else:
+            snippet = f'[mcp_servers.audio-use]\nurl = "{url}"\n'
+            cli_args = ["codex", "mcp", "add", "audio-use", "--url", url]
+    else:
+        entry = {"command": executable, "args": args} if transport == "stdio" else (
+            {"serverUrl": url} if client == "antigravity" else {"url": url}
+        )
+        if client == "claude" and transport == "streamable-http":
+            entry["type"] = "http"
+        snippet = {"mcpServers": {"audio-use": entry}}
+        cli_args = None
+    result: JsonObject = {
+        "client": client, "command": executable, "args": args, "transport": transport,
+        "config_snippet": snippet, "notes": notes,
+    }
+    if cli_args:
+        # cmd.exe needs Windows quoting; POSIX shell snippets use shlex.
+        if os.name == "nt":
+            from subprocess import list2cmdline
+
+            result["cli_command"] = list2cmdline(cli_args)
+        else:
+            result["cli_command"] = shlex.join(cli_args)
+    return result
+
+
 async def _run(command: str, connection: dict, options: dict, *, compact: bool) -> None:
     if command == "doctor":
         _print_json(await diagnose(**connection), compact=compact)
+        return
+    if command in ("dial", "mcp-config"):
+        result = prepare_dial(**options) if command == "dial" else _mcp_config(**options)
+        _print_json(result, compact=compact)
         return
     client = AgentClient(**connection)
     if command == "watch":
