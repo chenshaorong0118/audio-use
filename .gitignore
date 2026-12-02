@@ -17,4 +17,8 @@ firmware-prebuilt/
 gateway/.venv/
 __pycache__/
 *.pyc
+*.egg-info/
 .pytest_cache/
+
+# macOS HAL driver bundle and test binaries
+drivers/macos-virtual-mic/build/

@@ -32,6 +32,10 @@ _MAC_ROUTING = (
     "Route AI output to a BlackHole device and select that same device as the call app microphone. "
     "Use a separate device or capture path for the other party's audio."
 )
+_AUDIOUSE_ROUTING = (
+    "Send gateway playback to 'AudioUse Virtual Sink' and select 'AudioUse Virtual Mic' "
+    "as the call app microphone. Use a separate device or capture path for the other party's audio."
+)
 
 
 @dataclass(frozen=True)
@@ -211,7 +215,17 @@ def _desktop_status(os_status: DoctorOS, secrets: tuple[str, ...]) -> DoctorDesk
     if devices != "unknown":
         for device in devices:
             name = device.name.casefold()
-            if system == "Darwin" and ("blackhole" in name or "blackhole" in device.id.casefold()):
+            direction: Literal["playback", "recording", "duplex", "input", "output"] = device.direction
+            driver: Literal["audiouse", "blackhole", "vb_cable"]
+            if system == "Darwin" and (
+                device.id.casefold() == "audiousevirtualmic_uid" or name == "audiouse virtual mic"
+            ) and direction == "recording":
+                driver, direction = "audiouse", "input"
+            elif system == "Darwin" and (
+                device.id.casefold() == "audiousevirtualsink_uid" or name == "audiouse virtual sink"
+            ) and direction == "playback":
+                driver, direction = "audiouse", "output"
+            elif system == "Darwin" and ("blackhole" in name or "blackhole" in device.id.casefold()):
                 driver = "blackhole"
             elif system == "Windows" and re.search(
                 r"\b(?:vb[- ](?:audio\s+)?(?:virtual\s+)?cable|cable(?:-[a-z])? (?:input|output))\b", name,
@@ -221,16 +235,20 @@ def _desktop_status(os_status: DoctorOS, secrets: tuple[str, ...]) -> DoctorDesk
                 continue
             virtual.append({
                 "name": _safe_text(device.name, secrets), "id": _safe_text(device.id, secrets),
-                "direction": device.direction, "driver": driver,
+                "direction": direction, "driver": driver,
             })
+    audiouse_pair = {
+        device["direction"] for device in virtual if device["driver"] == "audiouse"
+    } == {"input", "output"}
     return {
         "virtual_microphone": "unknown" if devices == "unknown" else any(
-            device["direction"] in ("recording", "duplex") for device in virtual
+            device["direction"] in ("recording", "duplex", "input") for device in virtual
         ),
         "virtual_devices": "unknown" if devices == "unknown" else virtual,
         "native_capture_dependency": _capture_dependency(system, os_status["native_process_capture_supported"]),
         "permission_status": "unknown",
-        "routing_hint": {"Darwin": _MAC_ROUTING, "Windows": _WIN_ROUTING}.get(system, "unknown"),
+        "routing_hint": _AUDIOUSE_ROUTING if audiouse_pair else
+            {"Darwin": _MAC_ROUTING, "Windows": _WIN_ROUTING}.get(system, "unknown"),
     }
 
 
@@ -314,7 +332,7 @@ def _next_actions(
     system = os_status["platform"]
     devices = desktop["virtual_devices"]
     has_route = devices != "unknown" and desktop["virtual_microphone"] is True and any(
-        device["direction"] in ("playback", "duplex") for device in devices
+        device["direction"] in ("playback", "duplex", "output") for device in devices
     )
     if system == "Darwin":
         if desktop["native_capture_dependency"]["status"] == "missing":
