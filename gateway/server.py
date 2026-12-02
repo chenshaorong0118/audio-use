@@ -140,9 +140,14 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Audio Use Voice Gateway", lifespan=lifespan)
 
 
+_DEFAULT_TARGET_LEAD_MS = TARGET_LEAD_MS
+_DESKTOP_TARGET_LEAD_MS = 90.0
+
+
 class CallHub(CallGateMixin):
     def __init__(self) -> None:
         self.endpoints: Dict[str, EndpointConn] = {}
+        self._desktop_endpoints: set[str] = set()
         self._audio_endpoints: Dict[str, AudioEndpoint] = {}
         self.registry = SessionRegistry()
         self._commands: dict[str, CommandQueue] = {}
@@ -229,11 +234,15 @@ class CallHub(CallGateMixin):
         st["connected"] = True
         return st
 
-    def register_endpoint(self, ws: WebSocket, requested_id: str) -> str:
+    def register_endpoint(self, ws: WebSocket, requested_id: str, kind: str = "") -> str:
         old_active = self.active_endpoint
         ep_id = requested_id.strip() or "device"
         connection = EndpointConn(endpoint_id=ep_id, ws=ws, status={"connected": True, "board": ep_id})
         self.endpoints[ep_id] = connection
+        if kind == "desktop":
+            self._desktop_endpoints.add(ep_id)
+        else:
+            self._desktop_endpoints.discard(ep_id)
         self._audio_endpoints[ep_id] = EndpointConnAdapter(connection, send_timeout=WS_SEND_TIMEOUT)
         if self.preferred_endpoint_id == ep_id:
             self.active_endpoint_id = ep_id
@@ -253,6 +262,7 @@ class CallHub(CallGateMixin):
         if not ep or ep.ws is not ws:
             return False
         del self.endpoints[ep_id]
+        self._desktop_endpoints.discard(ep_id)
         self._audio_endpoints.pop(ep_id, None)
         self.udp_peers.pop(ep_id, None)
         self._udp_rx_last_seq.pop(ep_id, None)
@@ -420,10 +430,16 @@ class CallHub(CallGateMixin):
             await asyncio.sleep(5.0)
             self.telemetry.maybe_flush_window(self.active_endpoint_id, len(self._out_buf))
 
+    def _target_lead_ms(self) -> float:
+        # Preserve an explicit override of the server module's pacer target.
+        if TARGET_LEAD_MS is _DEFAULT_TARGET_LEAD_MS and self.active_endpoint_id in self._desktop_endpoints:
+            return _DESKTOP_TARGET_LEAD_MS
+        return TARGET_LEAD_MS
+
     async def _downlink_pacer_loop(self) -> None:
         await run_downlink_pacer(
             self,
-            get_target_lead_ms=lambda: TARGET_LEAD_MS,
+            get_target_lead_ms=self._target_lead_ms,
             get_burst_step_s=lambda: BURST_STEP_S,
             get_tail_idle_s=lambda: TAIL_IDLE_S,
         )
@@ -881,6 +897,7 @@ async def ws_device(
     ws: WebSocket,
     token: str = Query(default=""),
     id: str = Query(default="sticks3"),
+    kind: str = "",
 ) -> None:
     expected = os.getenv("GATEWAY_TOKEN", "").strip()
     if expected and token != expected:
@@ -889,7 +906,7 @@ async def ws_device(
 
     await ws.accept()
     hub._ensure_pacer()
-    ep_id = hub.register_endpoint(ws, id)
+    ep_id = hub.register_endpoint(ws, id, kind)
     client_host = ws.client.host if ws.client else "unknown"
     hub.telemetry.on_endpoint_connect(ep_id, client_host, hub.active_endpoint_id)
     logger.info("Audio endpoint connected: %s (active=%s)", ep_id, hub.active_endpoint_id)
