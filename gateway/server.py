@@ -51,6 +51,7 @@ from pacer import (
     DtmfSegment, PlaybackProgress, PlaybackTracker, discard_downlink, finish_dtmf, flush_downlink,
     run_downlink_pacer,
 )
+# Keep wire constants re-exported here for existing embedders and regression tests.
 from protocol import (
     BURST_STEP_S,
     CHUNK_FRAME_BYTES,
@@ -229,7 +230,6 @@ class CallHub(CallGateMixin):
         self._udp_flush_handle: Optional[asyncio.TimerHandle] = None
         self._udp_flush_result: asyncio.Future[bool] | None = None
         self._lock = asyncio.Lock()
-        self._ep_seq = 0
         self.udp_transport: Optional[asyncio.DatagramTransport] = None
         self.udp_peers: Dict[str, tuple[str, int]] = {}
         self._udp_tx_seq = 0

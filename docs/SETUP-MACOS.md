@@ -4,7 +4,7 @@
 
 ## 0. 零硬件桌面通话（推荐 AudioUse Virtual Audio）
 
-macOS 14.2+ / Python 3.11+ 在已激活的虚拟环境、仓库根目录安装 `pip install -e ".[gateway,mcp,desktop,macos-capture]"`。虚拟声卡需 Xcode command line tools：
+macOS 14.2+ / Python 3.11+ 在已激活的虚拟环境、仓库根目录安装 `pip install -e ".[macos]"`（原模块化 `.[gateway,mcp,desktop,macos-capture]` 仍可用）。完整环境配置与平台交接见 [PROJECT-STATUS.md](PROJECT-STATUS.md)，客户端接入见 [MCP-SETUP.md](MCP-SETUP.md)。虚拟声卡需 Xcode command line tools：
 
 ```bash
 cd drivers/macos-virtual-mic && ./build.sh && sudo ./install.sh
@@ -153,7 +153,7 @@ log stream --predicate 'subsystem == "com.apple.driver.AppleUSBAudio" OR process
 
 控制台支持实时 Mac 双通道监听（对方 / AI），可在同一页面切换硬件或电脑桥接端点。网关提供 `UplinkAGC`、语言锁定，以及基于单调时钟的 20 ms 下行节拍器（初始短暂预填抖动缓冲）。
 
-结构化 JSONL 与双路 16 kHz WAV 输出至已忽略的 `gateway/logs/`。**WAV 默认录制**；在 `.env` 设置 `AUDIO_DEBUG_WAV=0` 后重启可禁用，JSONL 遥测仍保留。仅在参与者知情同意下录制，并在本地管理可能含通话内容的文件。
+结构化 JSONL 与可选双路 16 kHz WAV 输出至已忽略的 `gateway/logs/`。**WAV 默认关闭**；仅排障时在 `.env` 设置 `AUDIO_DEBUG_WAV=1` 后重启启用，JSONL 遥测仍保留。`AUDIO_USE_DISABLE_LOGS=1` 同时禁用 JSONL 和 WAV 文件。仅在参与者知情同意下录制，并在本地管理可能含通话内容的文件。
 
 从 `gateway/` 分析：
 

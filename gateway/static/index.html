@@ -241,7 +241,6 @@ const PRESETS = {
   booking: "You are calling on behalf of the user to book a table for 2 people tonight at 7:00 PM. Keep replies brief, polite, and natural (1-2 short sentences). Confirm the booking time and name, say thank you and goodbye, then call hang_up."
 };
 
-let defaults = {};
 let providerCatalog = [];
 let sessionActive = false;
 let activeSessionMeta = null;
@@ -749,7 +748,7 @@ async function stopDesktop() {
 }
 document.getElementById("provider").addEventListener("change",e=>populateProviderOptions(e.target.value));
 fetch("/api/defaults").then(r=>r.json()).then(d=>{
-  defaults=d; desktopAllowed=d.desktop_local_allowed === true;
+  desktopAllowed=d.desktop_local_allowed === true;
   document.getElementById("desktop-controls").disabled=!desktopAllowed;
   document.getElementById("desktop-notice").textContent=desktopAllowed ? "正在检查本地桌面环境…" : "仅限本机：请在网关电脑上用 localhost / 127.0.0.1 打开控制台。";
   if(!desktopAllowed) document.getElementById("b-driver").textContent="虚拟驱动: 仅本地可检查";

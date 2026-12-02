@@ -50,6 +50,8 @@
 
 ## 系统架构
 
+**v0.4.0：**[Visual Console v2](http://127.0.0.1:8765/) 提供桌面音频接管、实时字幕与遥测；**Unified Voice Engine Registry** 统一已实现的 Gemini / OpenAI 引擎，并预留 TTS 与 Web Voice Bridge 插件入口（尚不可运行）。独立 **`audio-use-mcp`** 提供 **13 个工具**，`audio-use mcp-config --client ...` 生成 Codex、Claude、Cursor、Antigravity 配置；`audio_dial_prepare` 支持安全拨号准备，微信拨号/接听/挂断始终由用户手动操作。跨平台交接与待验收项见 [项目进度](docs/PROJECT-STATUS.md)。
+
 单进程 **音频运行时 + 物理隔离的本地控制面**（详见 [docs/ARCHITECTURE-v0.3.md](docs/ARCHITECTURE-v0.3.md)）：所有实时 PCM 与模型连接驻留常驻 `gateway/`，无状态 CLI/MCP 仅调 `127.0.0.1:8767`（Agent 断连绝不中断通话）：
 
 ```text
@@ -83,8 +85,8 @@
 | **iOS USB-C iPhone + StickS3 (`bridge48k`)** | ✅ 真机实测通关 | 端到端跑通**蜂窝电话 & 微信语音**（Gemini Live 与 OpenAI Realtime GA，UDP 8766）。实录连续全双工通话：**165 秒，0 断线，0 `tx_fail`，0 削波**。 |
 | **macOS CoreAudio + StickS3** | ✅ 真机实测通关 | 免驱识别；2 s `tone440` 实录 **64000/64000 B（440 Hz，peak 8000）**；全双工 400 ms 回环 **0 丢帧**。 |
 | **Windows 11 + StickS3** | ✅ 真机实测通关 | 免驱识别播放 + 录音 + `HID-compliant headset`（错误码 `0`）；2 s `tone440` 实录 **64000/64000 B**。 |
-| **Agent 控制面（v0.3 M1–M2）** | ✅ CI 全部通过 | 双端口 `127.0.0.1:8767` `/v1/*` + SSE、全链路 `stream_epoch` Nudge 打断、`audio-use` CLI（`--json`）、薄 MCP Server（双兼容 `mcp 2.x`/`1.x`）、`doctor --json`、`SKILL.md`（**176 项网关 + 31 项 CLI/体检 + 4 项 MCP 测试全绿**）。 |
-| **macOS 原生桌面 + AudioUse Virtual Audio** | ✅ 真机实测通关 | 零硬件、零回声微信 4.x / Phone 通话：macOS 14.2+ 单进程抓音（`catap`）+ **AudioUse Virtual Sink → Virtual Mic**。免配 Multi-Output，不改默认扬声器/麦克风；其他 App / 版本组合仍需验证。 |
+| **Agent 控制面（v0.4.0）** | ✅ 单元测试通过 | 本地 `127.0.0.1:8767` HTTP + SSE、`stream_epoch` Nudge 打断、CLI/doctor、13 工具 MCP 服务、客户端配置生成与安全拨号准备。当前验证结果与环境限制见 [项目进度](docs/PROJECT-STATUS.md)。 |
+| **macOS 原生桌面 + AudioUse Virtual Audio** | ✅ 真机实测通关 | 零硬件、零回声微信 4.2 / Phone 通话：macOS 14.2+ 单进程抓音（`catap`）+ **AudioUse Virtual Sink → Virtual Mic**。免配 Multi-Output，不改默认扬声器/麦克风；其他 App / 版本组合仍需验证。 |
 | **Windows 11 原生单进程抓音（M3）** | 🧪 CI 通过（待实机通话验收） | Build 20348+，官方 Application Loopback COM / WASAPI + VB-CABLE，绝不静默回退全系统录音。模拟单测全绿，待实机微信/会议听感验收。 |
 | **USB HID 自动挂断** | ⚠️ 部分完成 | 已实现 Consumer Play/Pause（`0xCD`）+ Telephony Drop（`0x26`）；国行微信无 CallKit，iOS 蜂窝 HID 挂断仍在核验。 |
 | **Android USB-C / Lightning iPhone** | ⏳ 待真机实测 | Android 路由待实测；Lightning 机型需 OTG/相机转接头。 |
@@ -102,13 +104,15 @@ python3 -m venv .venv
 source .venv/bin/activate   # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 
 # macOS 14.2+（需 Python 3.11+）：
-pip install -e ".[gateway,mcp,desktop,macos-capture]"
+pip install -e ".[macos]"
 # Windows 11（build >= 20348）：
-# pip install -e ".[gateway,mcp,desktop,windows-capture]"
+# pip install -e ".[windows]"
 
 cp gateway/.env.example gateway/.env   # 填入 OPENAI_API_KEY 和/或 GEMINI_API_KEY
 python gateway/server.py
 ```
+
+模块化 extras 仍可用：macOS `pip install -e ".[gateway,mcp,desktop,macos-capture]"`；Windows `pip install -e ".[gateway,mcp,desktop,windows-capture]"`；Linux 网关/StickS3 `pip install -e ".[gateway,mcp]"`。PowerShell 复制配置使用 `Copy-Item gateway/.env.example gateway/.env`。
 
 macOS 已验证的零硬件、零回声方案使用 [AudioUse 虚拟声卡](drivers/macos-virtual-mic/)，需 Xcode command line tools，在仓库根目录执行：
 
@@ -120,18 +124,19 @@ cd drivers/macos-virtual-mic && ./build.sh && sudo ./install.sh
 
 微信 4.x / Phone / 会议 App 内麦克风选 **AudioUse Virtual Mic**，AI 播放到 **AudioUse Virtual Sink**。微信 4.x 与 macOS 接力 Phone 会过滤 BlackHole 2ch（Transport: Virtual）等虚拟/双向设备及 Aggregate Device（Transport: Unknown），静默回退内建麦克风而产生回声；AudioUse Virtual Mic 可通过其原生选麦过滤。对方声音走单进程抓音，仅 AI 声音送入 Sink，消除声学回声路径，不改 Mac 默认扬声器/麦克风；驱动本身不做声学回声消除。**BlackHole 2ch** 保留为接受虚拟设备的 App 的旧版/替代方案。Windows 继续使用 **VB-CABLE + WASAPI**：播放到 **CABLE Input**，App 麦克风选 **CABLE Output**。
 
-另开终端，在仓库根目录执行自检与音频控制（或把 `audio-use mcp --transport stdio` 配进 Claude Code / Codex / Cursor）：
+另开终端，在仓库根目录执行自检与音频控制（或按 [MCP 配置指南](docs/MCP-SETUP.md) 接入客户端）：
 
 ```bash
 audio-use doctor --json
 audio-use desktop-targets --preset wechat --json
 audio-use desktop-start --pid <PID> --playback-device "AudioUse Virtual Sink" --json  # macOS
-audio-use mcp --transport stdio
+audio-use mcp-config --client codex   # 也支持 claude、cursor、antigravity
+audio-use-mcp --transport stdio
 ```
 
-doctor 在 `desktop.virtual_devices` 中以 `driver: "audiouse"`、`input` / `output` 方向识别设备对，并给出对应 `routing_hint`；无路由时仍可能建议 BlackHole。MCP 的 `audio_desktop_start` 传 `playback_device="AudioUse Virtual Sink"`，全部 11 个工具见 [SKILL.md](SKILL.md)。
+doctor 在 `desktop.virtual_devices` 中以 `driver: "audiouse"`、`input` / `output` 方向识别设备对，并给出对应 `routing_hint`；无路由时仍可能建议 BlackHole。MCP 的 `audio_desktop_start` 传 `playback_device="AudioUse Virtual Sink"`，全部 13 个工具与客户端配置见 [MCP-SETUP.md](docs/MCP-SETUP.md)；原 `audio-use mcp` 命令继续兼容。
 
-**桌面通话边界：**Audio Use 通过 CLI/MCP 负责实时抓音、AI 语音注入、实时字幕及中途 **Whisper Nudge**。有反自动化风控的 App（尤其微信）应由用户手动点击拨号/接听/挂断，不要自动化点击微信 UI。桌面端点不支持硬件 hook，停止 AI 会话不会挂断 App 通话。
+**桌面通话边界：**`audio_dial_prepare`（CLI：`audio-use dial`）默认仅预览；微信即使指定 `launch=True` 也只返回人工步骤。Audio Use 通过 CLI/MCP 负责实时抓音、AI 语音注入、实时字幕及中途 **Whisper Nudge**。有反自动化风控的 App（尤其微信）应由用户手动点击拨号/接听/挂断，不要自动化点击微信 UI。桌面端点不支持硬件 hook，停止 AI 会话不会挂断 App 通话。
 
 完整一步步操作请看 **[桌面通话实测指南](docs/QUICKSTART-DESKTOP-AGENT.md)** 与 **[SKILL.md](SKILL.md)**。也可以直接打开 `http://127.0.0.1:8765` 使用网页控制台与浏览器麦克风试聊。
 
@@ -158,6 +163,9 @@ python -m esptool --chip esp32s3 --port <串口> write_flash 0x10000 esp32_uac_c
 
 | 文档 | 内容 |
 |---|---|
+| [docs/PROJECT-STATUS.md](docs/PROJECT-STATUS.md) | v0.4.0 工程进度、平台验收矩阵、安装配置与后续交接 |
+| [docs/MCP-SETUP.md](docs/MCP-SETUP.md) | 13 个 MCP 工具、Codex / Claude / Cursor / Antigravity 一键配置与安全拨号 |
+| [docs/PROVIDER-INTERFACE.md](docs/PROVIDER-INTERFACE.md) | 统一语音引擎注册、LiveProvider 契约与 TTS / Web Voice Bridge 扩展 |
 | [docs/QUICKSTART-DESKTOP-AGENT.md](docs/QUICKSTART-DESKTOP-AGENT.md) | **桌面通话实测指南**（macOS / Win11 手动拨号 + CLI/MCP 音频控制） |
 | [docs/AGENT-API.md](docs/AGENT-API.md) | 本地 `127.0.0.1:8767` `/v1/*` HTTP + SSE 接口、`audio-use` CLI 与 MCP 配置 |
 | [SKILL.md](SKILL.md) | 给 Claude Code / Codex / Cursor 使用的规范 Skill 源文件 |

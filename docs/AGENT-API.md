@@ -5,7 +5,8 @@ Run `python gateway/server.py` to start the LAN UI and the Agent API in one proc
 | Method and path | Parameters and result |
 | --- | --- |
 | `GET /v1/endpoints` | Online endpoints, per-endpoint capability flags and `active_endpoint_id`. |
-| `POST /v1/sessions` | `provider` (`gemini` or `openai`), `model`, optional `voice`, `system_prompt`, `language`, `wait_for_answer`, `ai_speak_first` and `gate_mode`. Returns `202` with a `session_id`, `state=starting`, the initial `gate_state`, `remote_call_state=unknown` and `next_cursor=0`. A competing active or pending start returns `409`. |
+| `GET /v1/providers` | Registered engines, including runnable realtime providers and reserved TTS / Web Voice Bridge slots. Each entry includes `id`, `kind`, models, voices, `available`, `configured`, `status`, capabilities, and `option_schema`. Planned entries cannot run yet. |
+| `POST /v1/sessions` | Dynamic `provider` ID (currently runnable: `gemini`, `openai`), `model`, optional `voice`, `system_prompt`, `language`, `wait_for_answer`, `ai_speak_first`, `gate_mode`, `endpoint_id`, and engine-specific `options` object. Returns `202` with a `session_id`, `state=starting`, the initial `gate_state`, `remote_call_state=unknown` and `next_cursor=0`. A competing active or pending start returns `409`. |
 | `GET /v1/sessions/{id}` | `after_seq=0`, `limit=50`, `byte_budget=32768`. Returns session state, provider and model, `provider_sleeping`, transcript events, `next_cursor`, `has_more`, `gap_detected` and `text_truncated`. Advance by `next_cursor`. If text is shortened or the budget prevents advancement, reread the original cursor with a larger budget. |
 | `POST /v1/sessions/{id}/nudges` | `text`, optional `timing` (`now` by default or `next_turn`), `scope` (`next_turn` or `session`), and `ttl_ms` (default 10000). Gemini supports `session`. Unsupported provider scopes return `422` with `supported_scopes`. |
 | `POST /v1/sessions/{id}/dtmf` | `digits`. A `forwarded` receipt means the waveform was emitted to the output. |
@@ -25,6 +26,7 @@ Install from the repository root with `pip install -e .`, then start the gateway
 
 ```sh
 audio-use devices --json
+audio-use providers --json
 audio-use start --provider openai --prompt "Wait for my instructions." --json
 audio-use read --session SESSION_ID --after-seq 0 --json
 audio-use watch SESSION_ID --after-seq 0 --format ndjson
@@ -38,6 +40,10 @@ Substitute the IDs returned by `start` and `devices`. The CLI uses `AGENT_API_HO
 
 When `--model` is omitted, the client reads `OPENAI_REALTIME_MODEL` or `GEMINI_LIVE_MODEL` from its own environment. The respective defaults are `gpt-realtime-2.1` and `gemini-3.8-live`. For call control, `toggle` sends the gateway's `pulse` action and the receipt reports `pulse`.
 
+`start --provider` accepts any non-empty provider ID; custom providers must be registered by the gateway. Unknown IDs have no client model default: an explicit `--model` is passed through, otherwise model selection is left to the gateway. `--options-json '{"voice_id":"42"}'` must parse as a JSON object and is sent as `options`; consult discovery's `option_schema` and availability before starting. Python clients expose `await client.providers()` and `await client.start(provider, options={...})`.
+
+`audio-use dial --channel phone --target '+14155550123' --json` previews a sanitized native URI. Channels are `phone`, `facetime`, `facetime_audio`, `meeting` (HTTPS only), and `wechat`. Add `--launch` to open a native URL handler, then confirm the call/join button once. WeChat always returns manual steps, `automation_mode: "human_in_the_loop"`, `anti_bot_risk: true`, and `launched: false`, even with `--launch`; WeChat enforces anti-automation risk controls. Pre-bind desktop audio, start the AI with `wait_for_answer=True` / `gate_mode="auto_smart"`, and have the user manually click Voice Call / Accept with the virtual microphone selected. No WeChat UI scripts or automated clicks are generated.
+
 `--json` emits one JSON object per command and exits nonzero for errors. A write generates a request ID unless supplied. The response includes that ID, as does an HTTP, timeout, or transport error after dispatch. Replay the same ID and parameters to retrieve the gateway receipt. The client sends writes once per invocation.
 
 `watch` emits one object per SSE event with `id`, `event`, and `data`. The cursor is the last emitted transcript ID. A `gap` object has a null `id` and reports the first retained sequence in `data.first_available_seq`. The client reconnects after a disconnect using `Last-Event-ID` and skips transcripts already emitted. Press Ctrl+C to stop watching.
@@ -46,14 +52,14 @@ When `--model` is omitted, the client reads `OPENAI_REALTIME_MODEL` or `GEMINI_L
 
 Install the official SDK extra with `pip install -e ".[mcp]"` and start the gateway at `127.0.0.1:8767`. MCP forwards requests to that address and uses the same token sources as the CLI.
 
-For a stdio client, configure the executable and arguments in its MCP settings. Use the absolute path to `audio-use` if it is outside the application's PATH.
+Use `audio-use mcp-config --client codex` (or `claude`, `cursor`, `antigravity`, `generic`) to generate a ready-to-use snippet and notes. It detects `audio-use-mcp`, falling back to `audio-use mcp`; `--command` overrides the executable and `--transport` selects stdio or Streamable HTTP. See [turnkey MCP setup](MCP-SETUP.md). For a stdio client, configure the executable and arguments in its MCP settings. Use an absolute executable path if it is outside the application's PATH.
 
 ```json
 {
   "mcpServers": {
     "audio-use": {
-      "command": "audio-use",
-      "args": ["mcp", "--transport", "stdio"]
+      "command": "audio-use-mcp",
+      "args": ["--transport", "stdio"]
     }
   }
 }
@@ -62,9 +68,9 @@ For a stdio client, configure the executable and arguments in its MCP settings. 
 For a local client that supports Streamable HTTP, run the following and configure its server URL as `http://127.0.0.1:8768/mcp`.
 
 ```sh
-audio-use mcp --transport streamable-http --mcp-host 127.0.0.1 --mcp-port 8768
+audio-use-mcp --transport streamable-http --mcp-host 127.0.0.1 --mcp-port 8768
 ```
 
-The tools are `audio_devices`, `audio_doctor`, `audio_desktop_targets`, `audio_desktop_start`, `audio_desktop_stop`, `audio_start`, `audio_read`, `audio_nudge`, `audio_dtmf`, `audio_stop`, and `audio_call_control`. They return gateway data, a local diagnostic report, or a structured error. Use `audio_doctor` to check the local setup and `audio_desktop_targets` to find a process. `audio_desktop_start` creates a desktop endpoint; pass its `endpoint_id` to `audio_start` to select it for an AI session. Its `allow_system_loopback` parameter defaults to `False` and is a Windows-only opt-in to system-wide audio capture. `audio_desktop_stop` releases the desktop endpoint's audio streams.
+The 13 tools are `audio_devices`, `audio_doctor`, `audio_providers`, `audio_dial_prepare`, `audio_desktop_targets`, `audio_desktop_start`, `audio_desktop_stop`, `audio_start`, `audio_read`, `audio_nudge`, `audio_dtmf`, `audio_stop`, and `audio_call_control`. They return gateway data, local setup/dialing guidance, or a structured error. `audio_providers` is read-only discovery; `audio_start` accepts a dynamic provider string and optional `options` object. `audio_dial_prepare(channel, target, launch=False)` previews safe URIs/steps; `launch=True` opens the native URL handler, while WeChat always stays human-in-the-loop. Use `audio_doctor` to check the local setup and `audio_desktop_targets` to find a process. `audio_desktop_start` creates a desktop endpoint; pass its `endpoint_id` to `audio_start` to select it for an AI session. Its `allow_system_loopback` parameter defaults to `False` and is a Windows-only opt-in to system-wide audio capture. `audio_desktop_stop` releases the desktop endpoint's audio streams. The legacy `audio-use mcp` entry point remains supported.
 
 Use `audio_read` to check session state and transcript progress. `audio_stop` ends the AI session. To hang up the phone, use `audio_call_control` with `action: "hangup"` on an endpoint that advertises `hardware_hook`.

@@ -7,6 +7,8 @@
 
 ---
 
+v0.4.0 原生桌面抓音使用 **Windows 11 build 20348+**：在仓库根目录的虚拟环境执行 `pip install -e ".[windows]"`（原 `.[gateway,mcp,desktop,windows-capture]` 仍可用），另装 VB-CABLE。AI 播放到 **CABLE Input**，通话 App 麦克风选 **CABLE Output**；官方 WASAPI 单进程抓音已实现并通过模拟单测，仍待 Windows 真机通话验收。以下 Windows 10 步骤仅适用于网关/StickS3 路径。完整配置见 [PROJECT-STATUS.md](PROJECT-STATUS.md)，13 工具客户端配置见 [MCP-SETUP.md](MCP-SETUP.md)。
+
 ## 一、拉取仓库
 
 ```powershell
@@ -46,9 +48,10 @@ python server.py
 3. 点击 **启动 AI 通话会话** → 点击 **浏览器麦克风试聊**，直接对着电脑说话测试语音回复、插话打断、文字提词和模型切换。
 4. **Windows 防火墙放行（让局域网 StickS3 连过来）**：
    - 查本机局域网 IP：`ipconfig`（记下无线局域网适配器 WLAN 的 IPv4，如 `192.168.1.100`）。
-   - 如果 StickS3 连不上 `8765` 端口，用管理员 PowerShell 放行入站 TCP 8765：
+   - 用管理员 PowerShell 在可信局域网放行入站 TCP 8765（控制）与 UDP 8766（硬件音频）：
      ```powershell
      New-NetFirewallRule -DisplayName "Audio Use Gateway 8765" -Direction Inbound -Protocol TCP -LocalPort 8765 -Action Allow
+     New-NetFirewallRule -DisplayName "Audio Use Audio 8766" -Direction Inbound -Protocol UDP -LocalPort 8766 -Action Allow
      ```
 
 ---
