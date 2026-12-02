@@ -357,7 +357,7 @@ async def run_bridge(
     playback_limits: QueueLimits = QueueLimits(),
 ) -> None:
     audio = load_sounddevice()
-    ws_lib = websockets
+    ws_lib = sys.modules.get("websockets") or websockets
     if ws_lib is None:
         try:
             import websockets as ws_lib
