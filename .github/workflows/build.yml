@@ -33,6 +33,18 @@ jobs:
           git diff --check
           test -z "$(find gateway/logs -type f 2>/dev/null)"
 
+      - name: Install the CLI and run agent unit tests
+        run: |
+          pip install -e .
+          audio-use --help
+          python -m unittest discover -s agent/tests -v
+
+      - name: Install and verify the optional MCP tools
+        run: |
+          pip install -e '.[mcp]'
+          python -m unittest discover -s agent/tests -p 'test_mcp_server.py' -v
+          python -m py_compile agent/*.py
+
   build-firmware:
     runs-on: ubuntu-latest
     strategy:

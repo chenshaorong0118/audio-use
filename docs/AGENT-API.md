@@ -18,3 +18,51 @@ Every POST takes a JSON body with a `request_id`. Replay the same request ID and
 SSE sends retained events first and then live transcript updates. Each transcript's SSE `id` is its session-local `seq`. Use the last processed ID after a disconnect. A `gap` event gives `first_available_seq` when old history has expired. The stream sends `: keepalive` during idle periods and disconnects stalled consumers. Reconnect or read the retained events over HTTP with the same cursor.
 
 Receipts describe observable gateway actions (`accepted`, `forwarded`, `flush_sent`, `flush_completed`, `outcome_unknown`). They do not establish model understanding, handset receipt of DTMF, or handset execution of a hook. `gate_state` describes local audio gating. `remote_call_state` stays `unknown` without independent telephony evidence.
+
+## CLI
+
+Install from the repository root with `pip install -e .`, then start the gateway and run:
+
+```sh
+audio-use devices --json
+audio-use start --provider openai --prompt "Wait for my instructions." --json
+audio-use read --session SESSION_ID --after-seq 0 --json
+audio-use watch SESSION_ID --after-seq 0 --format ndjson
+audio-use nudge --session SESSION_ID --text "Ask for the order number." --request-id nudge-1 --json
+audio-use dtmf --session SESSION_ID --digits "12#" --json
+audio-use stop --session SESSION_ID --json
+audio-use call-control --endpoint ENDPOINT_ID --action hangup --json
+```
+
+Substitute the IDs returned by `start` and `devices`. The CLI uses `AGENT_API_HOST` and `AGENT_API_PORT` with defaults of `127.0.0.1:8767`. Use `--host`, `--port` and `--token` to override the corresponding environment variables. The token file fallback is read-only. Prefer the state file or `AGENT_API_TOKEN` to keep credentials out of shell history and command lines.
+
+When `--model` is omitted, the client reads `OPENAI_REALTIME_MODEL` or `GEMINI_LIVE_MODEL` from its own environment. The respective defaults are `gpt-realtime-2.1` and `gemini-3.8-live`. For call control, `toggle` sends the gateway's `pulse` action and the receipt reports `pulse`.
+
+`--json` emits one JSON object per command and exits nonzero for errors. A write generates a request ID unless supplied. The response includes that ID, as does an HTTP, timeout, or transport error after dispatch. Replay the same ID and parameters to retrieve the gateway receipt. The client sends writes once per invocation.
+
+`watch` emits one object per SSE event with `id`, `event`, and `data`. The cursor is the last emitted transcript ID. A `gap` object has a null `id` and reports the first retained sequence in `data.first_available_seq`. The client reconnects after a disconnect using `Last-Event-ID` and skips transcripts already emitted. Press Ctrl+C to stop watching.
+
+## MCP
+
+Install the official SDK extra with `pip install -e ".[mcp]"` and start the gateway at `127.0.0.1:8767`. MCP forwards requests to that address and uses the same token sources as the CLI.
+
+For a stdio client, configure the executable and arguments in its MCP settings. Use the absolute path to `audio-use` if it is outside the application's PATH.
+
+```json
+{
+  "mcpServers": {
+    "audio-use": {
+      "command": "audio-use",
+      "args": ["mcp", "--transport", "stdio"]
+    }
+  }
+}
+```
+
+For a local client that supports Streamable HTTP, run the following and configure its server URL as `http://127.0.0.1:8768/mcp`.
+
+```sh
+audio-use mcp --transport streamable-http --mcp-host 127.0.0.1 --mcp-port 8768
+```
+
+The tools are `audio_devices`, `audio_start`, `audio_read`, `audio_nudge`, `audio_dtmf`, `audio_stop`, and `audio_call_control`. They return gateway data or a structured error. Use `audio_read` to check session state and transcript progress. `audio_stop` ends the AI session. To hang up the phone, use `audio_call_control` with `action: "hangup"` on an endpoint that advertises `hardware_hook`.
