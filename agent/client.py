@@ -7,13 +7,14 @@ import json
 import os
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import cast
 from urllib.parse import quote
 from uuid import uuid4
 
 import httpx
 
 from .schemas import (
-    DesktopPreset, DiagnosticsModels, EndpointsSummary, GateMode, GatewayCallAction, GatewayDiagnostics,
+    DesktopEndpoint, DesktopPreset, DiagnosticsModels, EndpointsSummary, GateMode, GatewayCallAction, GatewayDiagnostics,
     JsonObject, ModelKeyStatus, NudgeScope, NudgeTiming, Provider, StreamEvent, Unknown,
 )
 
@@ -30,6 +31,7 @@ class AgentError(RuntimeError):
     def __init__(
         self, kind: str, detail: object, *, status_code: int | None = None,
         request_id: str | None = None, supported_scopes: list[str] | None = None,
+        code: str | None = None,
     ) -> None:
         super().__init__(str(detail))
         self.payload: JsonObject = {"type": kind, "detail": detail}
@@ -39,6 +41,8 @@ class AgentError(RuntimeError):
             self.payload["request_id"] = request_id
         if supported_scopes is not None:
             self.payload["supported_scopes"] = supported_scopes
+        if code is not None:
+            self.payload["code"] = code
 
 
 def resolve_agent_token(explicit: str | None = None) -> str:
@@ -101,6 +105,7 @@ def _check_status(response: httpx.Response, request_id: str | None = None) -> No
         "http", body.get("detail", f"Gateway returned HTTP {response.status_code}"),
         status_code=response.status_code, request_id=request_id,
         supported_scopes=body.get("supported_scopes"),
+        code=body["code"] if isinstance(body.get("code"), str) else None,
     )
 
 
@@ -217,12 +222,17 @@ class AgentClient:
     async def desktop_start(
         self, *, pid: int | None = None, target: str | None = None, preset: DesktopPreset | None = None,
         playback_device: str | int | None = None, request_id: str | None = None,
-    ) -> JsonObject:
+        allow_system_loopback: bool = False,
+    ) -> DesktopEndpoint:
+        if type(allow_system_loopback) is not bool:
+            raise AgentError("configuration", "allow_system_loopback must be a boolean")
         fields = {"pid": pid, "target": target, "preset": preset, "playback_device": playback_device}
-        return await self._request(
-            "POST", "/v1/desktop/endpoints",
-            body={key: value for key, value in fields.items() if value is not None}, request_id=request_id,
-        )
+        body = {key: value for key, value in fields.items() if value is not None}
+        if allow_system_loopback:
+            body["allow_system_loopback"] = True
+        return cast(DesktopEndpoint, await self._request(
+            "POST", "/v1/desktop/endpoints", body=body, request_id=request_id,
+        ))
 
     async def desktop_stop(self, endpoint_id: str, *, request_id: str | None = None) -> JsonObject:
         path = _resource_path("desktop/endpoints", endpoint_id)

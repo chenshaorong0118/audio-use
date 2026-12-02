@@ -9,8 +9,15 @@ NudgeScope = Literal["next_turn", "session"]
 CallAction = Literal["answer", "hangup", "mute", "toggle"]
 GatewayCallAction = Literal["answer", "hangup", "center", "drop", "pulse", "mute", "toggle"]
 DesktopPreset = Literal["wechat", "phone", "meeting"]
+DesktopCaptureMode = Literal["process", "system_loopback"]
 
 JsonObject = dict[str, Any]
+
+
+class DesktopEndpoint(TypedDict):
+    endpoint_id: str
+    request_id: str
+    capture_mode: DesktopCaptureMode
 
 
 class StreamEvent(TypedDict):

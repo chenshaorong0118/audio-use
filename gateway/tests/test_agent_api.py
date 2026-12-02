@@ -18,8 +18,10 @@ import agent_api
 import server
 from endpoints.macos_capture import MacOSCaptureEndpoint, list_targets
 from endpoints.native_desktop import DesktopTarget
+from endpoints.windows_capture import WindowsCaptureEndpoint
 from events import TranscriptUpdate
 from gateway.tests.test_macos_capture import FakeBackend, wait_until
+from gateway.tests.test_windows_capture import FakeWindowsBackend, RESTARTED, REUSED, WECHAT
 
 
 TOKEN = "agent-test-token"
@@ -97,7 +99,7 @@ class AgentApiTests(unittest.IsolatedAsyncioTestCase):
         start = {"request_id": "create-desktop", "pid": 1, "playback_device": 0}
         with patch.object(agent_api, "list_targets", partial(list_targets, backend=backend)), patch.object(
             server, "MacOSCaptureEndpoint", partial(MacOSCaptureEndpoint, backend=backend),
-        ):
+        ), patch.object(agent_api, "windows_capture_platform", return_value=False):
             self.assertEqual((await asgi_request(self.app, targets_path, token=None))[0], 401)
             self.assertEqual((await asgi_request(self.app, start_path, body=start, token=None))[0], 401)
             code, result = await asgi_request(self.app, targets_path)
@@ -135,6 +137,101 @@ class AgentApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(backend.captures[0].stopped)
             backend.playback.stop.assert_called_once()
             self.assertNotIn(endpoint_id, self.hub.audio_endpoints)
+
+    async def test_windows_desktop_consent_is_strict_idempotent_and_reported(self):
+        backend = FakeWindowsBackend()
+        backend.activate_process.side_effect = OSError("Activation failed")
+        self.addAsyncCleanup(self.hub.stop_native_endpoints)
+        path = "/v1/desktop/endpoints"
+        body = {"request_id": "windows-desktop", "pid": WECHAT.pid}
+        with patch.object(agent_api, "windows_capture_platform", return_value=True), patch.object(
+            agent_api, "create_windows_endpoint", partial(WindowsCaptureEndpoint, backend=backend),
+        ):
+            for invalid in ("true", "false", None, 1, 0, [], {}):
+                with self.subTest(invalid=invalid):
+                    status, _ = await asgi_request(self.app, path, body={**body, "allow_system_loopback": invalid})
+                    self.assertEqual(status, 422)
+            backend.activate_process.assert_not_called()
+            status, error = await asgi_request(self.app, path, body=body)
+            self.assertEqual(status, 503)
+            self.assertEqual(error["code"], "process_capture_unavailable")
+            backend.activate_system.assert_not_called()
+            status, _ = await asgi_request(self.app, path, body={**body, "allow_system_loopback": True})
+            self.assertEqual(status, 409)
+            status, error = await asgi_request(
+                self.app, path, body={**body, "request_id": "false", "allow_system_loopback": False},
+            )
+            self.assertEqual((status, error["code"]), (503, "process_capture_unavailable"))
+            backend.activate_system.assert_not_called()
+            status, endpoint = await asgi_request(
+                self.app, path, body={**body, "request_id": "opted-in", "allow_system_loopback": True},
+            )
+            self.assertEqual((status, endpoint["capture_mode"]), (201, "system_loopback"))
+            self.assertFalse(endpoint["capabilities"]["process_isolated"])
+            _, devices = await asgi_request(self.app, "/v1/endpoints")
+            self.assertEqual(devices["endpoints"][0]["capture_mode"], "system_loopback")
+            backend.activate_system.assert_called_once()
+
+    async def test_windows_reconnect_keeps_session_and_transcript_cursor(self):
+        backend = FakeWindowsBackend()
+        self.addAsyncCleanup(self.hub.stop_native_endpoints)
+
+        def create_endpoint(*args, **kwargs):
+            endpoint = WindowsCaptureEndpoint(*args, **kwargs, backend=backend)
+            endpoint.POLL_SECONDS = 0.015
+            return endpoint
+
+        with patch.object(agent_api, "windows_capture_platform", return_value=True), patch.object(
+            agent_api, "create_windows_endpoint", create_endpoint,
+        ):
+            code, created = await asgi_request(self.app, "/v1/desktop/endpoints", body={
+                "pid": WECHAT.pid, "request_id": "windows-process",
+            })
+        self.assertEqual((code, created["capture_mode"]), (201, "process"))
+        endpoint = self.hub.audio_endpoints[created["endpoint_id"]]
+        gate = asyncio.Event()
+        gate.set()
+        provider = Provider(gate)
+        provider.send_audio_16k = AsyncMock()
+        async with self.app.router.lifespan_context(self.app):
+            with patch.object(server, "GeminiLiveProvider", return_value=provider) as factory:
+                code, started = await asgi_request(self.app, "/v1/sessions", body={
+                    "request_id": "windows-bind", "provider": "gemini", "endpoint_id": endpoint.endpoint_id,
+                    "model": "fake", "wait_for_answer": False,
+                })
+                self.assertEqual(code, 202)
+                session_id = started["session_id"]
+                await wait_until(lambda: self.hub.registry.get(session_id).state == "ready")
+                callbacks = factory.call_args.args[2]
+                await callbacks.on_transcript_metadata(TranscriptUpdate("caller", "before", final=True))
+                path = f"/v1/sessions/{session_id}"
+                _, before = await asgi_request(self.app, path)
+                original = backend.captures[0]
+                original.emit(0.5)
+                await wait_until(lambda: provider.send_audio_16k.await_count == 1)
+
+                backend.targets = [REUSED]
+                await wait_until(lambda: endpoint.snapshot().get("capture_error") is not None)
+                _, devices = await asgi_request(self.app, "/v1/endpoints")
+                failed = devices["endpoints"][0]
+                self.assertEqual(failed["capture_error"]["code"], "process_capture_unavailable")
+                self.assertEqual(failed["capture_mode"], "process")
+                backend.activate_process.assert_called_once()
+                backend.targets = [REUSED, RESTARTED]
+                await wait_until(lambda: endpoint.target == RESTARTED)
+                original.emit(0.25)
+                backend.captures[-1].emit(0.5)
+                await wait_until(lambda: provider.send_audio_16k.await_count == 2)
+                self.assertTrue(original.stopped)
+                self.assertIs(self.hub.provider, provider)
+                self.assertEqual(self.hub.registry.active.session_id, session_id)
+                backend.activate_system.assert_not_called()
+                await callbacks.on_transcript_metadata(TranscriptUpdate("assistant", "after", final=True))
+                _, after = await asgi_request(self.app, f"{path}?after_seq={before['next_cursor']}")
+                self.assertEqual([event["text"] for event in after["events"]], ["after"])
+                self.assertGreater(after["next_cursor"], before["next_cursor"])
+                code, _ = await asgi_request(self.app, f"{path}/stop", body={"request_id": "windows-stop"})
+                self.assertEqual(code, 200)
 
     async def test_native_binding_routes_pcm_and_preserves_session_and_cursor_on_restart(self):
         backend = FakeBackend()

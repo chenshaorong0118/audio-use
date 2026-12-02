@@ -22,10 +22,14 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from audio_dsp import pcm16_rms
 from command_queue import IdempotencyConflictError
 from endpoints import AudioEndpoint
-from endpoints.macos_capture import list_targets
-from endpoints.native_desktop import DESKTOP_PRESETS, AmbiguousTarget, CaptureUnavailable, TargetNotFound
+from endpoints.native_desktop import (
+    DESKTOP_PRESETS, AmbiguousTarget, CaptureUnavailable, TargetNotFound, create_windows_endpoint,
+    platform_targets as list_targets, windows_capture_platform,
+)
+from endpoints.windows_capture import ProcessCaptureUnavailable
 from events import CommandKind, CommandReceipt, SessionEvent
 from protocol import validate_command
 from providers import SessionConfig
@@ -226,6 +230,10 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
     async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
         return JSONResponse({"detail": "Invalid request parameters"}, status_code=422)
 
+    @app.exception_handler(ProcessCaptureUnavailable)
+    async def process_capture_error(request: Request, exc: ProcessCaptureUnavailable) -> JSONResponse:
+        return JSONResponse({"code": exc.code, "detail": str(exc)}, status_code=503)
+
     def session_snapshot(session_id: str) -> SessionSnapshot:
         try:
             return hub.registry.get(session_id)
@@ -257,6 +265,8 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
             raise HTTPException(404, str(exc)) from None
         except AmbiguousTarget as exc:
             raise HTTPException(409, str(exc)) from None
+        except ProcessCaptureUnavailable:
+            raise
         except CaptureUnavailable as exc:
             raise HTTPException(503, str(exc)) from None
         except HTTPException:
@@ -293,7 +303,7 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
     @app.post("/v1/desktop/endpoints", status_code=201)
     async def desktop_start(body: dict[str, Any]) -> dict[str, Any]:
         selectors = body.keys() & {"pid", "target", "preset"}
-        request_id = _request_id(body, {"pid", "target", "preset", "playback_device"})
+        request_id = _request_id(body, {"pid", "target", "preset", "playback_device", "allow_system_loopback"})
         if len(selectors) != 1:
             raise HTTPException(422, "Specify exactly one of pid, target, or preset")
         selector = next(iter(selectors))
@@ -312,13 +322,29 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
             (type(playback) is int and playback >= 0) or (isinstance(playback, str) and playback.strip())
         ):
             raise HTTPException(422, "Expected a playback device name or nonnegative index")
+        allow_system_loopback = body.get("allow_system_loopback", False)
+        if type(allow_system_loopback) is not bool:
+            raise HTTPException(422, "allow_system_loopback must be a JSON boolean")
 
         async def start() -> dict[str, Any]:
-            endpoint = await hub.start_native_endpoint(target, playback=playback)
+            if windows_capture_platform():
+                async def on_pcm(pcm: bytes) -> None:
+                    if hub.active_native_endpoint is endpoint:
+                        hub.telemetry.on_uplink_frame(endpoint.endpoint_id, pcm, pcm16_rms(pcm))
+                        await hub.forward_uplink(pcm)
+
+                endpoint = create_windows_endpoint(
+                    target, on_pcm=on_pcm, playback=playback, allow_system_loopback=allow_system_loopback,
+                )
+                await hub.register_native_endpoint(endpoint)
+            else:
+                if allow_system_loopback:
+                    raise HTTPException(422, "allow_system_loopback is only available on Windows")
+                endpoint = await hub.start_native_endpoint(target, playback=playback)
             return {**endpoint.snapshot(), "endpoint_id": endpoint.endpoint_id, "request_id": request_id,
                     "capabilities": asdict(endpoint.capabilities)}
 
-        return await desktop_request(request_id, ("start", selector, target, playback), start)
+        return await desktop_request(request_id, ("start", selector, target, playback, allow_system_loopback), start)
 
     @app.post("/v1/desktop/endpoints/{endpoint_id}/stop")
     async def desktop_stop(endpoint_id: str, body: dict[str, Any]) -> dict[str, Any]:

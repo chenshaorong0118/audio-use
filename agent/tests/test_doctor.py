@@ -114,6 +114,29 @@ class DoctorTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(action["kind"] == "human_required" and "Select" in action["message"]
                             for action in report["next_actions"]))
 
+    async def test_windows_native_capture_dependency_and_minimum_build(self):
+        self.fake_http()
+        for version, installed, expected in (
+            ("10.0.20347", False, "unsupported"),
+            ("10.0.20348", False, "missing"),
+            ("10.0.26200", True, "installed"),
+        ):
+            with self.subTest(version=version):
+                self.use_platform("Windows", "11", version)
+                with patch.object(doctor, "_windows_devices", return_value="unknown"), patch.object(
+                    doctor, "_has_module", side_effect=lambda name: name != "comtypes" or installed,
+                ) as dependency:
+                    report = await doctor.diagnose()
+                self.assertEqual(report["desktop"]["native_capture_dependency"], {
+                    "name": "comtypes", "status": expected,
+                })
+                actions = report["next_actions"]
+                self.assertEqual(any("20348" in action["message"] for action in actions), expected == "unsupported")
+                self.assertEqual(any("windows-capture" in action.get("command", "") for action in actions),
+                                 expected == "missing")
+                if expected != "unsupported":
+                    dependency.assert_any_call("comtypes")
+
     async def test_install_commands_and_human_steps_are_separate(self):
         self.use_platform("Darwin", "23.2.0", "14.2")
         self.fake_http()

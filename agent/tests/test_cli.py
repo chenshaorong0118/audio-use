@@ -39,6 +39,17 @@ class CLITests(unittest.TestCase):
         for argv in ([], ["--pid", "9", "--preset", "phone"]):
             self.assertEqual(self.invoke("desktop-start", *argv, "--json")[0], 2)
 
+    def test_windows_system_loopback_flag_is_explicit(self):
+        with patch("agent.cli.AgentClient") as client:
+            start = client.return_value.desktop_start = AsyncMock(return_value={"capture_mode": "system_loopback"})
+            code, output, stderr = self.invoke(
+                "desktop-start", "--pid", "9", "--allow-system-loopback", "--json",
+            )
+            self.assertEqual((code, stderr, json.loads(output)), (0, "", {"capture_mode": "system_loopback"}))
+            self.assertIs(start.await_args.kwargs["allow_system_loopback"], True)
+            self.invoke("desktop-start", "--pid", "9", "--json")
+            self.assertNotIn("allow_system_loopback", start.await_args.kwargs)
+
     def test_commands_forward_options_and_print_one_json_line(self):
         cases = [
             (["devices"], "devices", {}),

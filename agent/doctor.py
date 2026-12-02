@@ -193,8 +193,9 @@ def _capture_dependency(system: str, supported: bool | Unknown) -> NativeCapture
             "installed" if _has_module("catap") else "missing"
         )}
     if system == "Windows":
-        return {"name": "WASAPI Application Loopback", "status": (
-            "built_in" if supported is True else "unsupported" if supported is False else "unknown"
+        return {"name": "comtypes", "status": (
+            "unsupported" if supported is False else "unknown" if supported == "unknown" else
+            "installed" if _has_module("comtypes") else "missing"
         )}
     return {"name": "unknown", "status": "unsupported" if supported is False else "unknown"}
 
@@ -326,8 +327,13 @@ def _next_actions(
             else:
                 human("Install BlackHole, or set up Homebrew and rerun doctor.")
         human("If macOS requests audio capture or microphone access, grant it in System Settings.")
-    elif system == "Windows" and devices != "unknown" and not has_route:
-        human("Install or enable both VB-CABLE endpoints, approve the administrator prompt, and reboot if requested.")
+    elif system == "Windows":
+        if desktop["native_capture_dependency"]["status"] == "missing":
+            run("Install comtypes for Windows process capture.", 'pip install -e ".[windows-capture]"')
+        elif os_status["native_process_capture_supported"] is False:
+            human("Windows Application Loopback requires Windows build 20348 or newer.")
+        if devices != "unknown" and not has_route:
+            human("Install or enable both VB-CABLE endpoints, approve the administrator prompt, and reboot if requested.")
     if has_route:
         human("Select the virtual microphone once in the call app. " + desktop["routing_hint"])
     return actions

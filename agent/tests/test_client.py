@@ -108,6 +108,29 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                                          "request_id": "bind"}),
         ])
 
+    async def test_desktop_consent_and_structured_capture_error(self):
+        bodies = []
+
+        def respond(request):
+            bodies.append(json.loads(request.content))
+            if bodies[-1].get("allow_system_loopback") is True:
+                return httpx.Response(201, json={"capture_mode": "system_loopback"})
+            return httpx.Response(503, json={"code": "process_capture_unavailable", "detail": "Unavailable"})
+
+        with self.transport(respond):
+            client = AgentClient(token="test")
+            with self.assertRaises(AgentError) as rejected:
+                await client.desktop_start(pid=9, allow_system_loopback="true")
+            self.assertEqual(rejected.exception.payload["type"], "configuration")
+            self.assertEqual(bodies, [])
+            with self.assertRaises(AgentError) as unavailable:
+                await client.desktop_start(pid=9)
+            self.assertEqual(unavailable.exception.payload["code"], "process_capture_unavailable")
+            self.assertNotIn("allow_system_loopback", bodies[-1])
+            endpoint = await client.desktop_start(pid=9, allow_system_loopback=True)
+            self.assertIs(bodies[-1]["allow_system_loopback"], True)
+            self.assertEqual(endpoint["capture_mode"], "system_loopback")
+
     async def test_loopback_precedence_no_proxy_redirects_or_token_in_url(self):
         requests = []
 

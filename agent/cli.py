@@ -40,6 +40,10 @@ def _parser() -> argparse.ArgumentParser:
     target.add_argument("--target")
     target.add_argument("--preset", choices=get_args(DesktopPreset))
     desktop_start.add_argument("--playback-device", help="Name of the output device (for example, BlackHole 2ch).")
+    desktop_start.add_argument(
+        "--allow-system-loopback", action="store_true", default=argparse.SUPPRESS,
+        help="Authorize Windows to capture all audio on the default output if process capture cannot start.",
+    )
     desktop_start.add_argument("--request-id")
 
     desktop_stop = commands.add_parser("desktop-stop", parents=[connection], help="Release desktop audio streams.")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -24,7 +25,7 @@ else:
     from desktop_audio_bridge import AudioQueue, BLOCK_BYTES, BLOCK_SECONDS, QueueLimits, SAMPLE_RATE
 
 logger = logging.getLogger(__name__)
-_LIMITS = QueueLimits()
+QUEUE_LIMITS = QueueLimits()
 _PRESETS = {
     "wechat": ("wechat", "weixin", "com.tencent.xinwechat"),
     "phone": ("phone", "facetime", "avconferenced", "telephonyutilities",
@@ -32,7 +33,8 @@ _PRESETS = {
               "com.apple.telephonyutilities"),
     "meeting": ("zoom", "zoom.us", "us.zoom.xos", "teams", "microsoft teams",
                 "com.microsoft.teams", "com.microsoft.teams2", "tencent meeting",
-                "voov meeting", "wemeet", "com.tencent.wemeet", "webex", "com.cisco.webexmeetingsapp"),
+                "voov meeting", "wemeet", "com.tencent.wemeet", "webex", "com.cisco.webexmeetingsapp",
+                "ms-teams", "voovmeeting", "wemeetapp", "ciscowebexstart"),
 }
 DESKTOP_PRESETS = tuple(_PRESETS)
 
@@ -66,7 +68,10 @@ class DesktopTarget:
         return (self.bundle_id or self.name).casefold()
 
 
-CaptureCallback = Callable[[np.ndarray, float], None]
+class CaptureCallback(Protocol):
+    def __call__(self, samples: np.ndarray, rate: float, captured_at: float | None = None, /) -> None: ...
+
+
 PlaybackCallback = Callable[[np.ndarray], None]
 
 
@@ -122,23 +127,43 @@ def resolve_target(backend: DesktopBackend, selector: DesktopTarget | str | int)
     return candidates[0]
 
 
+def windows_capture_platform() -> bool:
+    return sys.platform == "win32"
+
+
+def platform_targets(preset: str | None = None) -> list[DesktopTarget]:
+    if windows_capture_platform():
+        from .windows_capture import list_targets as enumerate_targets
+    else:
+        from .macos_capture import list_targets as enumerate_targets
+    return enumerate_targets(preset)
+
+
+def create_windows_endpoint(
+    target: DesktopTarget | str | int, *, on_pcm: Callable[[bytes], Awaitable[None]],
+    playback: str | int | None = None, allow_system_loopback: bool = False,
+) -> NativeDesktopEndpoint:
+    from .windows_capture import WindowsCaptureEndpoint
+
+    return WindowsCaptureEndpoint(
+        target, on_pcm=on_pcm, playback=playback, allow_system_loopback=allow_system_loopback,
+    )
+
+
 class NativeDesktopEndpoint:
     """Own one process capture stream and an optional independent playback stream."""
 
     POLL_SECONDS = 0.5
     WAKE_GAP_SECONDS = 3.0
     SILENCE_FRAMES = 150
+    SILENCE_MESSAGE = "Capture is all zero. On macOS, check system audio capture permission."
 
     def __init__(
         self, target: DesktopTarget | str | int, *,
         on_pcm: Callable[[bytes], Awaitable[None]], playback: str | int | None, backend: DesktopBackend,
     ) -> None:
         self.endpoint_id = f"native-{uuid4().hex}"
-        self.capabilities = EndpointCapabilities(
-            process_isolated=True, capture=True, playback=playback is not None,
-            full_duplex=playback is not None, dtmf_inband=playback is not None,
-            flush_ack=playback is not None,
-        )
+        self.capture_mode = "process"
         self._selector = target
         self.target: DesktopTarget | None = None
         self._on_pcm = on_pcm
@@ -164,9 +189,17 @@ class NativeDesktopEndpoint:
         self.capture_failed = False
         self.silence_warning = False
 
+    @property
+    def capabilities(self) -> EndpointCapabilities:
+        playback = self._playback_device is not None
+        return EndpointCapabilities(
+            process_isolated=self.capture_mode == "process", capture=True, playback=playback,
+            full_duplex=playback, hardware_hook=False, dtmf_inband=playback, flush_ack=playback,
+        )
+
     def snapshot(self) -> dict:
         return {
-            "id": self.endpoint_id, "kind": "desktop", "board": "desktop", "capture_mode": "process",
+            "id": self.endpoint_id, "kind": "desktop", "board": "desktop", "capture_mode": self.capture_mode,
             "connected": self._running, "target": self.target.snapshot() if self.target else None,
             "capture_failed": self.capture_failed, "silence_warning": self.silence_warning,
         }
@@ -175,7 +208,7 @@ class NativeDesktopEndpoint:
         async with self._lifecycle:
             if self._running:
                 return
-            self.target = await asyncio.to_thread(resolve_target, self._backend, self._selector)
+            self.target = await asyncio.to_thread(self._resolve_capture_target)
             self._running = True
             try:
                 if self._playback_device is not None:
@@ -193,15 +226,22 @@ class NativeDesktopEndpoint:
             self._reader = asyncio.create_task(self._read_capture())
             self._monitor = asyncio.create_task(self._watch_capture())
 
-    async def _open_capture(self, target: DesktopTarget) -> None:
+    def _resolve_capture_target(self) -> DesktopTarget | None:
+        return resolve_target(self._backend, self._selector)
+
+    async def _open_capture(self, target: DesktopTarget | None) -> None:
+        assert target is not None
+        await self._start_capture_stream(lambda on_buffer: self._backend.open_capture(target, on_buffer))
+        self.target = target
+
+    async def _start_capture_stream(self, open_capture: Callable[[CaptureCallback], CaptureStream]) -> None:
         loop = asyncio.get_running_loop()
         generation = self._generation
 
-        def on_buffer(samples: np.ndarray, rate: float) -> None:
-            self._copy_capture(samples, rate, generation, loop)
+        def on_buffer(samples: np.ndarray, rate: float, captured_at: float | None = None) -> None:
+            self._copy_capture(samples, rate, generation, loop, captured_at)
 
-        self._capture_stream = await self._open_stream(lambda: self._backend.open_capture(target, on_buffer))
-        self.target = target
+        self._capture_stream = await self._open_stream(lambda: open_capture(on_buffer))
         self.capture_failed = False
 
     @staticmethod
@@ -225,20 +265,22 @@ class NativeDesktopEndpoint:
                 await asyncio.to_thread(result.stop)
             raise
 
-    def _copy_capture(self, samples: np.ndarray, rate: float, generation: int, loop) -> None:
+    def _copy_capture(
+        self, samples: np.ndarray, rate: float, generation: int, loop, captured_at: float | None = None,
+    ) -> None:
         if not self._capture_lock.acquire(blocking=False):
             return
         try:
             if not self._running or generation != self._generation or not len(samples):
                 return
-            if not math.isfinite(rate) or rate * _LIMITS.queued_ms < 1000:
+            if not math.isfinite(rate) or rate * QUEUE_LIMITS.queued_ms < 1000:
                 return
             if self._capture is None or self._capture.sample_rate != rate:
                 self._capture = AudioQueue(rate)
-            # Core Audio owns the source memory. Copy at most one queue's worth.
+            # Native audio can own the source memory. Copy at most one queue's worth.
             limit = self._capture.max_frames
             self._capture.dropped_frames += max(0, len(samples) - limit)
-            self._capture.push(samples[-limit:].copy(), time.monotonic())
+            self._capture.push(samples[-limit:].copy(), time.monotonic() if captured_at is None else captured_at)
             if not self._notified:
                 self._notified = True
                 loop.call_soon_threadsafe(self._capture_event.set)
@@ -263,7 +305,7 @@ class NativeDesktopEndpoint:
                     continue
                 source = (queue, generation, queue.dropped_frames)
             samples, captured_at = block
-            if source != previous or captured_at - pending_at > _LIMITS.age_ms / 1000:
+            if source != previous or captured_at - pending_at > QUEUE_LIMITS.age_ms / 1000:
                 pending.clear()
                 resampler = StreamingResampler(queue.sample_rate, SAMPLE_RATE)
                 zero_run = 0
@@ -275,7 +317,7 @@ class NativeDesktopEndpoint:
             pcm = np.rint(np.clip(samples * 32768.0, -32768, 32767)).astype("<i2").tobytes()
             pending.extend(resampler.process(pcm))
             while len(pending) >= BLOCK_BYTES:
-                if generation != self._generation or time.monotonic() - pending_at > _LIMITS.age_ms / 1000:
+                if generation != self._generation or time.monotonic() - pending_at > QUEUE_LIMITS.age_ms / 1000:
                     pending.clear()
                     break
                 frame = bytes(pending[:BLOCK_BYTES])
@@ -284,7 +326,7 @@ class NativeDesktopEndpoint:
                 zero_run = zero_run + 1 if not any(frame) else 0
                 warning = zero_run >= self.SILENCE_FRAMES
                 if warning and not self.silence_warning:
-                    logger.warning("Capture is all zero. On macOS, check system audio capture permission.")
+                    logger.warning(self.SILENCE_MESSAGE)
                 self.silence_warning = warning
                 try:
                     await self._on_pcm(frame)
@@ -348,7 +390,7 @@ class NativeDesktopEndpoint:
             return False
         if epoch > self._epoch:
             self._reset_playback(epoch)
-        limit = int(SAMPLE_RATE * _LIMITS.queued_ms / 1000) * 2
+        limit = int(SAMPLE_RATE * QUEUE_LIMITS.queued_ms / 1000) * 2
         pcm = pcm16[:len(pcm16) & ~1]
         if not pcm:
             return False

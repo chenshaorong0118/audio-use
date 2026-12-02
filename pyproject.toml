@@ -21,6 +21,7 @@ gateway = [
 ]
 desktop = ["sounddevice>=0.4.6", "numpy>=1.26.0", "websockets>=14.0"]
 macos-capture = ["catap==0.6.1; sys_platform == 'darwin' and python_version >= '3.11'"]
+windows-capture = ["comtypes>=1.4.0; sys_platform == 'win32'"]
 
 [project.scripts]
 audio-use = "agent.cli:main"
