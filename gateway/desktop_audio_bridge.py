@@ -9,8 +9,6 @@ Usage:
   python desktop_audio_bridge.py --in "CABLE Output" --out "CABLE-B Input" --url ws://127.0.0.1:8765/ws/device
 """
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 from collections import deque
