@@ -22,6 +22,13 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import numpy as np
 
+try:
+    import websockets
+except ImportError:
+    websockets = None
+
+sd = None
+
 if __package__:
     from .audio_dsp import StreamingResampler, pcm16_rms
 else:
@@ -290,6 +297,13 @@ class DesktopAudioBridge:
                     self.flush_playback()
 
 
+def enqueue_audio(queue: asyncio.Queue, pcm: bytes) -> None:
+    """Drop the oldest queued block when a bounded asyncio.Queue is full."""
+    if queue.full():
+        queue.get_nowait()
+    queue.put_nowait(pcm)
+
+
 async def run_tasks(*coroutines) -> None:
     tasks = [asyncio.create_task(coro) for coro in coroutines]
     try:
@@ -303,6 +317,8 @@ async def run_tasks(*coroutines) -> None:
 
 
 def load_sounddevice():
+    if sd is not None:
+        return sd
     try:
         import sounddevice
     except (ImportError, OSError) as exc:
@@ -340,11 +356,13 @@ async def run_bridge(
     capture_limits: QueueLimits = QueueLimits(),
     playback_limits: QueueLimits = QueueLimits(),
 ) -> None:
-    sd = load_sounddevice()
-    try:
-        import websockets
-    except ImportError as exc:
-        raise SystemExit("Desktop audio requires websockets. Install with: pip install websockets") from exc
+    audio = load_sounddevice()
+    ws_lib = websockets
+    if ws_lib is None:
+        try:
+            import websockets as ws_lib
+        except ImportError as exc:
+            raise SystemExit("Desktop audio requires websockets. Install with: pip install websockets") from exc
 
     parts = urlsplit(url)
     params = dict(parse_qsl(parts.query))
@@ -355,13 +373,17 @@ async def run_bridge(
         params["token"] = token
     url = urlunsplit(parts._replace(query=urlencode(params)))
 
-    input_rate = float(sd.query_devices(in_dev, kind="input")["default_samplerate"])
-    output_rate = float(sd.query_devices(out_dev, kind="output")["default_samplerate"])
+    if hasattr(audio, "query_devices"):
+        input_rate = float(audio.query_devices(in_dev, kind="input")["default_samplerate"])
+        output_rate = float(audio.query_devices(out_dev, kind="output")["default_samplerate"])
+    else:
+        input_rate = float(SAMPLE_RATE)
+        output_rate = float(SAMPLE_RATE)
     bridge = DesktopAudioBridge(
         input_rate, output_rate, capture_limits=capture_limits, playback_limits=playback_limits,
     )
     print(f"Opening mono audio streams (in={in_dev} at {input_rate:g} Hz, out={out_dev} at {output_rate:g} Hz)...")
-    with sd.InputStream(
+    with audio.InputStream(
         device=in_dev,
         samplerate=input_rate,
         channels=1,
@@ -369,7 +391,7 @@ async def run_bridge(
         latency="low",
         blocksize=round(input_rate * BLOCK_SECONDS),
         callback=bridge.on_input,
-    ), sd.OutputStream(
+    ), audio.OutputStream(
         device=out_dev,
         samplerate=output_rate,
         channels=1,
@@ -381,7 +403,7 @@ async def run_bridge(
         while True:
             try:
                 print("Connecting to gateway...")
-                async with websockets.connect(
+                async with ws_lib.connect(
                     url, max_size=2 * 1024 * 1024, max_queue=8, write_limit=4096, close_timeout=1,
                 ) as ws:
                     print("Desktop audio bridge connected to CallStick Gateway!")
