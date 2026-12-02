@@ -65,4 +65,6 @@ For a local client that supports Streamable HTTP, run the following and configur
 audio-use mcp --transport streamable-http --mcp-host 127.0.0.1 --mcp-port 8768
 ```
 
-The tools are `audio_devices`, `audio_start`, `audio_read`, `audio_nudge`, `audio_dtmf`, `audio_stop`, and `audio_call_control`. They return gateway data or a structured error. Use `audio_read` to check session state and transcript progress. `audio_stop` ends the AI session. To hang up the phone, use `audio_call_control` with `action: "hangup"` on an endpoint that advertises `hardware_hook`.
+The tools are `audio_devices`, `audio_doctor`, `audio_desktop_targets`, `audio_desktop_start`, `audio_desktop_stop`, `audio_start`, `audio_read`, `audio_nudge`, `audio_dtmf`, `audio_stop`, and `audio_call_control`. They return gateway data, a local diagnostic report, or a structured error. Use `audio_doctor` to check the local setup and `audio_desktop_targets` to find a process. `audio_desktop_start` creates a desktop endpoint; pass its `endpoint_id` to `audio_start` to select it for an AI session. Its `allow_system_loopback` parameter defaults to `False` and is a Windows-only opt-in to system-wide audio capture. `audio_desktop_stop` releases the desktop endpoint's audio streams.
+
+Use `audio_read` to check session state and transcript progress. `audio_stop` ends the AI session. To hang up the phone, use `audio_call_control` with `action: "hangup"` on an endpoint that advertises `hardware_hook`.

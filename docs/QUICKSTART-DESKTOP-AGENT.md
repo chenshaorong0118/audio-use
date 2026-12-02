@@ -1,7 +1,7 @@
-# 桌面全自动接打电话实测指南（Computer Use + Audio Use）
+# 桌面通话实测指南（手动拨号 + Audio Use）
 
 本指南面向已经跑通或准备实测 **macOS / Windows 11 桌面微信语音、腾讯会议、Zoom** 的场景：
-- **Computer Use（Codex / Claude / Cursor 原生桌面操作）** 负责点击“拨号 / 接听 / 挂断”；
+- **用户** 在有反自动化风控的桌面 App（尤其微信）中手动点击“拨号 / 接听 / 挂断”，不要自动化点击微信 UI；
 - **Audio Use（本地常驻 `gateway` + `audio-use` CLI / MCP）** 负责单进程隔离抓音、低延迟虚拟麦注入、实时字幕流与通话中途 **Whisper Nudge** 即时打断改口。
 
 > **隐私与安全原则**
@@ -59,14 +59,22 @@ audio-use doctor --json
 ```
 
 重点看输出里的 `next_actions`：
-- `kind: "agent_executable"`：可直接由你或 Coding Agent 执行的安装命令（如 `brew install --cask blackhole-2ch`）；
+- `kind: "agent_executable"`：可直接由你或 Coding Agent 执行的安装命令；未检测到音频路由时，doctor 仍可能建议 BlackHole，微信 4.x / Phone 请优先安装下述 AudioUse 驱动；
 - `kind: "human_required"`：必须你手动点一次的步骤（虚拟声卡安装弹窗、macOS 系统音频捕获 TCC 授权、在微信/会议软件里选一次虚拟麦克风）。
+
+安装后，`desktop.virtual_devices` 应列出 `driver: "audiouse"` 的两台设备：Mic 的 `direction: "input"` 与 Sink 的 `direction: "output"`；两者齐全时，`desktop.routing_hint` 会提示 Sink → Mic 路由。体检不验证 App 内实际选麦结果。
 
 ### 第 4 步：安装虚拟麦克风（仅需一次，用于把 AI 声音送进通话软件）
 
-- **macOS**：安装 **BlackHole 2ch**（`brew install --cask blackhole-2ch`）。
-  - 得益于原生 `catap` 单进程抓音，**不再需要手工配置 Multi-Output Device**，你本机扬声器/耳机可照常监听；
-  - 只需在微信 / 腾讯会议的音频设置里把 **麦克风** 选为 **`BlackHole 2ch`**。
+- **macOS（已验证零硬件、零回声方案）**：使用仓库内 [AudioUse 虚拟声卡](../drivers/macos-virtual-mic/)（需 Xcode command line tools），从仓库根目录执行：
+  ```bash
+  cd drivers/macos-virtual-mic && ./build.sh && sudo ./install.sh
+  ```
+  - 构建 universal **arm64+x86_64 CoreAudio HAL** 插件 `AudioUseVirtualAudio.driver`，通过无锁环形缓冲连接两台独立设备：**AudioUse Virtual Mic**（仅输入，1ch / 48 kHz，Transport: USB）与 **AudioUse Virtual Sink**（仅输出，2ch / 48 kHz，Transport: USB）。
+  - 安装会通过兼容 SIP 的 `sudo killall coreaudiod` 重启音频服务；先结束通话，安装后重新打开通话 App，并在终端回到仓库根目录。
+  - 微信 4.x 与 macOS 接力 Phone 会从麦克风列表过滤 BlackHole 2ch（Transport: Virtual）等虚拟/双向设备及 Aggregate Device（Transport: Unknown），静默回退内建麦克风而产生回声。**AudioUse Virtual Mic** 可通过这些原生 App 的选麦过滤。
+  - App 内麦克风选 **AudioUse Virtual Mic**，AI 播放选 **AudioUse Virtual Sink**；对方声音由 `catap` 单进程抓取，App 扬声器保持正常输出，不改 Mac 默认扬声器/麦克风，也无需 Multi-Output。只将 AI 声音送入 Sink，即可消除声学回声路径；驱动本身不做声学回声消除。
+  - **BlackHole 2ch** 仍可用于接受虚拟设备的 App（旧版/替代方案）：`brew install --cask blackhole-2ch`，AI 播放与 App 麦克风均选它。
 - **Windows 11**：安装 **VB-CABLE**（官方下载安装并按提示重启）。
   - **务必牢记方向口诀（绝不能选反）**：
     - 网关播放目标（`--playback-device`）填 **`CABLE Input`**（播放设备）；
@@ -84,10 +92,16 @@ audio-use desktop-targets --preset wechat --json
 # 会议软件可用 --preset meeting；macOS 接力电话可用 --preset phone
 ```
 
+**macOS Phone / iPhone 接力电话（真机验证，`--preset phone`）**：
+
+- 抓音目标进程是 **`avconferenced`**，使用它的 PID 启动端点。
+- 仅修改 **系统设置 → 声音 → 输入** 不足以改变接力电话的麦克风；需在 App 的麦克风菜单（可用时为 **FaceTime → Video（视频）→ Microphone（麦克风）**）中明确选择 **AudioUse Virtual Mic**。
+- macOS Phone 通话接通后，将菜单栏橙色 **Microphone Mode（麦克风模式）** 从 **Voice Isolation（语音突显）** 切为 **Standard（标准）**，避免 Apple 降噪在 1–2 秒后将虚拟麦中的 AI 语音静音。
+
 ### 2. 启动原生单进程隔离端点（抓对方声音 + 向虚拟麦送 AI 声音）
 - **macOS**：
   ```bash
-  audio-use desktop-start --pid <PID> --playback-device "BlackHole 2ch" --json
+  audio-use desktop-start --pid <PID> --playback-device "AudioUse Virtual Sink" --json
   ```
 - **Windows 11**：
   ```powershell
@@ -97,7 +111,7 @@ audio-use desktop-targets --preset wechat --json
 - 记住返回的 `endpoint_id`；
 - Windows 11 确认 `"capture_mode": "process"`（进程隔离成功）。
 
-### 3. 拨通或接听电话，启动 AI 语音会话
+### 3. 手动拨通或接听电话，启动 AI 语音会话
 （已经接通时加 `--no-wait-for-answer` 让 AI 立即进入全双工；正在外呼响铃时去掉该参数启用响铃过滤）：
 ```bash
 audio-use start \
@@ -133,11 +147,11 @@ audio-use nudge \
 audio-use stop --session <SESSION_ID> --json
 audio-use desktop-stop --endpoint <ENDPOINT_ID> --json
 ```
-> 注意：`audio-use stop` 只停止 AI 语音会话并清空待播缓冲；挂断桌面通话请直接在微信/会议窗口点击挂断（或由 Computer Use 点击）。
+> 注意：`audio-use stop` 只停止 AI 语音会话并清空待播缓冲；桌面端点的 `hardware_hook: false`，`audio_call_control` 无法拨号、接听或挂断 App 通话。请在微信/会议窗口手动挂断。
 
 ---
 
-## 三、接入 Claude Code / Codex / Cursor（全自动接打电话）
+## 三、接入 Claude Code / Codex / Cursor（CLI / MCP 音频控制）
 
 ### 1. 安装 Skill（让 Agent 学会完整 SOP）
 根目录 [SKILL.md](../SKILL.md) 是规范源文件，复制或软链到你所用 Agent 的 Skill 目录即可：
@@ -164,8 +178,10 @@ audio-use desktop-stop --endpoint <ENDPOINT_ID> --json
 
 MCP 仅作为无状态控制转发层调用 `127.0.0.1:8767`，**MCP 断开或重启不会中断正在进行的通话**。
 
+当前 11 个工具为：`audio_doctor`、`audio_devices`、`audio_desktop_targets`、`audio_desktop_start`、`audio_desktop_stop`、`audio_start`、`audio_read`、`audio_nudge`、`audio_dtmf`、`audio_stop`、`audio_call_control`。状态与字幕均由 `audio_read` 获取，没有独立的 `audio_status` / `audio_transcript`。macOS 的 `audio_desktop_start` 传 `playback_device="AudioUse Virtual Sink"`。
+
 ### 3. 一句话让 Agent 干活示例
-> “先用 `audio-use doctor --json` 体检，缺啥能自动装的装好、需要我点的告诉我；准备好之后，用 Computer Use 打开桌面微信给测试联系人打语音电话，同时用 Audio Use 帮我跟对方确认明天下午三点开会，中途把字幕汇报给我，聊完自动停掉会话并挂断。”
+> “先用 `audio-use doctor --json` 体检，缺啥能自动装的装好、需要我点的告诉我；准备好之后，我手动在微信给测试联系人拨号，你用 Audio Use 帮我跟对方确认明天下午三点开会，中途把字幕汇报给我，聊完停掉 AI 会话并释放音频流，提醒我手动挂断。”
 
 ---
 
@@ -176,5 +192,5 @@ MCP 仅作为无状态控制转发层调用 `127.0.0.1:8767`，**MCP 断开或�
 | Windows 返回 `process_capture_unavailable` | ① 检查系统 build 是否 ≥ 20348（`audio-use doctor --json`）；② 确认已装 `pip install -e ".[windows-capture]"`（`comtypes`）；③ 目标微信/会议重启过导致 PID 变更，重跑 `desktop-targets` 取最新 PID。**绝不要轻易开 `--allow-system-loopback`**（那会抓整台电脑所有声音）。 |
 | macOS 抓到的音频 `silence_warning`（连续全零） | macOS 尚未给运行 `gateway/server.py` 的终端/宿主 App 授予 **“系统音频与屏幕录制（Audio Only / System Audio Recording）”** TCC 权限；前往系统设置 → 隐私与安全性授权后重启终端。 |
 | `audio-use` 报 `401 Unauthorized` | 检查本机是否设置了冲突的环境变量 `AGENT_API_TOKEN`；清空后让网关与 CLI 共用默认自动生成的本机状态文件（macOS/Linux：`~/.audio-use/agent_token`，Windows：`%LOCALAPPDATA%\audio-use\agent_token`）。 |
-| 微信里对方听不到 AI 声音 | macOS 确认微信麦克风选了 `BlackHole 2ch`；Windows 确认 `--playback-device` 填 `CABLE Input` 且微信麦克风选 `CABLE Output`。 |
+| 微信里对方听不到 AI 声音或出现回声 | macOS 确认 `--playback-device` 为 `AudioUse Virtual Sink`，微信麦克风明确选择 `AudioUse Virtual Mic`（勿用被微信 4.x 过滤的 BlackHole / Aggregate Device）；安装后重开 App。Windows 确认播放填 `CABLE Input` 且微信麦克风选 `CABLE Output`。 |
 | 已有 StickS3 硬件板子怎么共存？ | 完全共存无冲突！硬件板子照常连 `ws://<LAN-IP>:8765/ws/device` + `UDP 8766`（保持 650ms 稳流），可通过 `audio-use devices --json` 看到并随时用 `--endpoint sticks3` 切换。 |

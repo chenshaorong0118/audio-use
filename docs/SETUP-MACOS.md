@@ -1,6 +1,37 @@
 # macOS 安装、刷机与通话诊断
 
-本指南覆盖 Mac 网关、StickS3 刷机/网页配网，以及接 iPhone 通话。已验证的 Mac 结果为 **CoreAudio 免驱枚举、2 秒 tone440 录音（64000/64000 B、peak=8000、440 Hz）及 400 ms 全双工回环（peak=9999/10000、660 Hz、0 dropouts）**；不代表所有 Mac 通话软件或 Mac 型号均已验证。
+本指南覆盖 Mac 网关、零硬件桌面通话、StickS3 刷机/网页配网，以及接 iPhone 通话。桌面已验证 **AudioUse Virtual Mic / Sink 零回声路由（微信 4.x / macOS Phone）**；StickS3 已验证 **CoreAudio 免驱枚举、2 秒 tone440 录音（64000/64000 B、peak=8000、440 Hz）及 400 ms 全双工回环（peak=9999/10000、660 Hz、0 dropouts）**；不代表所有 Mac 通话软件或 Mac 型号均已验证。
+
+## 0. 零硬件桌面通话（推荐 AudioUse Virtual Audio）
+
+macOS 14.2+ / Python 3.11+ 在已激活的虚拟环境、仓库根目录安装 `pip install -e ".[gateway,mcp,desktop,macos-capture]"`。虚拟声卡需 Xcode command line tools：
+
+```bash
+cd drivers/macos-virtual-mic && ./build.sh && sudo ./install.sh
+```
+
+该命令构建 universal **arm64+x86_64 CoreAudio HAL** 插件 `AudioUseVirtualAudio.driver`，安装至 `/Library/Audio/Plug-Ins/HAL/`。插件通过无锁环形缓冲连接两台独立的 **USB transport** 设备：
+
+| 设备 | 格式 | 用途 |
+|---|---|---|
+| **AudioUse Virtual Mic** | 仅输入，1ch / 48 kHz | 在微信 4.x / Phone / 会议 App 内选择为麦克风。 |
+| **AudioUse Virtual Sink** | 仅输出，2ch / 48 kHz | CLI `--playback-device "AudioUse Virtual Sink"`；MCP `audio_desktop_start` 的 `playback_device`。 |
+
+安装会通过兼容 SIP 的 **`sudo killall coreaudiod`** 重启音频服务；先结束通话，完成后重新打开通话 App。回到仓库根目录，按 [快速指南](QUICKSTART-DESKTOP-AGENT.md) 配置 API key 并运行 `python gateway/server.py`，再在另一个已激活同一虚拟环境的终端运行：
+
+```bash
+audio-use doctor --json
+audio-use desktop-targets --preset wechat --json
+audio-use desktop-start --pid <PID> --playback-device "AudioUse Virtual Sink" --json
+```
+
+doctor 的 `desktop.virtual_devices` 会以 `driver: "audiouse"`、`direction: "input"` / `"output"` 标识 Mic / Sink；两者齐全时给出对应 `routing_hint`。无路由时 doctor 仍可能建议 BlackHole。**BlackHole 2ch**（`brew install --cask blackhole-2ch`）只作为接受虚拟设备的 App 的旧版/替代方案。
+
+微信 4.x 与 macOS 接力 Phone 会过滤 BlackHole 2ch（Transport: Virtual）等虚拟/双向设备及 Aggregate Device（Transport: Unknown），静默退回内建麦克风而产生回声。**AudioUse Virtual Mic** 可通过其原生选麦过滤：App 内显式选它，扬声器保持正常输出，对方声音走 `catap` 单进程抓音，仅 AI 声音送入 Sink。这样不改 Mac 默认扬声器/麦克风，无需 Multi-Output，并消除声学回声路径；驱动本身不做声学回声消除。
+
+Phone / iPhone 接力电话用 `--preset phone` 查找 **`avconferenced`**；App 内选 **AudioUse Virtual Mic**（可用时在 FaceTime → Video → Microphone），通话时将橙色 Microphone Mode 设为 **Standard**，避免 Voice Isolation 抑制 AI 语音。
+
+Audio Use 通过 CLI/MCP 负责实时抓音、AI 语音注入、实时字幕及通话中途 **Whisper Nudge**。有反自动化风控的 App（尤其微信）应由用户手动点击拨号/接听/挂断，不要自动化点击微信 UI；停止 AI 会话不会挂断 App 通话。完整步骤见 [桌面通话指南](QUICKSTART-DESKTOP-AGENT.md)，驱动细节见 [drivers/macos-virtual-mic/](../drivers/macos-virtual-mic/)。
 
 ## 1. 安装并启动网关
 
