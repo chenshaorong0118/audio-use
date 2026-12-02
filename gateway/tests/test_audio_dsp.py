@@ -3,6 +3,7 @@ import sys
 import unittest
 from array import array
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -60,17 +61,72 @@ class AudioDspTests(unittest.TestCase):
     def test_echo_guard_freezes_gain_attenuates_echo_and_passes_loud_speech_unchanged(self):
         agc = UplinkAGC()
         agc._gain = 3.5
-        for rms in (14, 200, 419, 420, 480, 549, 550, 1200):
-            frame = array("h", [rms, -rms] * 160).tobytes()
-            output = agc.process(frame, ai_playing=True)
-            self.assertEqual(agc._gain, 3.5)
-            if rms >= 550:
-                self.assertEqual(output, frame)
-            elif rms < 420:
-                self.assertLessEqual(pcm16_rms(output), rms * .05 + 1)
-            else:
-                self.assertLessEqual(pcm16_rms(output), rms)
+        self.assertEqual((agc.echo_floor_rms, agc.echo_pass_rms), (900.0, 1300.0))
+        for rms, attenuation in (
+            (0, .05), (14, .05), (200, .05), (450, .05), (600, .05),
+            (899, .05), (900, .05), (955, .180625), (1000, .2875),
+            (1100, .525), (1200, .7625), (1299, .997625),
+            (1300, 1), (2600, 1), (6600, 1),
+        ):
+            with self.subTest(rms=rms):
+                frame = array("h", [rms, -rms] * 160).tobytes()
+                output = agc.process(frame, ai_playing=True)
+                self.assertEqual(agc._gain, 3.5)
+                expected = round(rms * attenuation)
+                self.assertEqual(output, array("h", [expected, -expected] * 160).tobytes())
         self.assertEqual(agc.process(b"", ai_playing=True), b"")
+
+    def test_echo_guard_custom_thresholds(self):
+        agc = UplinkAGC(echo_floor_rms=200.0, echo_pass_rms=600.0)
+        for rms, attenuation in ((100, .05), (200, .05), (300, .2875),
+                                 (400, .525), (500, .7625), (600, 1), (900, 1)):
+            with self.subTest(rms=rms):
+                frame = array("h", [rms, -rms] * 160).tobytes()
+                expected = round(rms * attenuation)
+                self.assertEqual(agc.process(frame, ai_playing=True),
+                                 array("h", [expected, -expected] * 160).tobytes())
+
+    def test_echo_guard_allows_zero_floor_and_only_affects_playback(self):
+        agc = UplinkAGC(echo_floor_rms=0.0, echo_pass_rms=400.0)
+        self.assertEqual(agc.process(bytes(640), ai_playing=True), bytes(640))
+        frame = array("h", [200, -200] * 160).tobytes()
+        self.assertEqual(pcm16_rms(agc.process(frame, ai_playing=True)), 105)
+        default_agc = UplinkAGC()
+        for _ in range(25):
+            self.assertEqual(agc.process(frame), default_agc.process(frame))
+
+    def test_echo_guard_invalid_thresholds_rejected(self):
+        for floor, ceiling in ((-1, 1300), (900, 900), (1300, 900),
+                               (0, 0), (0, -1)):
+            with self.subTest(floor=floor, ceiling=ceiling), self.assertRaises(ValueError):
+                UplinkAGC(echo_floor_rms=floor, echo_pass_rms=ceiling)
+        for name in ("echo_floor_rms", "echo_pass_rms"):
+            for value in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                    UplinkAGC(**{name: value})
+
+    @patch.dict("os.environ", {}, clear=True)
+    def test_echo_guard_environment_configuration(self):
+        import server
+
+        cases = (
+            ({}, (900.0, 1300.0)),
+            ({"UPLINK_ECHO_FLOOR_RMS": "200.5", "UPLINK_ECHO_PASS_RMS": "600.5"}, (200.5, 600.5)),
+            ({"UPLINK_ECHO_FLOOR_RMS": "0"}, (0.0, 1300.0)),
+            ({"UPLINK_ECHO_PASS_RMS": "1500"}, (900.0, 1500.0)),
+            ({"UPLINK_ECHO_FLOOR_RMS": "1400", "UPLINK_ECHO_PASS_RMS": "1400"}, (900.0, 1300.0)),
+            ({"UPLINK_ECHO_FLOOR_RMS": "1500", "UPLINK_ECHO_PASS_RMS": "1400"}, (900.0, 1300.0)),
+        )
+        with patch.object(server, "CallTelemetry"):
+            for env, expected in cases:
+                with self.subTest(env=env), patch.dict("os.environ", env, clear=True):
+                    agc = server.CallHub().uplink_agc
+                    self.assertEqual((agc.echo_floor_rms, agc.echo_pass_rms), expected)
+            for name in ("UPLINK_ECHO_FLOOR_RMS", "UPLINK_ECHO_PASS_RMS"):
+                for value in ("", "invalid", "NaN", "Infinity", "-Infinity", "-1"):
+                    with self.subTest(name=name, value=value), patch.dict("os.environ", {name: value}, clear=True):
+                        agc = server.CallHub().uplink_agc
+                        self.assertEqual((agc.echo_floor_rms, agc.echo_pass_rms), (900.0, 1300.0))
 
 class DspBoundaryTests(unittest.TestCase):
     def test_empty_odd_and_tiny_pcm_are_aligned_and_finite(self):

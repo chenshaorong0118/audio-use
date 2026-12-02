@@ -486,7 +486,7 @@ class CallGateTests(unittest.IsolatedAsyncioTestCase):
         self.hub.uplink_agc = server.UplinkAGC()
         self.hub.uplink_agc._gain = 3
         quiet = b"\x2c\x01\xd4\xfe" * 160  # +/-300
-        loud = b"\xbc\x02\x44\xfd" * 160  # +/-700
+        loud = b"\x28\x0a\xd8\xf5" * 160  # +/-2600 (caller barge-in speech)
         await provider.cbs.on_audio_16k(PCM)
         self.assertTrue(self.hub.is_ai_playing())
         await self.hub.forward_uplink(quiet)

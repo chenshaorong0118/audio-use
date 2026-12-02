@@ -25,7 +25,9 @@ else:
     from desktop_audio_bridge import AudioQueue, BLOCK_BYTES, BLOCK_SECONDS, QueueLimits, SAMPLE_RATE
 
 logger = logging.getLogger(__name__)
-QUEUE_LIMITS = QueueLimits()
+QUEUE_LIMITS = QueueLimits(queued_ms=160.0, age_ms=180.0)
+# Allow the desktop pacer's initial burst plus native output scheduling jitter.
+PLAYBACK_QUEUE_LIMITS = QueueLimits(queued_ms=260.0, age_ms=300.0)
 _PRESETS = {
     "wechat": ("wechat", "weixin", "com.tencent.xinwechat"),
     "phone": ("phone", "facetime", "avconferenced", "telephonyutilities",
@@ -214,7 +216,7 @@ class NativeDesktopEndpoint:
                 if self._playback_device is not None:
                     device = self._playback_device
                     rate = await asyncio.to_thread(self._backend.playback_rate, device)
-                    self._playback = AudioQueue(rate)
+                    self._playback = AudioQueue(rate, PLAYBACK_QUEUE_LIMITS)
                     self._playback_resampler = StreamingResampler(SAMPLE_RATE, rate)
                     self._playback_stream = await self._open_stream(
                         lambda: self._backend.open_playback(device, rate, self._render),
@@ -276,7 +278,7 @@ class NativeDesktopEndpoint:
             if not math.isfinite(rate) or rate * QUEUE_LIMITS.queued_ms < 1000:
                 return
             if self._capture is None or self._capture.sample_rate != rate:
-                self._capture = AudioQueue(rate)
+                self._capture = AudioQueue(rate, QUEUE_LIMITS)
             # Native audio can own the source memory. Copy at most one queue's worth.
             limit = self._capture.max_frames
             self._capture.dropped_frames += max(0, len(samples) - limit)
@@ -390,7 +392,7 @@ class NativeDesktopEndpoint:
             return False
         if epoch > self._epoch:
             self._reset_playback(epoch)
-        limit = int(SAMPLE_RATE * QUEUE_LIMITS.queued_ms / 1000) * 2
+        limit = int(SAMPLE_RATE * PLAYBACK_QUEUE_LIMITS.queued_ms / 1000) * 2
         pcm = pcm16[:len(pcm16) & ~1]
         if not pcm:
             return False

@@ -155,12 +155,19 @@ class UplinkAGC:
         target_rms: float = 3200.0,
         noise_gate_rms: float = 55.0,
         max_gain: float = 4.0,
+        echo_floor_rms: float = 900.0,
+        echo_pass_rms: float = 1300.0,
     ) -> None:
         if not all(math.isfinite(v) and v > 0 for v in (target_rms, noise_gate_rms, max_gain)) or max_gain < 1:
             raise ValueError("AGC thresholds must be finite and positive; max_gain >= 1")
+        if (not all(math.isfinite(v) for v in (echo_floor_rms, echo_pass_rms))
+                or echo_floor_rms < 0 or echo_pass_rms <= echo_floor_rms):
+            raise ValueError("Echo thresholds must be finite; 0 <= echo_floor_rms < echo_pass_rms")
         self.target_rms = target_rms
         self.noise_gate_rms = noise_gate_rms
         self.max_gain = max_gain
+        self.echo_floor_rms = echo_floor_rms
+        self.echo_pass_rms = echo_pass_rms
         self._gain = 1.0
 
     def reset(self) -> None:
@@ -176,9 +183,11 @@ class UplinkAGC:
         if ai_playing:
             # Freeze adaptation and bypass stored gain during playback. The
             # thresholds are measured on raw uplink, before any amplification.
-            if rms >= 550:
+            if rms >= self.echo_pass_rms:
                 return pcm
-            attenuation = 0.05 if rms < 420 else 0.05 + 0.95 * (rms - 420) / 130
+            attenuation = (0.05 if rms < self.echo_floor_rms else
+                           0.05 + 0.95 * (rms - self.echo_floor_rms)
+                           / (self.echo_pass_rms - self.echo_floor_rms))
             return array("h", (round(s * attenuation) for s in samples)).tobytes()
         if rms >= self.noise_gate_rms:
             desired = min(self.max_gain, max(1.0, self.target_rms / rms))

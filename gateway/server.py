@@ -212,7 +212,14 @@ class CallHub(CallGateMixin):
         self._udp_tx_seq = 0
         self._udp_rx_last_seq: Dict[str, int] = {}
         self.udp_rx_lost = 0
-        self.uplink_agc = UplinkAGC(target_rms=3200.0, noise_gate_rms=55.0, max_gain=4.0)
+        try:
+            self.uplink_agc = UplinkAGC(
+                target_rms=3200.0, noise_gate_rms=55.0, max_gain=4.0,
+                echo_floor_rms=float(os.getenv("UPLINK_ECHO_FLOOR_RMS", "900.0")),
+                echo_pass_rms=float(os.getenv("UPLINK_ECHO_PASS_RMS", "1300.0")),
+            )
+        except ValueError:
+            self.uplink_agc = UplinkAGC(target_rms=3200.0, noise_gate_rms=55.0, max_gain=4.0)
         self.telemetry = CallTelemetry(BASE_DIR / "logs")
 
     @property

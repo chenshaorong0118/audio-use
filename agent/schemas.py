@@ -63,8 +63,8 @@ class DoctorOS(TypedDict):
 class VirtualDevice(TypedDict):
     name: str
     id: str
-    direction: Literal["playback", "recording", "duplex"]
-    driver: Literal["blackhole", "vb_cable"]
+    direction: Literal["playback", "recording", "duplex", "input", "output"]
+    driver: Literal["blackhole", "vb_cable", "audiouse"]
 
 
 class NativeCaptureDependency(TypedDict):

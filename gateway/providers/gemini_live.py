@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 from typing import Any, Dict, Optional
 
 import websockets
@@ -19,6 +20,19 @@ GEMINI_WS_ENDPOINT = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
+
+
+def _env_choice(name: str, default: str, allowed: set[str]) -> str:
+    value = os.getenv(name, default).strip()
+    return value if value in allowed else default
+
+
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        value = default
+    return max(minimum, min(maximum, value))
 
 
 class GeminiLiveProvider(LiveProvider):
@@ -62,10 +76,16 @@ class GeminiLiveProvider(LiveProvider):
             },
             "realtimeInputConfig": {
                 "automaticActivityDetection": {
-                    "startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
-                    "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
-                    "prefixPaddingMs": 200,
-                    "silenceDurationMs": 700,
+                    "startOfSpeechSensitivity": _env_choice(
+                        "GEMINI_VAD_START_SENSITIVITY", "START_SENSITIVITY_LOW",
+                        {"START_SENSITIVITY_LOW", "START_SENSITIVITY_HIGH", "START_SENSITIVITY_UNSPECIFIED"},
+                    ),
+                    "endOfSpeechSensitivity": _env_choice(
+                        "GEMINI_VAD_END_SENSITIVITY", "END_SENSITIVITY_HIGH",
+                        {"END_SENSITIVITY_LOW", "END_SENSITIVITY_HIGH", "END_SENSITIVITY_UNSPECIFIED"},
+                    ),
+                    "prefixPaddingMs": _env_int("GEMINI_VAD_PREFIX_PADDING_MS", 200, 0, 1000),
+                    "silenceDurationMs": _env_int("GEMINI_VAD_SILENCE_MS", 500, 200, 3000),
                 },
             },
             "inputAudioTranscription": {},
@@ -189,11 +209,14 @@ class GeminiLiveProvider(LiveProvider):
                     self._turn_active = True
                     if self._cutting_output:
                         self._blocked_turn = True
-                if sc.get("interrupted"):
+                interrupted = bool(sc.get("interrupted"))
+                if interrupted:
                     self._resampler_24_to_16.reset()
-                    if not self._blocked_turn and not self._cutting_output:
+                    # Explicit cuts must discard the old turn through turnComplete.
+                    # Caller barge-in only discards output from this packet.
+                    self._blocked_turn = self._blocked_turn or self._cutting_output or self._replacement_pending
+                    if not self._blocked_turn:
                         await self.cbs.on_flush()
-                    self._blocked_turn = True
 
                 interim = sc.get("interimInputTranscription")
                 if on_metadata is not None and interim and interim.get("text"):
@@ -211,19 +234,20 @@ class GeminiLiveProvider(LiveProvider):
                 if in_tr and in_tr.get("text"):
                     await self.cbs.on_transcript("caller", in_tr["text"], False)
 
-                out_tr = None if self._blocked_turn else sc.get("outputTranscription")
-                if on_metadata is not None and out_tr:
+                out_tr = None if self._blocked_turn or interrupted else sc.get("outputTranscription")
+                if out_tr:
                     text = out_tr.get("text") or ""
                     final = bool(out_tr.get("finished") or out_tr.get("final"))
-                    await on_metadata(TranscriptUpdate(
-                        "assistant", text, final=final,
-                        mode="auto" if output_transcription_seen and "final" not in out_tr else "snapshot",
-                    ))
+                    if on_metadata is not None:
+                        await on_metadata(TranscriptUpdate(
+                            "assistant", text, final=final,
+                            mode="auto" if output_transcription_seen and "final" not in out_tr else "snapshot",
+                        ))
                     output_transcription_seen = output_transcription_seen or bool(text) or final
                 if out_tr and out_tr.get("text"):
                     await self.cbs.on_transcript("ai", out_tr["text"], False)
 
-                mt = None if self._blocked_turn else sc.get("modelTurn")
+                mt = None if self._blocked_turn or interrupted else sc.get("modelTurn")
                 if mt:
                     stream = AudioStream(self.stream_epoch, response_id=f"gemini-{self._turn_number}")
                     for part in mt.get("parts", []):
@@ -251,8 +275,18 @@ class GeminiLiveProvider(LiveProvider):
                         if not caller_interim:
                             await on_metadata(TranscriptUpdate("caller", "", final=True))
                         await on_metadata(TranscriptUpdate("assistant", "", final=True))
-                        output_transcription_seen = False
+                    output_transcription_seen = False
                     await self.cbs.on_transcript("ai", "", True)
+                    await self._drain_nudges()
+                elif interrupted and not self._blocked_turn:
+                    # Gemini may use interrupted as the sole terminal marker.
+                    if output_transcription_seen:
+                        if on_metadata is not None:
+                            await on_metadata(TranscriptUpdate("assistant", "", final=True))
+                        await self.cbs.on_transcript("ai", "", True)
+                    output_transcription_seen = False
+                    self._turn_number += 1
+                    self._turn_active = False
                     await self._drain_nudges()
 
         except asyncio.CancelledError:

@@ -2,6 +2,7 @@ import asyncio
 import sys
 import time
 import unittest
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -11,8 +12,36 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from endpoints.base import AudioEndpoint
-from endpoints.macos_capture import MacOSCaptureEndpoint, _CatapBackend, list_targets
+from endpoints.macos_capture import MacOSCaptureEndpoint, _CatapBackend, _CatapStream, list_targets
 from endpoints.native_desktop import AmbiguousTarget, CaptureUnavailable, DesktopTarget, TargetNotFound
+
+
+# Mirror catap 0.6.1's public shapes without requiring macOS or catap in CI.
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CatapAudioStreamFormat:
+    sample_rate: float
+    num_channels: int
+    bits_per_sample: int
+    sample_type: str
+    format_id: str = "lpcm"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CatapAudioBuffer:
+    data: bytes
+    frame_count: int
+    format: CatapAudioStreamFormat
+
+
+@dataclass
+class CatapAudioProcess:
+    audio_object_id: int
+    pid: int
+    bundle_id: str | None
+    name: str
+    is_outputting: bool
+    is_running: bool = False
+    is_inputting: bool = False
 
 
 class FakeCapture:
@@ -124,10 +153,41 @@ class MacOSCaptureTests(unittest.IsolatedAsyncioTestCase):
             endpoint.enqueue_playback(b"\x00\x40" * 320, epoch=0)
             clock.monotonic.return_value = 10.181
             await wait_until(lambda: endpoint._capture.queued_frames == 0)
+            self.assertGreater(endpoint._playback.queued_frames, 0)
+            clock.monotonic.return_value = 10.301
             out = np.ones(960, dtype=np.float32)
             self.backend.playback.render(out)
         self.on_pcm.assert_not_awaited()
         np.testing.assert_array_equal(out, 0)
+
+    async def test_playback_keeps_opening_audio_through_pacer_burst_and_jitter(self):
+        endpoint = await self.endpoint(playback="Virtual")
+        clock = SimpleNamespace(monotonic=Mock(return_value=10.0), time=time.time)
+        with patch("endpoints.native_desktop.time", clock):
+            # 90 ms pacer burst followed by 150 ms queued during CoreAudio jitter.
+            self.assertTrue(endpoint.enqueue_playback(b"\x00\x20" * 1440, epoch=0))
+            for _ in range(5):
+                self.assertTrue(endpoint.enqueue_playback(b"\x00\x40" * 480, epoch=0))
+            self.assertEqual(endpoint._playback.dropped_frames, 0)
+            self.assertAlmostEqual(endpoint._playback.queued_ms, 240, delta=0.1)
+            clock.monotonic.return_value = 10.299
+            out = np.zeros(960, dtype=np.float32)
+            self.backend.playback.render(out)
+        np.testing.assert_array_equal(out, 0.25)
+
+    async def test_playback_single_chunk_retains_up_to_260_ms(self):
+        with patch.object(self.backend, "playback_rate", return_value=16000):
+            endpoint = await self.endpoint(playback="Virtual")
+        for duration_ms in (240, 260, 300):
+            with self.subTest(duration_ms=duration_ms):
+                await endpoint.flush(0)
+                samples = np.arange(duration_ms * 16, dtype="<i2")
+                self.assertTrue(endpoint.enqueue_playback(samples.tobytes(), epoch=0))
+                retained = samples[-4160:]
+                self.assertEqual(endpoint._playback.queued_frames, len(retained))
+                out = np.zeros(len(retained), dtype=np.float32)
+                self.backend.playback.render(out)
+                np.testing.assert_array_equal(out, retained.astype(np.float32) / 32768)
 
     async def test_native_rate_stereo_and_silence_warning_keep_stream_running(self):
         endpoint = await self.endpoint()
@@ -205,7 +265,7 @@ class MacOSCaptureTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_catap_adapter_passes_audio_process_and_bounds_pending_callbacks(self):
         process = SimpleNamespace(pid=55, name="WeChat", bundle_id="com.tencent.xinWeChat", object_id=12)
-        session = Mock(capture_failed=False)
+        session = Mock(spec=["start", "stop", "capture_failed"], capture_failed=False)
         catap = Mock()
         catap.list_audio_processes.return_value = [process]
         catap.record_process.return_value = session
@@ -214,7 +274,8 @@ class MacOSCaptureTests(unittest.IsolatedAsyncioTestCase):
         await endpoint.start()
         args, kwargs = catap.record_process.call_args
         self.assertIs(args[0], process)
-        self.assertEqual(kwargs["max_pending_buffers"], 4)
+        self.assertEqual(kwargs["max_pending_buffers"], 64)
+        self.assertEqual(endpoint.target.instance, 12)
         session.start.assert_called_once()
         kwargs["on_buffer"](SimpleNamespace(data=np.ones(960, dtype=np.float32).tobytes(),
                                             sample_rate=48000, channels=1))
@@ -237,3 +298,161 @@ class MacOSCaptureTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(CaptureUnavailable):
                 list_targets()
             load.assert_not_called()
+
+
+class CatapAdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.process = CatapAudioProcess(
+            audio_object_id=12, pid=55, bundle_id="com.tencent.xinWeChat", name="WeChat",
+            is_outputting=True,
+        )
+        self.session = Mock(capture_failed=False)
+        self.catap = Mock()
+        self.catap.list_audio_processes.return_value = [self.process]
+        self.catap.record_process.return_value = self.session
+        self.backend = _CatapBackend(self.catap)
+        self.target = self.backend.list_targets()[0]
+        self.on_buffer = Mock()
+        self.stream = self.backend.open_capture(self.target, self.on_buffer)
+        self.accept_buffer = self.catap.record_process.call_args.kwargs["on_buffer"]
+
+    def test_audio_process_uses_audio_object_id_and_preserves_handle(self):
+        self.assertEqual(self.target.instance, 12)
+        self.assertIs(self.target.handle, self.process)
+        self.catap.record_process.assert_called_once_with(
+            self.process, on_buffer=self.accept_buffer, max_pending_buffers=64,
+        )
+        self.process.object_id = 99
+        self.assertEqual(self.backend.list_targets()[0].instance, 12)
+
+    def test_audio_process_object_id_is_optional(self):
+        self.catap.list_audio_processes.return_value = [
+            SimpleNamespace(pid=55, name="WeChat", bundle_id=None),
+        ]
+        self.assertIsNone(self.backend.list_targets()[0].instance)
+
+    def test_stereo_pcm_bytes_decode_to_float32_frames(self):
+        cases = [
+            ("float", 32, np.float32, [-1, -0.5, 0.25, 1], [-1, -0.5, 0.25, 1]),
+            ("float", 64, np.float64, [-1, -0.5, 0.25, 1], [-1, -0.5, 0.25, 1]),
+            ("signed_integer", 16, np.int16, [-32768, -16384, 8192, 32767],
+             [-1, -0.5, 0.25, 32767 / 32768]),
+            ("signed_integer", 32, np.int32, [-2147483648, -1073741824, 536870912, 2147483647],
+             [-1, -0.5, 0.25, 2147483647 / 2147483648]),
+        ]
+        for sample_type, bits, dtype, values, expected in cases:
+            with self.subTest(sample_type=sample_type, bits=bits):
+                self.on_buffer.reset_mock()
+                buffer = CatapAudioBuffer(
+                    data=np.array(values, dtype=dtype).tobytes(), frame_count=2,
+                    format=CatapAudioStreamFormat(
+                        sample_rate=44100, num_channels=2, bits_per_sample=bits, sample_type=sample_type,
+                    ),
+                )
+                self.accept_buffer(buffer)
+                self.on_buffer.assert_called_once()
+                samples, rate = self.on_buffer.call_args.args
+                self.assertEqual(rate, 44100)
+                self.assertEqual(samples.shape, (2, 2))
+                self.assertEqual(samples.dtype, np.dtype(np.float32))
+                np.testing.assert_array_equal(samples, np.array(expected, dtype=np.float32).reshape(2, 2))
+                self.assertTrue(np.all((-1 <= samples) & (samples <= 1)))
+
+    def test_float_pcm_is_clipped_to_unit_range(self):
+        for bits, dtype in ((32, np.float32), (64, np.float64)):
+            with self.subTest(bits=bits):
+                self.accept_buffer(CatapAudioBuffer(
+                    data=np.array([-1.5, 1.5], dtype=dtype).tobytes(), frame_count=1,
+                    format=CatapAudioStreamFormat(
+                        sample_rate=48000, num_channels=2, bits_per_sample=bits, sample_type="float",
+                    ),
+                ))
+                np.testing.assert_array_equal(self.on_buffer.call_args.args[0], [[-1, 1]])
+
+    def test_format_metadata_takes_precedence_over_legacy_fields(self):
+        self.accept_buffer(SimpleNamespace(
+            data=np.array([0.25, 0.75], dtype=np.float32).tobytes(), sample_rate=16000, channels=1,
+            format=CatapAudioStreamFormat(
+                sample_rate=48000, num_channels=2, bits_per_sample=32, sample_type="float",
+            ),
+        ))
+        samples, rate = self.on_buffer.call_args.args
+        self.assertEqual(rate, 48000)
+        np.testing.assert_array_equal(samples, [[0.25, 0.75]])
+
+    def test_legacy_buffers_without_format_keep_working(self):
+        values = np.array([0.25, 0.75, -0.25, -0.75], dtype=np.float32)
+        cases = [
+            SimpleNamespace(samples=values, sample_rate=48000, channels=2),
+            SimpleNamespace(data=values, sample_rate=48000, channels=2),
+            SimpleNamespace(data=values.tobytes(), sample_rate=48000, channels=2),
+            SimpleNamespace(data=bytearray(values.tobytes()), sample_rate=48000, channels=2),
+            SimpleNamespace(data=memoryview(values), sample_rate=48000, channels=2),
+            SimpleNamespace(data=values.tobytes(), sample_rate=48000),
+        ]
+        for buffer in cases:
+            with self.subTest(buffer=buffer):
+                self.accept_buffer(buffer)
+                samples, rate = self.on_buffer.call_args.args
+                self.assertEqual(rate, 48000)
+                np.testing.assert_array_equal(samples, values.reshape(-1, getattr(buffer, "channels", 1)))
+        np.testing.assert_array_equal(values, [0.25, 0.75, -0.25, -0.75])
+
+    def test_only_reshape_complete_frames_with_positive_channels(self):
+        for channels in (0, -1, 2):
+            with self.subTest(channels=channels):
+                self.accept_buffer(SimpleNamespace(
+                    samples=np.array([0.25, 0.5, 0.75], dtype=np.float32), sample_rate=48000,
+                    channels=channels,
+                ))
+                self.assertEqual(self.on_buffer.call_args.args[0].shape, (3,))
+        stereo = np.array([[0.25, 0.75]], dtype=np.float32)
+        self.accept_buffer(SimpleNamespace(samples=stereo, sample_rate=48000, channels=2))
+        np.testing.assert_array_equal(self.on_buffer.call_args.args[0], stereo)
+
+    def test_unsupported_pcm_format_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Unsupported catap PCM format"):
+            self.accept_buffer(CatapAudioBuffer(
+                data=bytes(6), frame_count=1,
+                format=CatapAudioStreamFormat(
+                    sample_rate=48000, num_channels=2, bits_per_sample=24, sample_type="signed_integer",
+                ),
+            ))
+        self.on_buffer.assert_not_called()
+
+    def test_stop_uses_idempotent_close_when_available(self):
+        self.stream.start()
+        self.stream.stop()
+        self.stream.stop()
+        self.session.start.assert_called_once_with()
+        self.assertEqual(self.session.close.call_count, 2)
+        self.session.stop.assert_not_called()
+
+    def test_stop_falls_back_to_stop_for_legacy_sessions(self):
+        session = SimpleNamespace(start=Mock(), stop=Mock())
+        stream = _CatapStream(session)
+        stream.start()
+        stream.stop()
+        session.start.assert_called_once_with()
+        session.stop.assert_called_once_with()
+
+
+class CatapCleanupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_partial_start_uses_close_and_preserves_original_error(self):
+        session = Mock(
+            start=Mock(side_effect=OSError("capture unavailable")),
+            stop=Mock(side_effect=RuntimeError("Not recording")), capture_failed=False,
+        )
+        process = CatapAudioProcess(
+            audio_object_id=12, pid=55, bundle_id="com.tencent.xinWeChat", name="WeChat",
+            is_outputting=True,
+        )
+        catap = Mock()
+        catap.list_audio_processes.return_value = [process]
+        catap.record_process.return_value = session
+        endpoint = MacOSCaptureEndpoint("wechat", on_pcm=AsyncMock(), backend=_CatapBackend(catap))
+        self.addAsyncCleanup(endpoint.stop)
+        with self.assertRaisesRegex(OSError, "capture unavailable"):
+            await endpoint.start()
+        session.close.assert_called_once_with()
+        session.stop.assert_not_called()

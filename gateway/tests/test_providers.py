@@ -1,5 +1,6 @@
 """Provider protocol and receive-loop lifecycle, with in-memory sockets only."""
 import asyncio
+import base64
 import json
 import sys
 import unittest
@@ -7,7 +8,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from providers.base import LiveCallbacks, SessionConfig
+from audio_dsp import StreamingResampler
+from providers.base import LiveCallbacks, Nudge, SessionConfig, TranscriptUpdate
 from providers.gemini_live import GeminiLiveProvider
 from providers.openai_realtime import OpenAIRealtimeProvider
 
@@ -39,19 +41,83 @@ def provider(cls):
     return cls("fake-key", SessionConfig("test", "test-model", "", "test"), cbs)
 
 
+def gemini_output(pcm, text, **boundary):
+    return {"serverContent": {
+        "modelTurn": {"parts": [{"inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": base64.b64encode(pcm).decode("ascii"),
+        }}, {"text": text}]},
+        "outputTranscription": {"text": text},
+        **boundary,
+    }}
+
+
 class ProviderTests(unittest.IsolatedAsyncioTestCase):
+    @patch.dict("os.environ", {}, clear=True)
     def test_gemini_setup_uses_websocket_camelcase_vad_fields(self):
         setup = provider(GeminiLiveProvider)._build_setup_msg()["setup"]
         self.assertEqual(setup["realtimeInputConfig"], {
             "automaticActivityDetection": {
                 "startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
-                "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
                 "prefixPaddingMs": 200,
-                "silenceDurationMs": 700,
+                "silenceDurationMs": 500,
             }})
         self.assertEqual(setup["generationConfig"]["responseModalities"], ["AUDIO"])
         self.assertIn("speechConfig", setup["generationConfig"])
         self.assertNotIn("realtime_input_config", setup)
+
+    def test_gemini_vad_env_overrides(self):
+        for sensitivity in ("LOW", "HIGH", "UNSPECIFIED"):
+            with self.subTest(sensitivity=sensitivity), patch.dict("os.environ", {
+                "GEMINI_VAD_START_SENSITIVITY": f"START_SENSITIVITY_{sensitivity}",
+                "GEMINI_VAD_END_SENSITIVITY": f"END_SENSITIVITY_{sensitivity}",
+                "GEMINI_VAD_SILENCE_MS": "800",
+                "GEMINI_VAD_PREFIX_PADDING_MS": "350",
+            }, clear=True):
+                vad = provider(GeminiLiveProvider)._build_setup_msg()["setup"]["realtimeInputConfig"]
+                self.assertEqual(vad["automaticActivityDetection"], {
+                    "startOfSpeechSensitivity": f"START_SENSITIVITY_{sensitivity}",
+                    "endOfSpeechSensitivity": f"END_SENSITIVITY_{sensitivity}",
+                    "silenceDurationMs": 800,
+                    "prefixPaddingMs": 350,
+                })
+
+    def test_gemini_vad_invalid_env_values_use_defaults(self):
+        for value in ("", "invalid", "low", "NaN", "Infinity", "500.5"):
+            with self.subTest(value=value), patch.dict("os.environ", {
+                "GEMINI_VAD_START_SENSITIVITY": value,
+                "GEMINI_VAD_END_SENSITIVITY": value,
+                "GEMINI_VAD_SILENCE_MS": value,
+                "GEMINI_VAD_PREFIX_PADDING_MS": value,
+            }, clear=True):
+                vad = provider(GeminiLiveProvider)._build_setup_msg()["setup"]["realtimeInputConfig"]
+                self.assertEqual(vad["automaticActivityDetection"], {
+                    "startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
+                    "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+                    "silenceDurationMs": 500,
+                    "prefixPaddingMs": 200,
+                })
+        with patch.dict("os.environ", {
+            "GEMINI_VAD_START_SENSITIVITY": "END_SENSITIVITY_LOW",
+            "GEMINI_VAD_END_SENSITIVITY": "START_SENSITIVITY_LOW",
+        }, clear=True):
+            vad = provider(GeminiLiveProvider)._build_setup_msg()["setup"]["realtimeInputConfig"]
+            self.assertEqual(vad["automaticActivityDetection"]["startOfSpeechSensitivity"],
+                             "START_SENSITIVITY_LOW")
+            self.assertEqual(vad["automaticActivityDetection"]["endOfSpeechSensitivity"],
+                             "END_SENSITIVITY_HIGH")
+
+    def test_gemini_vad_duration_env_values_are_clamped(self):
+        for value, silence, padding in ((-1, 200, 0), (0, 200, 0), (200, 200, 200),
+                                       (1000, 1000, 1000), (3000, 3000, 1000), (9999, 3000, 1000)):
+            with self.subTest(value=value), patch.dict("os.environ", {
+                "GEMINI_VAD_SILENCE_MS": str(value),
+                "GEMINI_VAD_PREFIX_PADDING_MS": str(value),
+            }, clear=True):
+                vad = provider(GeminiLiveProvider)._build_setup_msg()["setup"]["realtimeInputConfig"]
+                self.assertEqual(vad["automaticActivityDetection"]["silenceDurationMs"], silence)
+                self.assertEqual(vad["automaticActivityDetection"]["prefixPaddingMs"], padding)
 
     def test_openai_semantic_vad_medium(self):
         session = provider(OpenAIRealtimeProvider)._build_session_update()["session"]
@@ -96,6 +162,123 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ws.send.await_count, 1)
         await p.stop()
         ws.close.assert_awaited_once()
+
+    async def test_gemini_caller_barge_in_allows_next_turn_without_turn_complete(self):
+        old, stale, new = (sample * 5 for sample in (b"\x11\x04", b"\x33\x0c", b"\x22\x08"))
+        for stale_packet in (False, True):
+            for turn_complete in (False, True):
+                for metadata in (False, True):
+                    with self.subTest(stale_packet=stale_packet, turn_complete=turn_complete, metadata=metadata):
+                        p = provider(GeminiLiveProvider)
+                        p.cbs.on_audio_stream = AsyncMock()
+                        if metadata:
+                            p.cbs.on_transcript_metadata = AsyncMock()
+                        interrupted = {"serverContent": {"interrupted": True}}
+                        if stale_packet:
+                            interrupted = gemini_output(stale, "STALE", interrupted=True)
+                        if turn_complete:
+                            interrupted["serverContent"]["turnComplete"] = True
+                        p._ws = Socket([
+                            gemini_output(old, "Old"), interrupted, gemini_output(new, "New"),
+                        ])
+                        p._running = True
+                        with patch.object(p._resampler_24_to_16, "reset", wraps=p._resampler_24_to_16.reset) as reset:
+                            await p._recv_loop()
+                        reset.assert_called()
+                        p.cbs.on_flush.assert_awaited_once_with()
+                        self.assertFalse(p._blocked_turn)
+                        self.assertTrue(p._turn_active)
+                        self.assertEqual(p._turn_number, 1)
+                        audio = p.cbs.on_audio_stream.await_args_list
+                        self.assertEqual(len(audio), 2)
+                        self.assertEqual([item.args[1].response_id for item in audio], ["gemini-0", "gemini-1"])
+                        self.assertEqual(audio[1].args[0], StreamingResampler(24000, 16000).process(new))
+                        self.assertEqual([item.args for item in p.cbs.on_transcript.await_args_list], [
+                            ("ai", "Old", False), ("ai", "Old", False), ("ai", "", True),
+                            ("ai", "New", False), ("ai", "New", False),
+                        ])
+                        if metadata:
+                            updates = [item.args[0] for item in p.cbs.on_transcript_metadata.await_args_list]
+                            expected = [TranscriptUpdate("assistant", "Old", mode="snapshot")]
+                            if turn_complete:
+                                expected.append(TranscriptUpdate("caller", "", final=True))
+                            expected.extend([
+                                TranscriptUpdate("assistant", "", final=True),
+                                TranscriptUpdate("assistant", "New", mode="snapshot"),
+                            ])
+                            self.assertEqual(updates, expected)
+                        p.cbs.on_disconnect.assert_awaited_once_with("remote connection closed: 1000 closed")
+
+    async def test_gemini_caller_barge_in_without_transcription_ends_turn(self):
+        p = provider(GeminiLiveProvider)
+        p.cbs.on_transcript_metadata = AsyncMock()
+        p._ws = Socket([{"serverContent": {"interrupted": True}}])
+        p._running = p._turn_active = True
+        await p._recv_loop()
+        self.assertFalse(p._turn_active)
+        self.assertFalse(p._blocked_turn)
+        self.assertEqual(p._turn_number, 1)
+        p.cbs.on_flush.assert_awaited_once_with()
+        p.cbs.on_transcript.assert_not_awaited()
+        p.cbs.on_transcript_metadata.assert_not_awaited()
+
+    async def test_gemini_caller_barge_in_preserves_input_and_drains_deferred_nudge(self):
+        p = provider(GeminiLiveProvider)
+        p.cbs.on_transcript_metadata = AsyncMock()
+        p._ws = Socket([
+            {"serverContent": {"outputTranscription": {"text": "Old"}}},
+            {"serverContent": {"interrupted": True, "interimInputTranscription": {"text": "Wait"}}},
+        ])
+        p._running = p._ready = p._turn_active = True
+        nudge = Nudge("later", "be concise", "session", asyncio.get_running_loop().time() + 10)
+        self.addAsyncCleanup(p.stop)
+        self.assertEqual(await p.defer_nudge(nudge), "accepted")
+        p._ws.send.assert_not_awaited()
+        await p._recv_loop()
+        p._ws.send.assert_awaited_once()
+        self.assertIn("be concise", p._ws.send.call_args.args[0])
+        self.assertFalse(p._pending_nudges)
+        self.assertFalse(p._blocked_turn)
+        self.assertTrue(p._turn_active)  # The deferred nudge started a new turn.
+        self.assertEqual(p._turn_number, 1)
+        self.assertEqual([item.args[0] for item in p.cbs.on_transcript_metadata.await_args_list], [
+            TranscriptUpdate("assistant", "Old", mode="snapshot"),
+            TranscriptUpdate("caller", "Wait", mode="snapshot"),
+            TranscriptUpdate("assistant", "", final=True),
+        ])
+
+    async def test_gemini_explicit_cut_keeps_stale_output_blocked_until_turn_complete(self):
+        old, new = b"\x11\x04" * 5, b"\x22\x08" * 5
+        for state in ("_cutting_output", "_blocked_turn", "_replacement_pending"):
+            with self.subTest(state=state):
+                p = provider(GeminiLiveProvider)
+                p.cbs.on_audio_stream = AsyncMock()
+                p._running = p._turn_active = True
+                setattr(p, state, True)
+                blocked = []
+
+                def messages():
+                    yield gemini_output(old, "STALE", interrupted=True)
+                    blocked.append(p._blocked_turn)
+                    p.end_output_cut()
+                    yield gemini_output(old, "STALE")
+                    blocked.append(p._blocked_turn)
+                    yield gemini_output(old, "STALE", turnComplete=True)
+                    blocked.append(p._blocked_turn)
+                    yield gemini_output(new, "New")
+
+                p._ws = Socket(messages())
+                await p._recv_loop()
+                self.assertEqual(blocked, [True, True, False])
+                p.cbs.on_flush.assert_not_awaited()
+                p.cbs.on_audio_stream.assert_awaited_once()
+                pcm, stream = p.cbs.on_audio_stream.call_args.args
+                self.assertEqual(pcm, StreamingResampler(24000, 16000).process(new))
+                self.assertEqual(stream.response_id, "gemini-1")
+                self.assertEqual([item.args for item in p.cbs.on_transcript.await_args_list], [
+                    ("ai", "", True), ("ai", "New", False), ("ai", "New", False),
+                ])
+                p.cbs.on_disconnect.assert_awaited_once_with("remote connection closed: 1000 closed")
 
     async def test_remote_close_and_inactivity_notify_once_and_can_stop_from_callback(self):
         for cls in (GeminiLiveProvider, OpenAIRealtimeProvider):

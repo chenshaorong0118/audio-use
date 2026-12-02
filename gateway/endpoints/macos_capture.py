@@ -23,7 +23,11 @@ class _CatapStream:
         self._session.start()
 
     def stop(self) -> None:
-        self._session.stop()
+        close = getattr(self._session, "close", None)
+        if callable(close):
+            close()
+        else:
+            self._session.stop()
 
     @property
     def capture_failed(self) -> bool:
@@ -73,25 +77,39 @@ class _CatapBackend:
     def list_targets(self) -> list[DesktopTarget]:
         return [
             DesktopTarget(process.pid, process.name or f"PID {process.pid}",
-                          process.bundle_id, getattr(process, "object_id", None), process)
+                          process.bundle_id,
+                          getattr(process, "audio_object_id", getattr(process, "object_id", None)), process)
             for process in self._catap().list_audio_processes()
             if process.pid > 0
         ]
 
     def open_capture(self, target: DesktopTarget, on_buffer: CaptureCallback) -> _CatapStream:
         def accept_buffer(buffer) -> None:
-            # Only expose the borrowed buffer as a view. The shared callback
-            # takes a bounded copy before Core Audio can reuse its memory.
+            stream_format = getattr(buffer, "format", None)
+            rate = getattr(stream_format, "sample_rate", getattr(buffer, "sample_rate", None))
+            channels = getattr(stream_format, "num_channels", getattr(buffer, "channels", 1))
             samples = getattr(buffer, "samples", None)
             if samples is None:
                 samples = buffer.data
             if isinstance(samples, (bytes, bytearray, memoryview)):
-                samples = np.frombuffer(samples, dtype=np.float32)
-            if samples.ndim == 1:
-                samples = samples.reshape(-1, getattr(buffer, "channels", 1))
-            on_buffer(samples, buffer.sample_rate)
+                sample_type = getattr(stream_format, "sample_type", "float")
+                bits = getattr(stream_format, "bits_per_sample", 32)
+                dtype = {
+                    ("float", 32): np.float32, ("float", 64): np.float64,
+                    ("signed_integer", 16): np.int16, ("signed_integer", 32): np.int32,
+                }.get((sample_type, bits))
+                if dtype is None:
+                    raise ValueError(f"Unsupported catap PCM format: {sample_type} {bits}-bit")
+                samples = np.frombuffer(samples, dtype=dtype).astype(np.float32, copy=False)
+                if sample_type == "signed_integer":
+                    samples /= float(1 << (bits - 1))
+                samples = np.clip(samples, -1.0, 1.0)
+            if samples.ndim == 1 and channels > 0 and len(samples) % channels == 0:
+                samples = samples.reshape(-1, channels)
+            # The shared callback takes a bounded copy of borrowed arrays.
+            on_buffer(samples, rate)
 
-        session = self._catap().record_process(target.handle, on_buffer=accept_buffer, max_pending_buffers=4)
+        session = self._catap().record_process(target.handle, on_buffer=accept_buffer, max_pending_buffers=64)
         return _CatapStream(session)
 
     @staticmethod

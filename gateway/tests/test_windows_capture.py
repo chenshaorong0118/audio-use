@@ -186,6 +186,8 @@ class WindowsCaptureTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(endpoint.enqueue_playback(b"\x00\x40" * 320, epoch=0))
             clock.monotonic.return_value = 10.181
             await wait_until(lambda: endpoint._capture.queued_frames == 0)
+            self.assertGreater(endpoint._playback.queued_frames, 0)
+            clock.monotonic.return_value = 10.301
             out = np.ones(960, dtype=np.float32)
             self.backend.playback.render(out)
         self.assertEqual(self.on_pcm.await_count, 8)
@@ -195,6 +197,21 @@ class WindowsCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.backend.playback.flush.assert_called_once()
         self.assertEqual(endpoint._playback.queued_frames, 0)
         self.assertFalse(endpoint.enqueue_playback(b"\x00\x40" * 320, epoch=0))
+
+    async def test_playback_queue_preserves_burst_and_trims_only_above_260_ms(self):
+        self.backend.playback_rate = Mock(return_value=16000)
+        endpoint = self.endpoint(playback="Virtual")
+        await endpoint.start()
+        self.assertTrue(endpoint.enqueue_playback(b"\x00\x20" * 1440, epoch=0))
+        self.assertTrue(endpoint.enqueue_playback(b"\x00\x40" * 2400, epoch=0))
+        self.assertEqual(endpoint._playback.queued_ms, 240)
+        self.assertEqual(endpoint._playback.dropped_frames, 0)
+        self.assertTrue(endpoint.enqueue_playback(b"\x00\x60" * 640, epoch=0))
+        self.assertEqual(endpoint._playback.queued_ms, 260)
+        self.assertEqual(endpoint._playback.dropped_frames, 320)
+        out = np.zeros(1120, dtype=np.float32)
+        self.backend.playback.render(out)
+        np.testing.assert_array_equal(out, 0.25)
 
     async def test_reconnect_resets_generation_and_clears_silence_warning(self):
         endpoint = self.endpoint()
