@@ -11,7 +11,7 @@ from typing import Any, Dict, Optional
 import websockets
 
 from audio_dsp import StreamingResampler
-from .base import LiveCallbacks, LiveProvider, SessionConfig
+from .base import LiveCallbacks, LiveProvider, SessionConfig, TranscriptUpdate
 
 logger = logging.getLogger("callstick.openai")
 
@@ -20,6 +20,8 @@ OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
 
 class OpenAIRealtimeProvider(LiveProvider):
     """Bridges 16kHz PCM16 audio <-> OpenAI Realtime API (24kHz PCM16 both ways)."""
+
+    PROVIDES_TRANSCRIPT_METADATA = True
 
     def __init__(self, api_key: str, cfg: SessionConfig, cbs: LiveCallbacks) -> None:
         super().__init__(api_key, cfg, cbs)
@@ -129,6 +131,7 @@ class OpenAIRealtimeProvider(LiveProvider):
     async def _recv_loop(self) -> None:
         assert self._ws is not None
         reason = "remote connection closed"
+        on_metadata = getattr(self.cbs, "on_transcript_metadata", None)
         try:
             async for raw in self._ws:
                 if not self._running:
@@ -157,11 +160,26 @@ class OpenAIRealtimeProvider(LiveProvider):
                 elif etype in ("response.audio_transcript.delta", "response.output_audio_transcript.delta"):
                     delta = msg.get("delta", "")
                     if delta:
+                        if on_metadata is not None:
+                            await on_metadata(TranscriptUpdate("assistant", delta, key=self._transcript_key(msg)))
                         await self.cbs.on_transcript("ai", delta, False)
                 elif etype in ("response.audio_transcript.done", "response.output_audio_transcript.done"):
+                    if on_metadata is not None:
+                        await on_metadata(TranscriptUpdate(
+                            "assistant", msg.get("transcript") or "", final=True,
+                            key=self._transcript_key(msg), mode="snapshot",
+                        ))
                     await self.cbs.on_transcript("ai", "", True)
+                elif etype == "conversation.item.input_audio_transcription.delta":
+                    if on_metadata is not None and msg.get("delta"):
+                        await on_metadata(TranscriptUpdate("caller", msg["delta"], key=self._transcript_key(msg)))
                 elif etype == "conversation.item.input_audio_transcription.completed":
-                    tr = msg.get("transcript", "").strip()
+                    transcript = msg.get("transcript") or ""
+                    if on_metadata is not None:
+                        await on_metadata(TranscriptUpdate(
+                            "caller", transcript, final=True, key=self._transcript_key(msg), mode="snapshot",
+                        ))
+                    tr = transcript.strip()
                     if tr:
                         await self.cbs.on_transcript("caller", tr, True)
                 elif etype == "response.function_call_arguments.done":
@@ -185,6 +203,15 @@ class OpenAIRealtimeProvider(LiveProvider):
                 if reason == "remote connection closed":
                     reason = f"remote connection closed: {self._ws.close_code} {self._ws.close_reason}"
                 await self.cbs.on_disconnect(reason)
+
+    @staticmethod
+    def _transcript_key(msg: Dict[str, Any]) -> tuple | None:
+        content_index = msg.get("content_index", 0)
+        if msg.get("item_id"):
+            return ("item", msg["item_id"], content_index)
+        if msg.get("response_id"):
+            return ("response", msg["response_id"], msg.get("output_index", 0), content_index)
+        return None
 
     async def _handle_tool_call(self, msg: Dict[str, Any]) -> None:
         if not self._ws:

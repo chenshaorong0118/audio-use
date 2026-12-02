@@ -20,7 +20,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Set
+from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Set
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
@@ -28,6 +28,8 @@ from fastapi.responses import FileResponse, Response
 
 from audio_dsp import CallAnswerDetector, UplinkAGC, generate_dtmf, pcm16_rms
 from call_gate import CallGateMixin
+from endpoints import AudioEndpoint, EndpointConnAdapter
+from events import TranscriptUpdate
 from pacer import flush_downlink, run_downlink_pacer
 from protocol import (
     BURST_STEP_S,
@@ -62,6 +64,7 @@ from providers import (
     OpenAIRealtimeProvider,
     SessionConfig,
 )
+from session_registry import SessionConflictError, SessionRegistry
 from telemetry import CallTelemetry
 from udp_transport import UdpAudioProtocol as _UdpAudioProtocol
 
@@ -126,6 +129,9 @@ app = FastAPI(title="Audio Use Voice Gateway", lifespan=lifespan)
 class CallHub(CallGateMixin):
     def __init__(self) -> None:
         self.endpoints: Dict[str, EndpointConn] = {}
+        self._audio_endpoints: Dict[str, AudioEndpoint] = {}
+        self.registry = SessionRegistry()
+        self._pending_session_starts = 0
         self.active_endpoint_id: Optional[str] = None
         self.preferred_endpoint_id: Optional[str] = None
         self.ui_clients: Set[WebSocket] = set()
@@ -172,6 +178,14 @@ class CallHub(CallGateMixin):
             return self.endpoints[self.active_endpoint_id]
         return None
 
+    @property
+    def audio_endpoints(self) -> Dict[str, AudioEndpoint]:
+        return dict(self._audio_endpoints)
+
+    @property
+    def active_audio_endpoint(self) -> Optional[AudioEndpoint]:
+        return self._audio_endpoints.get(self.active_endpoint_id) if self.active_endpoint_id else None
+
     def endpoints_snapshot(self) -> List[Dict[str, Any]]:
         items = []
         for ep_id, ep in self.endpoints.items():
@@ -193,7 +207,9 @@ class CallHub(CallGateMixin):
     def register_endpoint(self, ws: WebSocket, requested_id: str) -> str:
         old_active = self.active_endpoint
         ep_id = requested_id.strip() or "device"
-        self.endpoints[ep_id] = EndpointConn(endpoint_id=ep_id, ws=ws, status={"connected": True, "board": ep_id})
+        connection = EndpointConn(endpoint_id=ep_id, ws=ws, status={"connected": True, "board": ep_id})
+        self.endpoints[ep_id] = connection
+        self._audio_endpoints[ep_id] = EndpointConnAdapter(connection, send_timeout=WS_SEND_TIMEOUT)
         if self.preferred_endpoint_id == ep_id:
             self.active_endpoint_id = ep_id
         elif not self.active_endpoint_id or self.active_endpoint_id not in self.endpoints:
@@ -212,6 +228,7 @@ class CallHub(CallGateMixin):
         if not ep or ep.ws is not ws:
             return False
         del self.endpoints[ep_id]
+        self._audio_endpoints.pop(ep_id, None)
         self.udp_peers.pop(ep_id, None)
         self._udp_rx_last_seq.pop(ep_id, None)
         if self.active_endpoint_id == ep_id:
@@ -379,22 +396,39 @@ class CallHub(CallGateMixin):
         await self.broadcast_audio_downlink(pcm)
         return "test_tone_sent"
 
+    @asynccontextmanager
+    async def _session_start_lock(self, replace_active: bool) -> AsyncIterator[int]:
+        # Reserve the start before awaiting the lifecycle lock. A competing
+        # agent must fail without invalidating the current generation.
+        if not replace_active and (self._pending_session_starts or self.registry.active or self.provider):
+            raise SessionConflictError("An AI session is active or a start is pending")
+        self._pending_session_starts += 1
+        self._call_generation += 1
+        self._session_revision += 1
+        revision = self._session_revision
+        try:
+            async with self._lock:
+                yield revision
+        finally:
+            self._pending_session_starts -= 1
+
     async def start_session(
         self,
         cfg: SessionConfig,
         wait_for_answer: bool = True,
         ai_speak_first: bool = False,
         gate_mode: Literal["auto_smart", "manual", "auto_mic"] = "auto_smart",
+        *,
+        replace_active: bool = True,
     ) -> None:
         if gate_mode not in VALID_GATE_MODES:
             raise ValueError(f"Unsupported gate mode: {gate_mode}")
-        self._call_generation += 1
-        self._session_revision += 1
-        revision = self._session_revision
-        async with self._lock:
+        async with self._session_start_lock(replace_active) as revision:
             if revision != self._session_revision:
                 return
             await self._stop_session_locked()
+            session = self.registry.start(cfg.provider, cfg.model)
+            transcripts = self.registry.transcripts(session.session_id)
 
             async def on_audio(pcm16: bytes) -> None:
                 if self.provider is prov and not self._provider_needs_reconnect and self.call_state == "live":
@@ -407,8 +441,18 @@ class CallHub(CallGateMixin):
             async def on_transcript(role: str, text: str, is_final: bool) -> None:
                 if self.provider is not prov or self.call_state != "live":
                     return
+                if role in ("ai", "assistant", "caller", "system") and (
+                    getattr(prov, "PROVIDES_TRANSCRIPT_METADATA", False) is not True
+                ):
+                    normalized_role = "assistant" if role == "ai" else role
+                    mode = "auto" if is_final else "delta"
+                    transcripts.ingest(TranscriptUpdate(normalized_role, text, is_final, mode=mode))
                 self.telemetry.on_transcript(role, text, is_final)
                 await self.broadcast_ui({"type": "transcript", "role": role, "text": text, "final": is_final})
+
+            async def on_transcript_metadata(update: TranscriptUpdate) -> None:
+                if self.provider is prov and self.call_state == "live":
+                    transcripts.ingest(update)
 
             async def on_tool(name: str, args: Dict[str, Any]) -> str:
                 if self.provider is not prov or self.call_state != "live":
@@ -441,20 +485,25 @@ class CallHub(CallGateMixin):
                 on_tool_call=on_tool,
                 on_status=on_status,
                 on_disconnect=on_disconnect,
+                on_transcript_metadata=on_transcript_metadata,
             )
 
-            cfg = apply_language_lock(cfg)
-            self.uplink_agc.reset()
-            self._reset_answer_detector()
+            try:
+                cfg = apply_language_lock(cfg)
+                self.uplink_agc.reset()
+                self._reset_answer_detector()
 
-            if cfg.provider == "gemini":
-                api_key = os.getenv("GEMINI_API_KEY", "").strip()
-                prov: LiveProvider = GeminiLiveProvider(api_key, cfg, cbs)
-            elif cfg.provider == "openai":
-                api_key = os.getenv("OPENAI_API_KEY", "").strip()
-                prov = OpenAIRealtimeProvider(api_key, cfg, cbs)
-            else:
-                raise ValueError(f"Unsupported provider: {cfg.provider}")
+                if cfg.provider == "gemini":
+                    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+                    prov: LiveProvider = GeminiLiveProvider(api_key, cfg, cbs)
+                elif cfg.provider == "openai":
+                    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+                    prov = OpenAIRealtimeProvider(api_key, cfg, cbs)
+                else:
+                    raise ValueError(f"Unsupported provider: {cfg.provider}")
+            except Exception:
+                self.registry.finish(session.session_id, failed=True)
+                raise
 
             self.provider = prov
             self.active_cfg = cfg
@@ -470,23 +519,36 @@ class CallHub(CallGateMixin):
                     return
                 if not wait_for_answer and ai_speak_first:
                     await prov.send_text_nudge("电话刚刚接通，现在请立刻自然地开口说你的第一句开场白。")
-            except BaseException:
-                await self._stop_session_locked()
+            except BaseException as exc:
+                await self._stop_session_locked(failed=not isinstance(exc, asyncio.CancelledError))
                 await self.broadcast_ui({"type": "session", "active": False})
                 raise
+            self.registry.set_ready(session.session_id)
             await self.broadcast_ui(
                 {"type": "session", "active": True, "provider": cfg.provider, "model": cfg.model}
             )
 
-    async def _stop_session_locked(self) -> None:
+    async def _stop_session_locked(self, *, failed: bool = False) -> None:
+        session = self.registry.active
+        if session is not None:
+            self.registry.begin_stop(session.session_id)
         provider = self.provider
         self.provider = None
         self.active_cfg = None
         self._provider_needs_reconnect = False
         self._reset_answer_detector()
-        await self._set_call_state("idle")
-        if provider:
-            await provider.stop()
+        try:
+            try:
+                await self._set_call_state("idle")
+            finally:
+                if provider:
+                    await provider.stop()
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if session is not None:
+                self.registry.finish(session.session_id, failed=failed)
 
     async def stop_session(self) -> None:
         self._call_generation += 1

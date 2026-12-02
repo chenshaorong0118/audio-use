@@ -139,6 +139,7 @@ class CallGateMixin:
         trigger: Optional[str] = None,
     ) -> None:
         self.call_state = state
+        self.registry.set_gate({"idle": "closed", "armed": "armed", "live": "open"}[state])
         self._hardware_idle_since = None
         ep = self.active_endpoint
         self._hardware_was_active = bool(
@@ -176,9 +177,12 @@ class CallGateMixin:
                 try:
                     await self.provider.start()
                     self._provider_needs_reconnect = False
+                    session = self.registry.active
+                    if session is not None:
+                        self.registry.set_ready(session.session_id)
                     await self.broadcast_ui({"type": "provider_sleep", "sleeping": False})
-                except BaseException:
-                    await self._stop_session_locked()
+                except BaseException as exc:
+                    await self._stop_session_locked(failed=not isinstance(exc, asyncio.CancelledError))
                     await self.broadcast_ui({"type": "session", "active": False})
                     raise
             ep = self.active_endpoint
@@ -223,10 +227,13 @@ class CallGateMixin:
             self.telemetry.on_provider_event("disconnect", {"reason": reason})
             if self.call_state == "armed" and any(word in reason.lower() for word in ("1008", "inactivity")):
                 self._provider_needs_reconnect = True
+                session = self.registry.active
+                if session is not None:
+                    self.registry.set_sleeping(session.session_id)
                 await provider.stop()
                 await self.broadcast_ui({"type": "provider_sleep", "sleeping": True})
                 await self.broadcast_ui({"type": "status", "message": "待机休眠中，接通后自动重连"})
             else:
-                await self._stop_session_locked()
+                await self._stop_session_locked(failed=True)
                 await self.broadcast_ui({"type": "session", "active": False})
                 await self.broadcast_ui({"type": "status", "message": f"AI session disconnected: {reason}"})

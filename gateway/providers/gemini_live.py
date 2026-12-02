@@ -11,7 +11,7 @@ from typing import Any, Dict, Optional
 import websockets
 
 from audio_dsp import StreamingResampler
-from .base import LiveCallbacks, LiveProvider, SessionConfig
+from .base import LiveCallbacks, LiveProvider, SessionConfig, TranscriptUpdate
 
 logger = logging.getLogger("callstick.gemini")
 
@@ -23,6 +23,8 @@ GEMINI_WS_ENDPOINT = (
 
 class GeminiLiveProvider(LiveProvider):
     """Bridges 16kHz PCM16 audio <-> Gemini Live API (16kHz in / 24kHz out)."""
+
+    PROVIDES_TRANSCRIPT_METADATA = True
 
     def __init__(self, api_key: str, cfg: SessionConfig, cbs: LiveCallbacks) -> None:
         super().__init__(api_key, cfg, cbs)
@@ -141,6 +143,9 @@ class GeminiLiveProvider(LiveProvider):
     async def _recv_loop(self) -> None:
         assert self._ws is not None
         reason = "remote connection closed"
+        on_metadata = getattr(self.cbs, "on_transcript_metadata", None)
+        caller_interim = False
+        output_transcription_seen = False
         try:
             async for raw in self._ws:
                 if not self._running:
@@ -177,11 +182,31 @@ class GeminiLiveProvider(LiveProvider):
                     self._resampler_24_to_16.reset()
                     await self.cbs.on_flush()
 
+                interim = sc.get("interimInputTranscription")
+                if on_metadata is not None and interim and interim.get("text"):
+                    caller_interim = True
+                    await on_metadata(TranscriptUpdate("caller", interim["text"], mode="snapshot"))
+
                 in_tr = sc.get("inputTranscription")
+                if on_metadata is not None and in_tr:
+                    final = in_tr.get("final", in_tr.get("finished", caller_interim)) is True
+                    await on_metadata(TranscriptUpdate(
+                        "caller", in_tr.get("text") or "", final=final,
+                        mode="snapshot" if caller_interim or "final" in in_tr else "auto",
+                    ))
+                    caller_interim = not final and (caller_interim or "final" in in_tr)
                 if in_tr and in_tr.get("text"):
                     await self.cbs.on_transcript("caller", in_tr["text"], False)
 
                 out_tr = sc.get("outputTranscription")
+                if on_metadata is not None and out_tr:
+                    text = out_tr.get("text") or ""
+                    final = bool(out_tr.get("finished") or out_tr.get("final"))
+                    await on_metadata(TranscriptUpdate(
+                        "assistant", text, final=final,
+                        mode="auto" if output_transcription_seen and "final" not in out_tr else "snapshot",
+                    ))
+                    output_transcription_seen = output_transcription_seen or bool(text) or final
                 if out_tr and out_tr.get("text"):
                     await self.cbs.on_transcript("ai", out_tr["text"], False)
 
@@ -197,9 +222,17 @@ class GeminiLiveProvider(LiveProvider):
                                 if pcm16:
                                     await self.cbs.on_audio_16k(pcm16)
                         elif part.get("text"):
+                            if on_metadata is not None and not output_transcription_seen:
+                                await on_metadata(TranscriptUpdate("assistant", part["text"]))
                             await self.cbs.on_transcript("ai", part["text"], False)
 
                 if sc.get("turnComplete"):
+                    if on_metadata is not None:
+                        # Explicit input interim updates can outlast an output turn.
+                        if not caller_interim:
+                            await on_metadata(TranscriptUpdate("caller", "", final=True))
+                        await on_metadata(TranscriptUpdate("assistant", "", final=True))
+                        output_transcription_seen = False
                     await self.cbs.on_transcript("ai", "", True)
 
         except asyncio.CancelledError:

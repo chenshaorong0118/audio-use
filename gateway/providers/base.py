@@ -7,6 +7,11 @@ from websockets.exceptions import ConnectionClosed
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict
 
+if __package__ == "gateway.providers":
+    from ..events import TranscriptUpdate
+else:
+    from events import TranscriptUpdate
+
 
 @dataclass
 class SessionConfig:
@@ -25,11 +30,13 @@ class LiveCallbacks:
     on_tool_call: Callable[[str, Dict[str, Any]], Awaitable[str]]
     on_status: Callable[[str], Awaitable[None]]
     on_disconnect: Callable[[str], Awaitable[None]]
+    on_transcript_metadata: Callable[[TranscriptUpdate], Awaitable[None]] | None = None
 
 
 class LiveProvider(ABC):
     CONNECT_TIMEOUT = 15.0
     SEND_TIMEOUT = 5.0
+    PROVIDES_TRANSCRIPT_METADATA = False
 
     def __init__(self, api_key: str, cfg: SessionConfig, cbs: LiveCallbacks) -> None:
         self.api_key = api_key
