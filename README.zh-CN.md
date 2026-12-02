@@ -17,6 +17,24 @@
 
 ---
 
+## 实机演示（真机 iPhone 微信语音全双工通话）
+
+<div align="center">
+
+<a href="https://github.com/chenshaorong0118/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo.mp4">
+  <img src="docs/assets/demo-iphone-wechat-cover.jpg" width="320" alt="真机 iPhone 微信语音 + M5Stack StickS3 USB-C + Audio Use 网关实机演示">
+</a>
+
+<br>
+
+**▶ [点击观看完整实机演示（720p · 91 秒 · 含原声与字幕）](https://github.com/chenshaorong0118/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo.mp4)** · [极速加载版（8.3 MB）](https://github.com/chenshaorong0118/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo-web.mp4)
+
+<sub>原生态无越狱 USB-C iPhone + M5Stack StickS3（<code>bridge48k</code>）+ Audio Use 控制台真机实录：全程实时全双工对话、自然插话打断与同步字幕流（头像与隐私位置已打码）。</sub>
+
+</div>
+
+---
+
 ## 为什么做 *Audio Use*？
 
 今天大家都在做 **Computer Use**、**Browser Use**、**Phone Use**——核心都是看屏幕、点按钮。但现实里大量高频事务只发生在**实时声音通道**中：蜂窝电话、微信语音、接外卖/快递、客服语音菜单（IVR）和线上会议。

@@ -17,6 +17,24 @@ Turn an ESP32-S3 (M5Stack StickS3) into a driverless **USB-C full-duplex headset
 
 ---
 
+## Live Hardware Demo (Real iPhone WeChat Call)
+
+<div align="center">
+
+<a href="https://github.com/chenshaorong0118/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo.mp4">
+  <img src="docs/assets/demo-iphone-wechat-cover.jpg" width="320" alt="Real iPhone WeChat voice call via M5Stack StickS3 USB-C + Audio Use Gateway">
+</a>
+
+<br>
+
+**▶ [Watch Full Demo (720p · 91s · with audio)](https://github.com/chenshaorong0118/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo.mp4)** · [Compact Version (8.3 MB)](https://github.com/chenshaorong0118/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo-web.mp4)
+
+<sub>Unedited real-world WeChat voice call on a stock USB-C iPhone + M5Stack StickS3 (<code>bridge48k</code>) + Audio Use Gateway + live transcript console. Real-time full-duplex speech &amp; instant barge-in; avatars/names masked.</sub>
+
+</div>
+
+---
+
 ## Why *Audio Use*?
 
 We already have **Computer Use**, **Browser Use**, and **Phone Use** — all built around screens, pixels, and clicks. Yet many everyday tasks happen purely over **live audio**: phone calls, WeChat voice calls, courier/delivery check-ins, customer-support IVR menus, and online meetings.
