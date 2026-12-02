@@ -15,7 +15,7 @@
       margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
       background: var(--bg); color: var(--text); line-height: 1.45;
     }
-    .wrap { max-width: 960px; margin: 0 auto; padding: 16px; display: grid; gap: 14px; }
+    .wrap { max-width: 1240px; margin: 0 auto; padding: 16px; display: grid; gap: 14px; }
     .card {
       background: var(--card); border: 1px solid var(--border);
       border-radius: 12px; padding: 14px 16px;
@@ -24,7 +24,7 @@
     .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; font-size: 0.82rem; }
     .badge {
       padding: 3px 10px; border-radius: 999px; background: #0b1220;
-      border: 1px solid var(--border); color: var(--muted);
+      border: 1px solid var(--border); color: var(--muted); white-space: nowrap;
     }
     .badge.ok { border-color: var(--green); color: #86efac; }
     .badge.warn { border-color: var(--amber); color: #fde68a; }
@@ -62,22 +62,76 @@
     .msg.owner { background: #4c1d95; align-self: flex-end; }
     .msg.sys { background: transparent; color: var(--muted); font-size: 0.8rem; padding: 2px 4px; }
     .dtmf-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; margin-top: 8px; }
+    :root { --bg:#070c15; --card:#101a29; --border:#24354a; --primary:#287ced; }
+    body { background:radial-gradient(ellipse at top left,#12243a 0,transparent 65%),var(--bg); }
+    h2 { margin:0 0 12px; font-size:1rem; letter-spacing:.03em; }
+    h1 { flex-wrap:wrap; } .subtitle { color:var(--muted); font-size:.76rem; font-weight:400; }
+    .card { padding:20px; box-shadow:0 10px 30px #0002; } .notice { color:#a7bdd5; font-size:.82rem; margin:10px 0; }
+    .human { padding:10px 12px; border-left:3px solid var(--amber); background:#f59e0b0a; }
+    .pills { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; }
+    .pills button[aria-pressed="true"] { background:#16487b; color:#bde0ff; }
+    .chips { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+    .vu-grid { display:grid; grid-template-columns:1fr 1fr; gap:20px; }
+    .vu-track { background:#040a12; border:1px solid var(--border); height:12px; border-radius:4px; overflow:hidden; }
+    .vu-fill { width:0; height:100%; background:linear-gradient(90deg,#22c55e,#5ce8b5 70%,#f59e0b 92%,#ef4444); transition:width .16s ease-out; }
+    .vu-label { display:flex; justify-content:space-between; color:var(--muted); font-size:.78rem; margin-bottom:6px; }
+    .kpis { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; font:12px ui-monospace,monospace; }
+    details { margin-top:14px; border-top:1px solid var(--border); padding-top:12px; }
+    summary { cursor:pointer; font-size:.85rem; color:#afc4dd; } pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:.78rem; }
+    .msg { padding:10px 12px; border:1px solid #ffffff0a; } .msg::before { content:attr(data-meta); display:block; font-size:.67rem; opacity:.6; margin-bottom:3px; }
+    .msg.sys::before { display:none; } #nudge-timing,#nudge-scope { width:auto; } .desktop-actions { align-items:end; }
+    button:hover:enabled { filter:brightness(1.16); } :focus-visible { outline:2px solid #65bfff; outline-offset:3px; }
+    @media(min-width:950px) { .console-grid { display:grid; grid-template-columns:1.1fr 1fr; gap:14px; align-items:start; } #log { height:470px; } }
+    @media(max-width:600px) { .wrap { padding:10px; } .card { padding:14px; } .vu-grid { grid-template-columns:1fr; gap:12px; } h1 { font-size:1.1rem; } .row button { flex-grow:1; } }
+    @media(prefers-reduced-motion:reduce) { .vu-fill { transition:none; } }
   </style>
 </head>
 <body>
 <div class="wrap">
   <div class="card">
-    <h1>Audio Use 实时语音控制台 <span style="font-size:0.78rem;color:var(--muted)">StickS3 · 四平台免驱 USB-C 耳麦</span></h1>
+    <h1>Audio Use 实时语音控制台 <span style="font-size:0.78rem;color:var(--muted)">Desktop Native · 零硬件虚拟麦 · StickS3 硬件</span></h1>
     <div class="badges">
       <span id="b-ws" class="badge">网关: 连接中</span>
       <span id="b-dev" class="badge">StickS3: 离线</span>
       <span id="b-usb" class="badge">USB 音频: 未挂载</span>
+      <span id="b-driver" class="badge">虚拟驱动: 检查中</span>
       <span id="b-sess" class="badge">AI 会话: 未启动</span>
       <span id="b-gate" class="badge" role="status">门控: 待机</span>
     </div>
   </div>
 
+  <section class="card" aria-labelledby="desktop-title">
+    <h2 id="desktop-title">桌面无硬件接管 <span class="subtitle">Desktop Native Capture</span></h2>
+    <p id="desktop-notice" class="notice" role="status">正在检查本地桌面环境…</p>
+    <div id="desktop-health" class="notice" hidden></div>
+    <details id="desktop-install-details"><summary>驱动安装命令</summary><pre id="install-hint"></pre><button class="small" onclick="copyText(document.getElementById('install-hint').textContent)">复制安装命令</button></details>
+    <fieldset id="desktop-controls" disabled style="border:0;padding:0;margin:12px 0 0">
+      <div class="pills" id="target-presets">
+        <button data-preset="" aria-pressed="true" onclick="refreshDesktopTargets('')">全部</button>
+        <button data-preset="wechat" onclick="refreshDesktopTargets('wechat')">微信</button>
+        <button data-preset="phone" onclick="refreshDesktopTargets('phone')">电话</button>
+        <button data-preset="meeting" onclick="refreshDesktopTargets('meeting')">会议</button>
+        <button onclick="loadDesktopHealth();refreshDesktopTargets()">↻ 刷新环境 / 进程</button>
+      </div>
+      <div class="grid">
+        <div><label for="desktop-target">正在运行的进程</label><select id="desktop-target"><option value="">请选择目标进程</option></select></div>
+        <div><label for="playback-device">AI 输出 / Playback sink</label><select id="playback-device"><option value="">仅捕获（不播放 AI）</option></select></div>
+      </div>
+      <div class="row"><button id="btn-desktop-start" class="primary" onclick="startDesktop()">启动桌面接管</button><button id="btn-desktop-stop" onclick="stopDesktop()" disabled>停止当前桌面接管</button></div>
+    </fieldset>
+    <div id="desktop-endpoints" class="chips"></div>
+    <div class="notice human">微信等有风控的 App 请手动点击拨号/接听，Audio Use 负责实时接管音频</div>
+  </section>
+  <section class="card" aria-label="实时音频监控条">
+    <div class="vu-grid">
+      <div><div class="vu-label"><span>UPLINK · 对方声音</span><span id="vu-up-value">0 RMS</span></div><div class="vu-track" role="meter" aria-label="对方音量" aria-valuemin="0" aria-valuemax="32768" aria-valuenow="0" id="vu-up"><div class="vu-fill" id="vu-up-fill"></div></div></div>
+      <div><div class="vu-label"><span>DOWNLINK · AI 声音</span><span id="vu-down-value">0 RMS</span></div><div class="vu-track" role="meter" aria-label="AI 音量" aria-valuemin="0" aria-valuemax="32768" aria-valuenow="0" id="vu-down"><div class="vu-fill" id="vu-down-fill"></div></div></div>
+    </div>
+    <div class="kpis"><span class="badge" id="kpi-up">↑ FPS —</span><span class="badge" id="kpi-down">↓ FPS —</span><span class="badge" id="kpi-queue">Queue — ms</span><span class="badge" id="kpi-fail">TX Fail —</span><span class="badge" id="kpi-flush">Flush —</span></div>
+  </section>
+  <div class="console-grid">
   <div class="card">
+    <h2>统一语音引擎配置 <span class="subtitle">Unified Voice Engine</span></h2>
     <div class="grid">
       <div>
         <label>当前接管端点（StickS3 / Mac 微信）</label>
@@ -86,10 +140,9 @@
         </select>
       </div>
       <div>
-        <label>语音大模型 Provider</label>
+        <label>统一语音引擎</label>
         <select id="provider">
-          <option value="gemini">Google Gemini Live API</option>
-          <option value="openai">OpenAI Realtime API</option>
+          <option value="">正在加载引擎目录…</option>
         </select>
       </div>
       <div>
@@ -111,6 +164,8 @@
       </div>
     </div>
 
+    <div id="engine-info" class="notice" role="status"></div>
+    <pre id="engine-schema" hidden></pre>
     <div style="margin-top:10px">
       <label>本通电话任务 / 人设（System Prompt）</label>
       <div class="row" style="margin:0 0 6px 0">
@@ -118,6 +173,9 @@
         <button class="small" onclick="applyPreset('delivery')">预设：接外卖/快递</button>
         <button class="small" onclick="applyPreset('support')">预设：打客服/过语音菜单</button>
         <button class="small" onclick="applyPreset('booking')">预设：英文餐厅预约</button>
+        <button class="small" onclick="applyPreset('sales')">预设：挖掘机销售</button>
+        <button class="small" onclick="saveCustomPreset()">保存自定义</button>
+        <button class="small" onclick="loadCustomPreset()">加载自定义</button>
       </div>
       <textarea id="prompt">你是机主的私人语音助理，正在代为接听/拨打电话。请用简洁、自然、礼貌的口语交流，每次只说一两句，不要长篇大论。如果遇到语音导航提示按键，可调用 press_dtmf 工具；聊完道别后可调用 hang_up 工具挂断。</textarea>
     </div>
@@ -140,24 +198,30 @@
       <button id="btn-stop" class="danger" onclick="stopSession()" disabled>停止会话</button>
       <button id="btn-mon" class="success" onclick="toggleMonitor()">🔊 电脑实时监听（听对方+AI）</button>
       <button onclick="sendInterrupt()">⚡ 立即打断 AI</button>
-      <button id="btn-mic" onclick="toggleBrowserMic()">浏览器麦克风试聊</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>实时字幕 &amp; Whisper Nudge</h2>
+    <div class="row" style="margin:0 0 10px"><button class="small" onclick="clearTranscript()">清空字幕</button><button class="small" onclick="copyTranscript()">复制字幕</button></div>
+    <div id="log"></div>
+    <div class="row">
+      <input id="nudge" placeholder="悄悄告诉 AI 下一句怎么说…（回车发送）" style="flex:1 1 260px"
+             onkeydown="if(event.key==='Enter') sendNudge()" />
+      <select id="nudge-timing" aria-label="提词时机"><option value="now">立即打断 · Now</option><option value="next_turn">下一轮 · Next turn</option></select>
+      <select id="nudge-scope" aria-label="提词作用范围"><option value="session">本次会话</option><option value="next_turn">仅下一轮</option></select>
+      <button class="primary" onclick="sendNudge()">悄悄提词 ↗</button>
+    </div>
+
+  </div>
+  </div>
+  <details class="card"><summary>高级硬件控制 (DTMF / HID 线控 / 测试音 / 浏览器试聊)</summary><div class="row">      <button id="btn-mic" onclick="toggleBrowserMic()">浏览器麦克风试聊</button>
       <button onclick="sendTestTone()">发送 3 秒测试音</button>
       <button onclick="sendHook('center')">HID 线控中键</button>
       <button onclick="sendHook('hangup')">HID 挂断</button>
       <button onclick="sendHook('drop')">HID Drop</button>
       <button onclick="sendHook('mute')">HID 静音</button>
-    </div>
-  </div>
-
-  <div class="card">
-    <label>实时字幕与事件流</label>
-    <div id="log"></div>
-    <div class="row">
-      <input id="nudge" placeholder="通话中实时文字提词（回车发送，AI 会立刻自然转述给对方）" style="flex:1"
-             onkeydown="if(event.key==='Enter') sendNudge()" />
-      <button class="primary" onclick="sendNudge()">提词注入</button>
-    </div>
-    <div style="margin-top:10px">
+</div>    <div style="margin-top:10px">
       <label>手动发送 DTMF 按键音（直注电话上行）</label>
       <div class="dtmf-grid">
         <button onclick="sendDtmf('1')">1</button><button onclick="sendDtmf('2')">2</button><button onclick="sendDtmf('3')">3</button>
@@ -165,12 +229,12 @@
         <button onclick="sendDtmf('7')">7</button><button onclick="sendDtmf('8')">8</button><button onclick="sendDtmf('9')">9</button>
         <button onclick="sendDtmf('*')">*</button><button onclick="sendDtmf('0')">0</button><button onclick="sendDtmf('#')">#</button>
       </div>
-    </div>
-  </div>
+    </div></details>
 </div>
 
 <script>
 const PRESETS = {
+  sales: "你是挖掘机销售顾问。用简洁自然的中文询问吨位、工况、预算和交期，不编造价格或承诺；记录需求，等待机主确认报价。",
   casual: "你正在用中文自然地和朋友打电话聊天。说话像真实人类一样轻松、松弛、带一点日常语气词（比如“嗯”“行”“哈哈”“没事”），每次只说简短一两句，绝对不要说“有什么我可以帮您的”“欢迎来找我聊天”这类客服套话。",
   delivery: "你是机主的语音助理，正在帮机主接外卖或快递电话。请礼貌告诉对方：直接放门口/快递柜即可，不用敲门，谢谢。如果对方问门牌号或验证码，先如实记下并告知稍后联系机主。说完道别后可调用 hang_up。",
   support: "你是机主的助理，正在拨打客服电话。遇到语音菜单提示按键（例如转人工按0）时，直接调用 press_dtmf 工具发送对应按键。接通人工后简洁说明来意，绝不擅自承诺付费或修改密码。",
@@ -178,6 +242,17 @@ const PRESETS = {
 };
 
 let defaults = {};
+let providerCatalog = [];
+let sessionActive = false;
+let activeSessionMeta = null;
+let desktopAllowed = false;
+let desktopBusy = false;
+let desktopPreset = "";
+let activeDesktopId = null;
+let desktopEndpoints = [];
+let playbackDevices = [];
+let currentDeviceStatus = null;
+
 let ws = null;
 let callState = "idle";
 let audioCtx = null;
@@ -204,6 +279,7 @@ function addLog(cls, text) {
   const div = document.createElement("div");
   div.className = "msg " + cls;
   div.textContent = text;
+  div.setAttribute("data-meta", `${nowTime()} · ${{ai:"AI",caller:"对方",owner:"机主"}[cls] || "事件"}`);
   box.appendChild(div);
   while (box.childElementCount > 1000) box.firstChild.remove();
   box.scrollTop = box.scrollHeight;
@@ -211,6 +287,7 @@ function addLog(cls, text) {
 }
 
 function updateEndpoints(endpoints, activeId) {
+  renderDesktopEndpoints(endpoints || [], activeId);
   const sel = document.getElementById("endpoint");
   sel.replaceChildren();
   if (!endpoints || endpoints.length === 0) {
@@ -232,9 +309,16 @@ function updateEndpoints(endpoints, activeId) {
 }
 
 function updateDeviceBadge(st) {
+  currentDeviceStatus = st;
   const dev = document.getElementById("b-dev");
   const usb = document.getElementById("b-usb");
-  if (st && st.connected) {
+  if (st && st.connected && st.capture_mode) {
+    dev.className = "badge ok";
+    dev.textContent = `Desktop Native · ${st.target?.name || st.id || "进程"}`;
+    usb.className = "badge ok";
+    const playbackName = playbackDevices.find(device => device.id === st.playback_device)?.name;
+    usb.textContent = `Playback: ${playbackName || (st.playback_device ?? "仅捕获")}`;
+  } else if (st && st.connected) {
     dev.className = "badge ok";
     const ip = st.ip ? ` · ${st.ip}` : "";
     const rate = st.uac_rate ? ` · ${st.uac_rate/1000}kHz` : "";
@@ -253,10 +337,11 @@ function updateDeviceBadge(st) {
 }
 
 function updateSessionBadge(active, label) {
+  sessionActive = active;
   const el = document.getElementById("b-sess");
   el.className = active ? "badge ok" : "badge";
   el.textContent = active ? `AI 会话: 运行中 (${label || ""})` : "AI 会话: 未启动";
-  document.getElementById("btn-start").disabled = active;
+  updateStartButton();
   document.getElementById("btn-stop").disabled = !active;
 }
 
@@ -334,6 +419,7 @@ function connectWs() {
   ws.onopen = () => {
     const b = document.getElementById("b-ws");
     b.className = "badge ok"; b.textContent = "网关: 已连接";
+    updateStartButton();
     if (monitorOn) sendControl({ cmd: "monitor", enabled: true });
   };
   ws.onclose = () => {
@@ -344,6 +430,7 @@ function connectWs() {
     updateDeviceBadge(null);
     updateEndpoints([], null);
     stopPlayback();
+    setVu("up",0); setVu("down",0);
     lastAiEl = lastCallerEl = null;
     const b = document.getElementById("b-ws");
     b.className = "badge warn"; b.textContent = "网关: 重连中...";
@@ -354,6 +441,11 @@ function connectWs() {
   ws.onmessage = (ev) => {
     if (ev.data instanceof ArrayBuffer) {
       const u8 = new Uint8Array(ev.data);
+      if ((u8[0] === 1 || u8[0] === 2) && u8.length > 1 && u8.length % 2 === 1) {
+        const view = new DataView(ev.data); let sum = 0;
+        for (let i=1;i<u8.length;i+=2) { const value=view.getInt16(i,true); sum+=value*value; }
+        setVu(u8[0] === 1 ? "up" : "down", Math.sqrt(sum / ((u8.length-1)/2)));
+      }
       if (u8[0] === 0x02 && audioCtx && (monitorOn || micStream)) playPcm16(ev.data.slice(1), false);
       else if (u8[0] === 0x01 && audioCtx && monitorOn) playPcm16(ev.data.slice(1), true);
       return;
@@ -364,7 +456,8 @@ function connectWs() {
     if (msg.type === "init") {
       updateEndpoints(msg.endpoints, msg.active_id);
       updateDeviceBadge(msg.device);
-      updateSessionBadge(msg.session_active);
+      restoreSessionMetadata(msg);
+      updateSessionBadge(msg.session_active, [msg.provider,msg.model,msg.voice].filter(Boolean).join(" / "));
       document.getElementById("gate-mode").value = msg.gate_mode || "auto_smart";
       providerSleeping = msg.provider_sleeping === true;
       updateCallState(msg.call_state);
@@ -373,7 +466,10 @@ function connectWs() {
       updateDeviceBadge(msg.status);
     } else if (msg.type === "device") {
       updateDeviceBadge(msg.status);
+    } else if (msg.type === "telemetry") {
+      updateTelemetry(msg);
     } else if (msg.type === "session") {
+      restoreSessionMetadata(msg);
       updateSessionBadge(msg.active, `${msg.provider || ""}/${msg.model || ""}`);
       if (!msg.active) updateCallState("idle");
     } else if (msg.type === "call_state") {
@@ -385,6 +481,7 @@ function connectWs() {
       addLog("sys", `[${nowTime()}] • ${msg.message}`);
     } else if (msg.type === "flush") {
       stopPlayback(false);
+      setVu("down",0);
       lastAiEl = null;
       addLog("sys", `[${nowTime()}] ⚡ 检测到插话/打断，已清空播放队列`);
     } else if (msg.type === "tool") {
@@ -392,32 +489,33 @@ function connectWs() {
     } else if (msg.type === "transcript") {
       if (msg.role === "ai") {
         lastCallerEl = null;
-        if (!lastAiEl && msg.text) lastAiEl = addLog("ai", `[${nowTime()}] AI: ${msg.text}`);
+        if (!lastAiEl && msg.text) lastAiEl = addLog("ai", msg.text);
         else if (lastAiEl && msg.text) lastAiEl.textContent += msg.text;
         if (msg.final) lastAiEl = null;
       } else if (msg.role === "caller") {
         lastAiEl = null;
         if (msg.final) {
           if (lastCallerEl && msg.text) {
-            lastCallerEl.textContent = `[${nowTime()}] 对方: ${msg.text}`;
+            lastCallerEl.textContent = msg.text;
           } else if (msg.text) {
-            addLog("caller", `[${nowTime()}] 对方: ${msg.text}`);
+            addLog("caller", msg.text);
           }
           lastCallerEl = null;
         } else if (msg.text) {
-          if (!lastCallerEl) lastCallerEl = addLog("caller", `[${nowTime()}] 对方: ${msg.text}`);
+          if (!lastCallerEl) lastCallerEl = addLog("caller", msg.text);
           else lastCallerEl.textContent += msg.text;
         }
       } else if (msg.text) {
         lastAiEl = null;
         lastCallerEl = null;
-        addLog(msg.role, `[${nowTime()}] 提词: ${msg.text}`);
+        addLog(msg.role, msg.text);
       }
     }
   };
 }
 
 function startSession() {
+  if (!selectedEngineReady() || sessionActive) return;
   sendControl({
     cmd: "start",
     provider: document.getElementById("provider").value,
@@ -474,7 +572,7 @@ function sendDtmf(digits) { sendControl({ cmd: "dtmf", digits }); }
 function sendNudge() {
   const el = document.getElementById("nudge");
   if (!el.value.trim()) return;
-  if (!sendControl({ cmd: "nudge", text: el.value.trim() })) return;
+  if (!sendControl({ cmd: "nudge", text: el.value.trim(), timing: document.getElementById("nudge-timing").value, scope: document.getElementById("nudge-scope").value })) return;
   el.value = "";
 }
 
@@ -522,97 +620,144 @@ async function toggleBrowserMic() {
   addLog("sys", "已开启浏览器 16kHz 麦克风 + 扬声器直连调试");
 }
 
-const PROVIDER_CATALOG = {
-  gemini: {
-    models: [
-      "gemini-3.8-live",
-      "gemini-3.1-flash-live-preview",
-      "gemini-2.5-flash-native-audio-latest"
-    ],
-    voices: [
-      { id: "Aoede",  label: "Aoede（女 · 温暖自然，推荐）" },
-      { id: "Puck",   label: "Puck（男 · 轻松自然，默认）" },
-      { id: "Kore",   label: "Kore（女 · 清晰干练）" },
-      { id: "Leda",   label: "Leda（女 · 柔和亲切）" },
-      { id: "Zephyr", label: "Zephyr（女 · 明快活泼）" },
-      { id: "Charon", label: "Charon（男 · 沉稳低沉）" },
-      { id: "Fenrir", label: "Fenrir（男 · 浑厚有力）" },
-      { id: "Orus",   label: "Orus（男 · 稳重专业）" }
-    ]
-  },
-  openai: {
-    models: [
-      "gpt-realtime-2.1",
-      "gpt-realtime-2.1-mini",
-      "gpt-realtime"
-    ],
-    voices: [
-      { id: "marin",   label: "marin（女 · 最新真人感，推荐）" },
-      { id: "cedar",   label: "cedar（男 · 最新真人感，推荐）" },
-      { id: "coral",   label: "coral（女 · 温暖明快）" },
-      { id: "sage",    label: "sage（女 · 冷静温柔）" },
-      { id: "shimmer", label: "shimmer（女 · 清亮柔和）" },
-      { id: "ballad",  label: "ballad（男 · 温和叙事）" },
-      { id: "ash",     label: "ash（男 · 干脆利落）" },
-      { id: "verse",   label: "verse（男 · 表现力强）" },
-      { id: "alloy",   label: "alloy（中性 · 经典）" },
-      { id: "echo",    label: "echo（男 · 经典）" }
-    ]
-  }
-};
-
+function selectedEngine() { return providerCatalog.find(p => p.id === document.getElementById("provider").value); }
+function selectedEngineReady() { return selectedEngine()?.status === "ready" && selectedEngine()?.available === true; }
+function updateStartButton() { document.getElementById("btn-start").disabled = sessionActive || !selectedEngineReady() || !ws || ws.readyState !== WebSocket.OPEN; }
 function populateProviderOptions(provider, preferredModel, preferredVoice) {
-  const cat = PROVIDER_CATALOG[provider] || PROVIDER_CATALOG.gemini;
-  const dl = document.getElementById("model-options");
-  dl.replaceChildren();
-  for (const m of cat.models) {
-    const opt = document.createElement("option");
-    opt.value = m;
-    dl.appendChild(opt);
-  }
-  document.getElementById("model").value = preferredModel || cat.models[0];
-
-  const vsel = document.getElementById("voice");
-  vsel.replaceChildren();
-  let matched = false;
-  for (const v of cat.voices) {
-    const opt = document.createElement("option");
-    opt.value = v.id;
-    opt.textContent = v.label;
-    if (preferredVoice && v.id === preferredVoice) {
-      opt.selected = true;
-      matched = true;
-    }
-    vsel.appendChild(opt);
-  }
-  if (preferredVoice && !matched) {
-    const opt = document.createElement("option");
-    opt.value = preferredVoice;
-    opt.textContent = `${preferredVoice}（自定义）`;
-    opt.selected = true;
-    vsel.appendChild(opt);
-  }
+  const cat = providerCatalog.find(p => p.id === provider);
+  if (!cat) { updateStartButton(); return; }
+  const planned=cat.status === "planned", caps=cat.capabilities;
+  const dl = document.getElementById("model-options"); dl.replaceChildren();
+  for (const model of cat.models) { const opt=document.createElement("option"); opt.value=model; dl.appendChild(opt); }
+  const modelInput=document.getElementById("model");
+  modelInput.value=planned ? "" : preferredModel || cat.default_model || cat.models[0] || "";
+  modelInput.placeholder=planned ? "预留接口 · 插件注册后启用" : "";
+  const vsel=document.getElementById("voice"); vsel.replaceChildren();
+  const voices=planned ? [] : [...cat.voices]; const voice=planned ? null : preferredVoice || cat.default_voice;
+  if (voice && !voices.includes(voice)) voices.push(voice);
+  for (const value of voices) { const opt=document.createElement("option"); opt.value=value; opt.textContent=value; opt.selected=value===voice; vsel.appendChild(opt); }
+  if (planned) { const opt=document.createElement("option"); opt.value=""; opt.textContent="预留接口 · 待接入"; opt.disabled=true; opt.selected=true; vsel.appendChild(opt); }
+  const tags=[caps.duplex_audio ? "双向音频" : "单向音频", caps.supports_barge_in ? "支持打断" : "", caps.supports_speak_text ? "Speak Text · 自定义音色" : "", !caps.requires_api_key ? "免 API 费（桥接本身）" : cat.configured ? "API Key ✓ 已配置" : "API Key 未配置", cat.kind === "web_bridge" ? "浏览器桥接" : "", planned ? "预留接口 · 尚未实现，暂不可启动" : ""].filter(Boolean);
+  document.getElementById("engine-info").textContent=tags.join(" · ");
+  const schema=document.getElementById("engine-schema"); schema.hidden=!planned; schema.textContent=planned ? "未来插件选项预览\n"+JSON.stringify(cat.option_schema,null,2) : "";
+  for (const id of ["model","voice","language","prompt"]) document.getElementById(id).disabled=planned;
+  const scope=document.getElementById("nudge-scope"); scope.replaceChildren();
+  for (const value of caps.supported_nudge_scopes) { const opt=document.createElement("option"); opt.value=value; opt.textContent=value === "session" ? "本次会话" : "仅下一轮"; opt.selected=value === "session"; scope.appendChild(opt); }
+  updateStartButton();
 }
-
-document.getElementById("provider").addEventListener("change", (e) => {
-  if (e.target.value === "gemini") {
-    populateProviderOptions("gemini", defaults.gemini_model || "gemini-3.8-live", defaults.gemini_voice || "Aoede");
-  } else {
-    populateProviderOptions("openai", defaults.openai_model || "gpt-realtime-2.1", defaults.openai_voice || "marin");
+function renderCatalog(items) {
+  providerCatalog=items || [];
+  const select=document.getElementById("provider"); const previous=select.value; select.replaceChildren();
+  for (const [kind,label] of [["realtime_api","Realtime API"],["tts_pipeline","TTS / 级联管线"],["web_bridge","网页实时语音穿透"]]) {
+    const group=document.createElement("optgroup"); group.label=label;
+    for (const p of providerCatalog.filter(p => p.kind === kind)) { const opt=document.createElement("option"); opt.value=p.id; opt.textContent=`${p.name} · ${p.status === "planned" ? "预留接口" : p.configured ? "Key ✓ / 就绪" : "Key 未配置"}`; group.appendChild(opt); }
+    select.appendChild(group);
   }
-});
-
-fetch("/api/defaults").then(r => r.json()).then(d => {
-  defaults = d;
-  if (!d.gemini_configured && d.openai_configured) {
-    document.getElementById("provider").value = "openai";
-    populateProviderOptions("openai", d.openai_model, d.openai_voice);
-  } else {
-    document.getElementById("provider").value = "gemini";
-    populateProviderOptions("gemini", d.gemini_model, d.gemini_voice);
-  }
-  addLog("sys", `API Key 状态 — Gemini: ${d.gemini_configured ? "✓" : "未配"}, OpenAI: ${d.openai_configured ? "✓" : "未配"}`);
-});
+  select.value=activeSessionMeta?.provider || (providerCatalog.some(p=>p.id===previous) ? previous : providerCatalog.find(p=>p.status==="ready")?.id || providerCatalog[0]?.id || "");
+  populateProviderOptions(select.value,activeSessionMeta?.model,activeSessionMeta?.voice);
+}
+function restoreSessionMetadata(msg) {
+  if (msg.active === false || msg.session_active === false) activeSessionMeta=null;
+  else if (msg.provider) { activeSessionMeta=msg; document.getElementById("provider").value=msg.provider; populateProviderOptions(msg.provider,msg.model,msg.voice); }
+}
+function saveCustomPreset() { try { localStorage.setItem("audio-use.custom-prompt",document.getElementById("prompt").value); addLog("sys","自定义预设已保存到此浏览器"); } catch (_) { addLog("sys","浏览器存储不可用"); } }
+function loadCustomPreset() { try { const value=localStorage.getItem("audio-use.custom-prompt"); if(value) document.getElementById("prompt").value=value; } catch (_) { addLog("sys","浏览器存储不可用"); } }
+function clearTranscript() { document.getElementById("log").replaceChildren(); lastAiEl=lastCallerEl=null; }
+async function copyText(text) { try { await navigator.clipboard.writeText(text); } catch (_) { addLog("sys","复制不可用，请手动选择文字复制"); } }
+function copyTranscript() {
+  const lines = Array.from(document.getElementById("log").children, element =>
+    `${element.getAttribute("data-meta") || ""} ${element.textContent}`.trim());
+  copyText(lines.join("\n"));
+}
+function setVu(channel, rms) {
+  rms=Number.isFinite(rms) ? Math.max(0,Math.min(32768,rms)) : 0;
+  const percent=rms ? Math.max(0,Math.min(100,(20*Math.log10(rms/32768)+60)/60*100)) : 0;
+  document.getElementById(`vu-${channel}-fill`).style.width=`${percent}%`;
+  document.getElementById(`vu-${channel}-value`).textContent=`${Math.round(rms)} RMS`;
+  document.getElementById(`vu-${channel}`).setAttribute("aria-valuenow",Math.round(rms));
+}
+function updateTelemetry(msg) {
+  setVu("up",msg.uplink_rms); setVu("down",msg.downlink_rms);
+  for(const [id,key,prefix,suffix] of [["up","uplink_fps","↑ FPS ",""],["down","downlink_fps","↓ FPS ",""],["queue","pacer_queue_ms","Queue "," ms"],["fail","tx_fail","TX Fail ",""],["flush","flushes","Flush ",""]]) document.getElementById(`kpi-${id}`).textContent=prefix+(Number.isFinite(msg[key]) ? msg[key] : "—")+suffix;
+}
+async function desktopApi(path, body) {
+  const response=await fetch("/api/desktop/"+path,body ? {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)} : {});
+  const result=await response.json();
+  if(!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "本地桌面音频暂不可用");
+  return result;
+}
+async function refreshDesktopTargets(preset=desktopPreset) {
+  if(!desktopAllowed) return;
+  desktopPreset=preset;
+  for(const button of document.getElementById("target-presets").children) if(button.getAttribute("data-preset") !== null) button.setAttribute("aria-pressed",button.getAttribute("data-preset")===preset ? "true" : "false");
+  try {
+    const data=await desktopApi("targets"+(preset ? "?preset="+encodeURIComponent(preset) : ""));
+    if(preset!==desktopPreset) return;
+    const sel=document.getElementById("desktop-target"), previous=sel.value; sel.replaceChildren();
+    const placeholder=document.createElement("option"); placeholder.value=""; placeholder.textContent=data.targets.length ? "请选择目标进程" : "没有匹配进程，请打开目标 App 后刷新"; sel.appendChild(placeholder);
+    for(const target of data.targets) { const opt=document.createElement("option"); opt.value=String(target.pid); opt.textContent=`${target.name} · PID ${target.pid}`; opt.selected=opt.value===previous; sel.appendChild(opt); }
+  } catch(error) { addLog("sys",error.message); }
+}
+async function loadDesktopHealth() {
+  if(!desktopAllowed) return;
+  try {
+    const data=await desktopApi("doctor");
+    playbackDevices=data.playback_devices;
+    updateDeviceBadge(currentDeviceStatus);
+    const badge=document.getElementById("b-driver"); badge.className=data.audiouse_pair_ready ? "badge ok" : "badge warn";
+    badge.textContent=data.audiouse_pair_ready ? "虚拟驱动: AudioUse Mic/Sink 就绪" : "虚拟驱动: "+(data.fallback_drivers.join(" / ") || "未检测到，请安装驱动");
+    const driverReady=data.audiouse_pair_ready || data.fallback_drivers.length > 0;
+    document.getElementById("desktop-notice").textContent=data.os.platform === "Darwin"
+      ? data.audiouse_pair_ready
+        ? "Mac / 微信设置：在微信或通话 App 中把麦克风选为「AudioUse Virtual Mic」，下方选进程点启动即可。"
+        : driverReady
+          ? "Mac 设置：在通话 App 中选择对应虚拟麦克风，下方选进程点启动即可。"
+          : "Mac 尚未检测到虚拟驱动，请先安装驱动后再选进程（点开下方查看 1 行安装命令）。"
+      : data.os.platform === "Windows"
+        ? "Windows 设置：通话 App 麦克风选「CABLE Output」，下方 AI 输出选「CABLE Input」即可。"
+        : "桌面进程捕获需要 macOS 或 Windows。";
+    document.getElementById("install-hint").textContent=data.install_hint;
+    document.getElementById("desktop-install-details").open=!driverReady;
+    const sel=document.getElementById("playback-device"), previous=sel.value; sel.replaceChildren();
+    const opt=document.createElement("option"); opt.value=""; opt.textContent="仅捕获（不播放 AI）"; sel.appendChild(opt);
+    for(const device of data.playback_devices) { const opt=document.createElement("option"); opt.value=String(device.id); opt.textContent=device.name; sel.appendChild(opt); }
+    sel.value=previous || (data.recommended_playback_device != null ? String(data.recommended_playback_device) : "");
+  } catch(error) { document.getElementById("desktop-notice").textContent=error.message; }
+}
+function renderDesktopEndpoints(endpoints,activeId) {
+  desktopEndpoints=endpoints.filter(ep=>ep.capture_mode);
+  activeDesktopId=desktopEndpoints.find(ep=>ep.id===activeId)?.id || null;
+  document.getElementById("btn-desktop-stop").disabled=!desktopAllowed || !activeDesktopId || desktopBusy;
+  const box=document.getElementById("desktop-endpoints"); box.replaceChildren();
+  for(const ep of desktopEndpoints) { const button=document.createElement("button"); button.className="small"; button.textContent=`${ep.id===activeId ? "● " : "○ "}${ep.target?.name || ep.id}`; button.onclick=()=>sendControl({cmd:"select_endpoint",id:ep.id}); box.appendChild(button); }
+}
+async function startDesktop() {
+  if(!desktopAllowed || desktopBusy) return;
+  const pid=Number(document.getElementById("desktop-target").value); if(!Number.isInteger(pid)||pid<=0) { addLog("sys","请先选择目标进程"); return; }
+  const playback=document.getElementById("playback-device").value;
+  desktopBusy=true; document.getElementById("btn-desktop-start").disabled=true;
+  try { const ep=await desktopApi("start",{pid,playback_device:playback==="" ? null : Number(playback),allow_system_loopback:false}); addLog("sys",`桌面接管已启动: ${ep.target?.name || ep.endpoint_id}`); }
+  catch(error) { addLog("sys",error.message); }
+  finally { desktopBusy=false; document.getElementById("btn-desktop-start").disabled=false; document.getElementById("btn-desktop-stop").disabled=!activeDesktopId; }
+}
+async function stopDesktop() {
+  if(!desktopAllowed || desktopBusy || !activeDesktopId) return;
+  desktopBusy=true; document.getElementById("btn-desktop-stop").disabled=true;
+  try { await desktopApi("stop",{endpoint_id:activeDesktopId}); addLog("sys","桌面接管已停止"); }
+  catch(error) { addLog("sys",error.message); }
+  finally { desktopBusy=false; document.getElementById("btn-desktop-stop").disabled=!activeDesktopId; }
+}
+document.getElementById("provider").addEventListener("change",e=>populateProviderOptions(e.target.value));
+fetch("/api/defaults").then(r=>r.json()).then(d=>{
+  defaults=d; desktopAllowed=d.desktop_local_allowed === true;
+  document.getElementById("desktop-controls").disabled=!desktopAllowed;
+  document.getElementById("desktop-notice").textContent=desktopAllowed ? "正在检查本地桌面环境…" : "仅限本机：请在网关电脑上用 localhost / 127.0.0.1 打开控制台。";
+  if(!desktopAllowed) document.getElementById("b-driver").textContent="虚拟驱动: 仅本地可检查";
+  if(d.providers) renderCatalog(d.providers);
+  renderDesktopEndpoints(desktopEndpoints,activeDesktopId);
+  loadDesktopHealth(); refreshDesktopTargets();
+}).catch(error=>addLog("sys","无法读取网关配置: "+error.message));
+fetch("/api/providers").then(r=>r.json()).then(d=>{if(d.providers) renderCatalog(d.providers);}).catch(error=>addLog("sys","引擎目录暂不可用: "+error.message));
 connectWs();
 </script>
 </body>

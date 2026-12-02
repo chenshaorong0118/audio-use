@@ -203,6 +203,7 @@ class NativeDesktopEndpoint:
         return {
             "id": self.endpoint_id, "kind": "desktop", "board": "desktop", "capture_mode": self.capture_mode,
             "connected": self._running, "target": self.target.snapshot() if self.target else None,
+            "playback_device": self._playback_device,
             "capture_failed": self.capture_failed, "silence_warning": self.silence_warning,
         }
 

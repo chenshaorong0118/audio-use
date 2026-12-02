@@ -10,7 +10,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import WebSocket
 
-from providers import SessionConfig
+from providers import SessionConfig, registry
 
 WS_FRAME_UPLINK_CALLER = 0x01
 WS_FRAME_DOWNLINK_AI = 0x02
@@ -68,6 +68,22 @@ def json_object(raw: str, *, max_payload: int = MAX_WS_PAYLOAD) -> Dict[str, Any
     return data
 
 
+def validate_options(options: Any) -> None:
+    """Bounded, flat JSON options. Providers validate their own option semantics."""
+    if not isinstance(options, dict) or len(options) > 32:
+        raise ValueError("options must be a JSON object with at most 32 entries")
+    for key, value in options.items():
+        if not isinstance(key, str) or not key.strip() or len(key) > 64:
+            raise ValueError("Invalid option name")
+        if value is None or type(value) is bool:
+            continue
+        if isinstance(value, str) and len(value) <= 2048:
+            continue
+        if type(value) in (int, float) and abs(value) <= 1e15 and math.isfinite(value):
+            continue
+        raise ValueError("Option values must be short strings, finite numbers, booleans, or null")
+
+
 def validate_command(data: Dict[str, Any]) -> None:
     cmd = data.get("cmd")
     if not isinstance(cmd, str) or cmd not in VALID_COMMANDS:
@@ -80,7 +96,7 @@ def validate_command(data: Dict[str, Any]) -> None:
         if key in data and not isinstance(data[key], str):
             raise ValueError(f"{key} must be a string")
     if cmd == "start":
-        if data.get("provider") not in ("gemini", "openai"):
+        if data.get("provider") not in registry.runnable_provider_ids():
             raise ValueError("Unsupported provider")
         if not data.get("model", "").strip() or len(data["model"]) > 256:
             raise ValueError("Expected a model name of at most 256 characters")
@@ -88,6 +104,13 @@ def validate_command(data: Dict[str, Any]) -> None:
             raise ValueError("Unsupported language")
         if data.get("gate_mode", "auto_smart") not in VALID_GATE_MODES:
             raise ValueError("Unsupported gate mode")
+    if cmd == "start" and "options" in data:
+        validate_options(data["options"])
+    if cmd == "nudge":
+        if data.get("timing", "now") not in ("now", "next_turn"):
+            raise ValueError("Unsupported nudge timing")
+        if data.get("scope", "session") not in ("next_turn", "session"):
+            raise ValueError("Unsupported nudge scope")
     if cmd == "dtmf" and (
         len(data.get("digits", "")) > 64
         or any(ch not in "0123456789ABCDabcd*#," for ch in data.get("digits", ""))
@@ -121,6 +144,7 @@ def apply_language_lock(cfg: SessionConfig) -> SessionConfig:
         voice=cfg.voice,
         system_prompt=cfg.system_prompt + lang_guard,
         language=cfg.language,
+        options=cfg.options,
     )
 
 

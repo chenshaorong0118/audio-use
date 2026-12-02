@@ -12,7 +12,7 @@ from uuid import uuid4
 import websockets
 
 from audio_dsp import StreamingResampler
-from .base import AudioStream, LiveCallbacks, LiveProvider, Nudge, OutputAudio, SessionConfig, TranscriptUpdate
+from .base import ProviderCapabilities, AudioStream, LiveCallbacks, LiveProvider, Nudge, OutputAudio, SessionConfig, TranscriptUpdate
 
 logger = logging.getLogger("callstick.openai")
 
@@ -22,6 +22,7 @@ OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
 class OpenAIRealtimeProvider(LiveProvider):
     """Bridges 16kHz PCM16 audio <-> OpenAI Realtime API (24kHz PCM16 both ways)."""
 
+    CAPABILITIES: ProviderCapabilities = ProviderCapabilities()
     PROVIDES_TRANSCRIPT_METADATA = True
 
     def __init__(self, api_key: str, cfg: SessionConfig, cbs: LiveCallbacks) -> None:

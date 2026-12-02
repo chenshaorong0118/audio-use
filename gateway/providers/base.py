@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 import asyncio
 import json
 from websockets.exceptions import ConnectionClosed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, Literal
 
 if __package__ == "gateway.providers":
@@ -15,11 +15,12 @@ else:
 
 @dataclass
 class SessionConfig:
-    provider: str  # "gemini" | "openai"
+    provider: str  # Registered provider ID
     model: str
     voice: str
     system_prompt: str
     language: str = "zh"  # "zh" | "en" | "auto"
+    options: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -56,6 +57,22 @@ class OutputAudio:
 NudgeScope = Literal["next_turn", "session"]
 
 
+ProviderKind = Literal["realtime_api", "tts_pipeline", "web_bridge"]
+
+
+@dataclass(frozen=True)
+class ProviderCapabilities:
+    duplex_audio: bool = True
+    supports_barge_in: bool = True
+    supports_nudge: bool = True
+    supported_nudge_scopes: tuple[NudgeScope, ...] = ("next_turn", "session")
+    supports_speak_text: bool = False
+    supports_dtmf_tool: bool = True
+    supports_system_prompt: bool = True
+    requires_api_key: bool = True
+    transport: str = "websocket"
+
+
 class NudgeScopeError(ValueError):
     def __init__(self, scope: str, supported_scopes: tuple[NudgeScope, ...]) -> None:
         self.scope = scope
@@ -76,6 +93,7 @@ class Nudge:
 
 
 class LiveProvider(ABC):
+    CAPABILITIES: ProviderCapabilities = ProviderCapabilities()
     CONNECT_TIMEOUT = 15.0
     SEND_TIMEOUT = 5.0
     PROVIDES_TRANSCRIPT_METADATA = False
@@ -92,8 +110,9 @@ class LiveProvider(ABC):
         self._nudge_lock = asyncio.Lock()
 
     def validate_nudge_scope(self, scope: NudgeScope) -> None:
-        if scope not in self.SUPPORTED_NUDGE_SCOPES:
-            raise NudgeScopeError(scope, self.SUPPORTED_NUDGE_SCOPES)
+        supported = self.CAPABILITIES.supported_nudge_scopes if self.CAPABILITIES.supports_nudge else ()
+        if scope not in supported:
+            raise NudgeScopeError(scope, supported)
 
     def begin_output_cut(self, stream_epoch: int) -> None:
         self.stream_epoch = stream_epoch
@@ -108,6 +127,10 @@ class LiveProvider(ABC):
 
     async def reconcile_output(self, audio: OutputAudio | None, estimated_played_ms: int | None) -> bool:
         return True
+
+    async def speak_text(self, text: str) -> bool:
+        """Optional direct speech hook for TTS-capable engines."""
+        raise NotImplementedError
 
     async def apply_nudge(self, nudge: Nudge) -> bool:
         raise NotImplementedError

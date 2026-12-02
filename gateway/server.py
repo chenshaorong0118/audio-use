@@ -18,27 +18,34 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import socket
 import threading
 from contextlib import ExitStack, asynccontextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional, Set
 from uuid import uuid4
 
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from audio_dsp import CallAnswerDetector, UplinkAGC, generate_dtmf, pcm16_rms
 from call_gate import CallGateMixin
 from command_queue import CommandQueue
+from desktop_control import (
+    desktop_doctor, desktop_operation, process_capture_error, start_desktop_endpoint, validate_desktop_start,
+)
 from endpoints import AudioEndpoint, EndpointConnAdapter
 from endpoints.base import FlushStatus
 from endpoints.macos_capture import MacOSCaptureEndpoint
-from endpoints.native_desktop import DesktopTarget, NativeDesktopEndpoint
+from endpoints.native_desktop import DESKTOP_PRESETS, DesktopTarget, NativeDesktopEndpoint, platform_targets
+from endpoints.windows_capture import ProcessCaptureUnavailable
 from events import CommandKind, CommandReceipt, CommandStatus, TranscriptUpdate
 from pacer import (
     DtmfSegment, PlaybackProgress, PlaybackTracker, discard_downlink, finish_dtmf, flush_downlink,
@@ -77,6 +84,7 @@ from providers import (
     LiveProvider,
     OpenAIRealtimeProvider,
     SessionConfig,
+    registry,
 )
 from session_registry import SessionConflictError, SessionRegistry, SessionSnapshot
 from telemetry import CallTelemetry
@@ -84,6 +92,17 @@ from udp_transport import UdpAudioProtocol as _UdpAudioProtocol
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
+
+# Late-bound factories at the composition root preserve adapter injection for embedders.
+for provider_id, factory, model_env, voice_env in (
+    ("gemini", lambda *args: GeminiLiveProvider(*args), "GEMINI_LIVE_MODEL", "GEMINI_VOICE"),
+    ("openai", lambda *args: OpenAIRealtimeProvider(*args), "OPENAI_REALTIME_MODEL", "OPENAI_VOICE"),
+):
+    spec = registry.get_provider(provider_id)
+    registry.register_provider(replace(
+        spec, factory=factory, default_model=os.getenv(model_env, spec.default_model),
+        default_voice=os.getenv(voice_env, spec.default_voice),
+    ), replace=True)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -126,7 +145,7 @@ async def lifespan(app: FastAPI):
                 await hub.stop_native_endpoints()
         finally:
             tasks = [protocol._consumer]
-            for task in (hub._pacer_task, hub._metrics_task, *hub._ui_audio_tasks.values()):
+            for task in (hub._pacer_task, hub._metrics_task, hub._ui_telemetry_task, *hub._ui_audio_tasks.values()):
                 if task:
                     task.cancel()
                     tasks.append(task)
@@ -141,12 +160,15 @@ async def lifespan(app: FastAPI):
             hub._ui_audio_queues.clear()
             hub._ui_send_locks.clear()
             hub.ui_clients.clear()
+            hub._ui_telemetry_task = None
+            hub.telemetry.live_enabled = False
             hub.monitor_clients.clear()
             hub.udp_transport = None
             hub.telemetry.close()
 
 
 app = FastAPI(title="Audio Use Voice Gateway", lifespan=lifespan)
+app.add_exception_handler(ProcessCaptureUnavailable, process_capture_error)
 
 
 _DEFAULT_TARGET_LEAD_MS = TARGET_LEAD_MS
@@ -169,6 +191,7 @@ class CallHub(CallGateMixin):
         self.active_endpoint_id: Optional[str] = None
         self.preferred_endpoint_id: Optional[str] = None
         self.ui_clients: Set[WebSocket] = set()
+        self._ui_telemetry_task: asyncio.Task[None] | None = None
         self._ui_audio_queues: Dict[WebSocket, asyncio.Queue[UiAudio]] = {}
         self._ui_audio_tasks: Dict[WebSocket, asyncio.Task[None]] = {}
         self._ui_send_locks: dict[WebSocket, asyncio.Lock] = {}
@@ -433,7 +456,24 @@ class CallHub(CallGateMixin):
         for ws in stale:
             self.unregister_ui(ws)
 
+    async def _ui_telemetry_loop(self) -> None:
+        while self.ui_clients:
+            await asyncio.sleep(1.0)
+            if self.ui_clients:
+                endpoint = self.active_audio_endpoint
+                await self.broadcast_ui({
+                    "type": "telemetry", **self.telemetry.live_snapshot(),
+                    "pacer_queue_ms": round(len(self._out_buf) / 32.0, 1),
+                    "active_endpoint_id": self.active_endpoint_id,
+                    "active_endpoint_type": ("desktop_native" if self.active_native_endpoint else
+                                             "desktop" if self.active_endpoint_id in self._desktop_endpoints else
+                                             "hardware" if endpoint else "browser"),
+                })
+
     def register_ui(self, ws: WebSocket) -> None:
+        if not self.ui_clients:
+            self.telemetry.start_live()
+            self._ui_telemetry_task = asyncio.create_task(self._ui_telemetry_loop())
         self.ui_clients.add(ws)
         if ws not in self._ui_audio_queues:
             queue: asyncio.Queue[UiAudio] = asyncio.Queue(maxsize=UI_AUDIO_QUEUE_SIZE)
@@ -443,6 +483,11 @@ class CallHub(CallGateMixin):
 
     def unregister_ui(self, ws: WebSocket) -> None:
         self.ui_clients.discard(ws)
+        if not self.ui_clients:
+            self.telemetry.live_enabled = False
+            task, self._ui_telemetry_task = self._ui_telemetry_task, None
+            if task is not None and task is not asyncio.current_task():
+                task.cancel()
         self.monitor_clients.discard(ws)
         self._ui_audio_queues.pop(ws, None)
         self._ui_send_locks.pop(ws, None)
@@ -664,9 +709,10 @@ class CallHub(CallGateMixin):
                 or timing not in ("now", "next_turn") or type(ttl_ms) is not int or ttl_ms <= 0):
             raise ValueError("Nudge requires request_id, text, valid timing, and a positive integer ttl_ms")
         session = self.registry.get(session_id)
-        supported = (("session",) if session.provider == "gemini" else ("next_turn", "session"))
-        if scope is not None and scope not in supported:
-            raise NudgeScopeError(scope, supported)
+        capabilities = registry.get_provider(session.provider).capabilities
+        supported = capabilities.supported_nudge_scopes if capabilities.supports_nudge else ()
+        if not supported or (scope is not None and scope not in supported):
+            raise NudgeScopeError(scope or "session", supported)
         self._nudge_submitted_at[session_id].setdefault(request_id, asyncio.get_running_loop().time())
         return await self._submit_command(session_id, request_id, "nudge", {
             "request_id": request_id, "text": text, "timing": timing,
@@ -711,9 +757,10 @@ class CallHub(CallGateMixin):
 
         request_id = params["request_id"]
         start = self._nudge_submitted_at[session_id][request_id]
+        scopes = registry.get_provider(session.provider).capabilities.supported_nudge_scopes
         nudge = Nudge(
             request_id, params["text"],
-            params["scope"] or ("session" if session.provider == "gemini" else "next_turn"),
+            params["scope"] or ("next_turn" if "next_turn" in scopes else "session"),
             start + params["ttl_ms"] / 1000,
         )
         if params["timing"] == "next_turn":
@@ -883,14 +930,7 @@ class CallHub(CallGateMixin):
                 self.uplink_agc.reset()
                 self._reset_answer_detector()
 
-                if cfg.provider == "gemini":
-                    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-                    prov: LiveProvider = GeminiLiveProvider(api_key, cfg, cbs)
-                elif cfg.provider == "openai":
-                    api_key = os.getenv("OPENAI_API_KEY", "").strip()
-                    prov = OpenAIRealtimeProvider(api_key, cfg, cbs)
-                else:
-                    raise ValueError(f"Unsupported provider: {cfg.provider}")
+                prov = registry.create_provider(cfg, cbs)
             except Exception:
                 self.registry.finish(session.session_id, failed=True)
                 self._release_endpoint_binding()
@@ -920,7 +960,7 @@ class CallHub(CallGateMixin):
                 raise
             self.registry.set_ready(session.session_id)
             await self.broadcast_ui(
-                {"type": "session", "active": True, "provider": cfg.provider, "model": cfg.model}
+                {"type": "session", "active": True, "provider": cfg.provider, "model": cfg.model, "voice": cfg.voice}
             )
 
     async def _stop_session_locked(self, *, failed: bool = False) -> None:
@@ -980,9 +1020,79 @@ async def index() -> FileResponse:
     return FileResponse(BASE_DIR / "static" / "index.html", headers={"Cache-Control": "no-store"})
 
 
+def desktop_local_allowed(request: Request | None) -> bool:
+    if request is None or request.client is None or request.client.host not in ("127.0.0.1", "::1"):
+        return False
+    hosts = request.headers.getlist("host")
+    origins = request.headers.getlist("origin")
+    if len(hosts) != 1 or not re.fullmatch(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", hosts[0]):
+        return False
+    parsed = urlsplit(f"http://{hosts[0]}")
+    try:
+        if parsed.port is not None and not 1 <= parsed.port <= 65535:
+            return False
+    except ValueError:
+        return False
+    return not origins or origins == [f"{request.scope.get('scheme', 'http')}://{hosts[0]}"]
+
+
+@app.middleware("http")
+async def desktop_security(request: Request, call_next):
+    # Check before body validation or native work, including unknown desktop routes.
+    if request.scope["path"].startswith("/api/desktop/") and not desktop_local_allowed(request):
+        return JSONResponse({"detail": "Desktop console requires a same-origin loopback client"}, status_code=403)
+    return await call_next(request)
+
+
+@app.get("/api/providers")
+async def providers() -> Dict[str, Any]:
+    return {"providers": registry.list_public_providers()}
+
+
+@app.get("/api/desktop/doctor")
+async def desktop_health() -> Dict[str, Any]:
+    return await asyncio.to_thread(desktop_doctor)
+
+
+@app.get("/api/desktop/targets")
+async def desktop_targets(preset: str | None = None) -> Dict[str, Any]:
+    async def enumerate_targets():
+        try:
+            targets = await asyncio.to_thread(platform_targets, preset)
+        except ValueError:
+            raise HTTPException(422, "Unknown desktop target preset") from None
+        return {"targets": [target.snapshot() for target in targets], "presets": list(DESKTOP_PRESETS)}
+
+    return await desktop_operation(enumerate_targets())
+
+
+@app.post("/api/desktop/start")
+async def desktop_start(body: dict[str, Any]) -> Dict[str, Any]:
+    if "request_id" in body:
+        raise HTTPException(422, "Unexpected desktop parameters")
+    _, target, playback, allow = validate_desktop_start(body)
+    return await desktop_operation(start_desktop_endpoint(hub, target, playback, allow))
+
+
+@app.post("/api/desktop/stop")
+async def desktop_stop(body: dict[str, Any]) -> Dict[str, Any]:
+    endpoint_id = body.get("endpoint_id")
+    if set(body) != {"endpoint_id"} or not isinstance(endpoint_id, str) or not endpoint_id.strip():
+        raise HTTPException(422, "Expected an endpoint ID")
+
+    async def stop():
+        if not await hub.unregister_native_endpoint(endpoint_id):
+            raise HTTPException(404, "Native desktop endpoint not found")
+        return {"endpoint_id": endpoint_id, "status": "stopped"}
+
+    return await desktop_operation(stop())
+
+
 @app.get("/api/defaults")
-async def defaults() -> Dict[str, Any]:
+async def defaults(request: Request = None) -> Dict[str, Any]:
     return {
+        "providers": registry.list_public_providers(),
+        "desktop_local_allowed": desktop_local_allowed(request),
         "gemini_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
         "openai_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
         "gemini_model": os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live"),
@@ -1082,6 +1192,9 @@ async def ws_ui(ws: WebSocket) -> None:
                 "active_id": hub.active_endpoint_id,
                 "endpoints": hub.endpoints_snapshot(),
                 "session_active": hub.provider is not None,
+                "provider": hub.active_cfg.provider if hub.active_cfg else None,
+                "model": hub.active_cfg.model if hub.active_cfg else None,
+                "voice": hub.active_cfg.voice if hub.active_cfg else None,
                 "call_state": hub.call_state,
                 "gate_mode": hub.gate_mode,
                 "provider_sleeping": hub._provider_needs_reconnect,
@@ -1098,6 +1211,7 @@ async def ws_ui(ws: WebSocket) -> None:
                 raw = msg["bytes"]
                 if (raw[0] == WS_FRAME_UPLINK_CALLER and 1 < len(raw) <= MAX_WS_PAYLOAD and len(raw) % 2 == 1
                         and hub.active_native_endpoint is None and hub._bound_endpoint_id is None):
+                    hub.telemetry.on_uplink_frame("browser", raw[1:], pcm16_rms(raw[1:]))
                     await hub.forward_uplink(raw[1:])
             elif "text" in msg and msg["text"]:
                 try:
@@ -1111,6 +1225,7 @@ async def ws_ui(ws: WebSocket) -> None:
                             voice=data.get("voice", ""),
                             system_prompt=data.get("system_prompt", ""),
                             language=data.get("language", "zh"),
+                            options=data.get("options", {}),
                         )
                         await hub.start_session(
                             cfg,
@@ -1150,7 +1265,10 @@ async def ws_ui(ws: WebSocket) -> None:
                         if txt:
                             session = hub.registry.active
                             if session is not None:
-                                await hub.submit_nudge(session.session_id, uuid4().hex, txt, scope="session")
+                                await hub.submit_nudge(
+                                    session.session_id, uuid4().hex, txt,
+                                    timing=data.get("timing", "now"), scope=data.get("scope", "session"),
+                                )
                             else:
                                 await hub.provider.send_text_nudge(txt)
                             await hub.broadcast_ui(
@@ -1162,7 +1280,7 @@ async def ws_ui(ws: WebSocket) -> None:
                         await hub.send_hook(str(data.get("action", "pulse")))
                 except Exception as exc:
                     message = str(exc)
-                    for name in ("GEMINI_API_KEY", "OPENAI_API_KEY", "GATEWAY_TOKEN"):
+                    for name in {"GATEWAY_TOKEN", *(item.spec.env_key for item in registry.list_providers() if item.spec.env_key)}:
                         secret = os.getenv(name, "").strip()
                         if secret:
                             message = message.replace(secret, "[redacted]")

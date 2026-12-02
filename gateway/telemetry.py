@@ -20,11 +20,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from audio_dsp import pcm16_rms
+
 logger = logging.getLogger("audiouse.metrics")
 
 
 class CallTelemetry:
     def __init__(self, logs_dir: Path, *, enabled: Optional[bool] = None) -> None:
+        self.live_enabled = False
         self.logs_dir = logs_dir
         self.enabled = enabled is not False and os.getenv("AUDIO_USE_DISABLE_LOGS", "0") != "1"
         if self.enabled:
@@ -71,6 +74,32 @@ class CallTelemetry:
         self.disconnect_history: list[Dict[str, Any]] = []
 
         self._write_event("gateway_start", {"run_id": self.run_id, "save_wav": self.save_wav})
+
+    def start_live(self) -> None:
+        self.live_enabled = True
+        self._live_start = time.monotonic()
+        self._live_rx = self._live_tx = self._live_fail = self._live_flush = 0
+        self._live_up_rms = self._live_down_rms = 0
+        self._live_up_at = self._live_down_at = 0.0
+
+    def on_live_downlink(self, pcm16: bytes) -> None:
+        if self.live_enabled:
+            self._live_tx += 1
+            self._live_down_rms, self._live_down_at = pcm16_rms(pcm16), time.monotonic()
+
+    def live_snapshot(self) -> dict[str, Any]:
+        now = time.monotonic()
+        elapsed = max(now - self._live_start, 0.001)
+        snapshot = {
+            "uplink_rms": self._live_up_rms if now - self._live_up_at < 1.5 else 0,
+            "downlink_rms": self._live_down_rms if now - self._live_down_at < 1.5 else 0,
+            "uplink_fps": round(self._live_rx / elapsed, 1),
+            "downlink_fps": round(self._live_tx / elapsed, 1),
+            "tx_fail": self._live_fail, "flushes": self._live_flush,
+        }
+        self._live_start = now
+        self._live_rx = self._live_tx = 0
+        return snapshot
 
     def _write_event(self, event: str, data: Dict[str, Any]) -> None:
         if not self.enabled:
@@ -186,6 +215,9 @@ class CallTelemetry:
 
     def on_uplink_frame(self, ep_id: str, pcm16: bytes, rms: int) -> None:
         now = time.monotonic()
+        if self.live_enabled:
+            self._live_rx += 1
+            self._live_up_rms, self._live_up_at = rms, now
         if self._rx_last_ts is not None:
             gap_ms = (now - self._rx_last_ts) * 1000.0
             if gap_ms > self._rx_gap_max_ms and gap_ms < 5000.0:
@@ -217,6 +249,11 @@ class CallTelemetry:
     def on_downlink_frame_sent(
         self, ep_id: str, pcm16: bytes, send_ms: float, queue_bytes: int, ok: bool
     ) -> None:
+        if self.live_enabled:
+            if ok:
+                self.on_live_downlink(pcm16)
+            else:
+                self._live_fail += 1
         if ok:
             self._tx_frames += 1
             self._tx_bytes += len(pcm16)
@@ -240,6 +277,8 @@ class CallTelemetry:
                     pass
 
     def on_flush(self, dropped_bytes: int) -> None:
+        if self.live_enabled:
+            self._live_flush += 1
         self._flushes += 1
         self._write_event("flush", {"dropped_ms": round(dropped_bytes / 32.0, 1)})
 

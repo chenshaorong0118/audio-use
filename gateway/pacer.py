@@ -146,6 +146,8 @@ async def _send_frame(
         hub.telemetry.on_downlink_frame_sent(
             ep_id or "udp", frame, (loop.time() - t0) * 1000.0, len(hub._out_buf), ok
         )
+    if not external and hub.ui_clients:
+        hub.telemetry.on_live_downlink(frame)
     if generation == hub._pacer_gen and hub._out_epoch == hub.stream_epoch:
         hub._last_downlink_sent_at = loop.time()
         if ok and external and on_sent is not None:

@@ -12,7 +12,7 @@ from typing import Any, Dict, Optional
 import websockets
 
 from audio_dsp import StreamingResampler
-from .base import AudioStream, LiveCallbacks, LiveProvider, Nudge, NudgeScope, SessionConfig, TranscriptUpdate
+from .base import ProviderCapabilities, AudioStream, LiveCallbacks, LiveProvider, Nudge, NudgeScope, SessionConfig, TranscriptUpdate
 
 logger = logging.getLogger("callstick.gemini")
 
@@ -38,6 +38,7 @@ def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
 class GeminiLiveProvider(LiveProvider):
     """Bridges 16kHz PCM16 audio <-> Gemini Live API (16kHz in / 24kHz out)."""
 
+    CAPABILITIES: ProviderCapabilities = ProviderCapabilities(supported_nudge_scopes=("session",))
     PROVIDES_TRANSCRIPT_METADATA = True
     SUPPORTED_NUDGE_SCOPES: tuple[NudgeScope, ...] = ("session",)
 
