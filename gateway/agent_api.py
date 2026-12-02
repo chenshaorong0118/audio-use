@@ -12,7 +12,7 @@ import os
 import secrets
 import subprocess
 import tempfile
-from collections.abc import AsyncGenerator, Awaitable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -24,6 +24,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from command_queue import IdempotencyConflictError
 from endpoints import AudioEndpoint
+from endpoints.macos_capture import list_targets
+from endpoints.native_desktop import DESKTOP_PRESETS, AmbiguousTarget, CaptureUnavailable, TargetNotFound
 from events import CommandKind, CommandReceipt, SessionEvent
 from protocol import validate_command
 from providers import SessionConfig
@@ -195,6 +197,7 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
     start_tasks: set[asyncio.Task[None]] = set()
     starts: dict[str, tuple[bytes, asyncio.Future[SessionSnapshot | int]]] = {}
     hooks: dict[tuple[str, str], tuple[str, asyncio.Task[dict[str, str]]]] = {}
+    desktop_requests: dict[str, tuple[tuple, asyncio.Task[dict[str, Any]]]] = {}
 
     def close_event_streams() -> None:
         nonlocal streams_closed
@@ -212,6 +215,7 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
                 task.cancel()
             await asyncio.gather(*start_tasks, return_exceptions=True)
             await asyncio.gather(*(task for _, task in hooks.values()), return_exceptions=True)
+            await asyncio.gather(*(task for _, task in desktop_requests.values()), return_exceptions=True)
 
     app = FastAPI(title="Audio Use Agent API", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.registry = hub.registry
@@ -246,6 +250,87 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
             "gemini": {"key_configured": bool(os.getenv("GEMINI_API_KEY", "").strip())},
         }}
 
+    async def desktop_operation(operation: Awaitable[dict[str, Any]]) -> dict[str, Any]:
+        try:
+            return await operation
+        except TargetNotFound as exc:
+            raise HTTPException(404, str(exc)) from None
+        except AmbiguousTarget as exc:
+            raise HTTPException(409, str(exc)) from None
+        except CaptureUnavailable as exc:
+            raise HTTPException(503, str(exc)) from None
+        except HTTPException:
+            raise
+        except Exception:
+            _logger.exception("Native desktop operation failed")
+            raise HTTPException(503, "Native desktop audio unavailable") from None
+
+    @app.get("/v1/desktop/targets")
+    async def desktop_targets(preset: str | None = None) -> dict[str, Any]:
+        async def enumerate_targets() -> dict[str, Any]:
+            try:
+                items = await asyncio.to_thread(list_targets, preset)
+            except ValueError:
+                raise HTTPException(422, "Unknown desktop target preset") from None
+            return {"targets": [target.snapshot() for target in items]}
+
+        return await desktop_operation(enumerate_targets())
+
+    async def desktop_request(
+        request_id: str, fingerprint: tuple, operation: Callable[[], Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        if request_id in desktop_requests:
+            previous, task = desktop_requests[request_id]
+            if previous != fingerprint:
+                raise HTTPException(409, "Request ID already used with different parameters")
+        else:
+            if streams_closed:
+                raise HTTPException(503, "Gateway is shutting down")
+            task = asyncio.create_task(desktop_operation(operation()))
+            desktop_requests[request_id] = fingerprint, task
+        return await asyncio.shield(task)
+
+    @app.post("/v1/desktop/endpoints", status_code=201)
+    async def desktop_start(body: dict[str, Any]) -> dict[str, Any]:
+        selectors = body.keys() & {"pid", "target", "preset"}
+        request_id = _request_id(body, {"pid", "target", "preset", "playback_device"})
+        if len(selectors) != 1:
+            raise HTTPException(422, "Specify exactly one of pid, target, or preset")
+        selector = next(iter(selectors))
+        target = body[selector]
+        if selector == "pid":
+            if type(target) is not int or target <= 0:
+                raise HTTPException(422, "Expected a positive PID")
+        elif not isinstance(target, str) or not target.strip():
+            raise HTTPException(422, "Expected a target name or preset")
+        else:
+            target = target.strip()
+            if selector == "preset" and target.casefold() not in DESKTOP_PRESETS:
+                raise HTTPException(422, "Unknown desktop target preset")
+        playback = body.get("playback_device")
+        if playback is not None and not (
+            (type(playback) is int and playback >= 0) or (isinstance(playback, str) and playback.strip())
+        ):
+            raise HTTPException(422, "Expected a playback device name or nonnegative index")
+
+        async def start() -> dict[str, Any]:
+            endpoint = await hub.start_native_endpoint(target, playback=playback)
+            return {**endpoint.snapshot(), "endpoint_id": endpoint.endpoint_id, "request_id": request_id,
+                    "capabilities": asdict(endpoint.capabilities)}
+
+        return await desktop_request(request_id, ("start", selector, target, playback), start)
+
+    @app.post("/v1/desktop/endpoints/{endpoint_id}/stop")
+    async def desktop_stop(endpoint_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        request_id = _request_id(body, set())
+
+        async def stop() -> dict[str, Any]:
+            if not await hub.unregister_native_endpoint(endpoint_id):
+                raise HTTPException(404, "Native desktop endpoint not found")
+            return {"endpoint_id": endpoint_id, "request_id": request_id, "status": "stopped"}
+
+        return await desktop_request(request_id, ("stop", endpoint_id), stop)
+
     async def start_worker(
         request_id: str, admitted: asyncio.Future[SessionSnapshot | int],
         config: SessionConfig, options: dict[str, Any],
@@ -255,6 +340,8 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
             await hub.start_session(config, **options, replace_active=False, on_reserved=admitted.set_result)
         except SessionConflictError:
             failure = 409
+        except KeyError:
+            failure = 404
         except Exception:
             _logger.warning("Agent session failed to start")
         finally:
@@ -268,8 +355,12 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
             "voice": "", "system_prompt": "", "language": "zh",
             "wait_for_answer": True, "ai_speak_first": False, "gate_mode": "auto_smart",
         }
-        request_id = _request_id(body, defaults.keys() | {"provider", "model"})
+        request_id = _request_id(body, defaults.keys() | {"provider", "model", "endpoint_id"})
         params = {**defaults, **{key: value for key, value in body.items() if key != "request_id"}}
+        if "endpoint_id" in params and (
+            not isinstance(params["endpoint_id"], str) or not params["endpoint_id"].strip()
+        ):
+            raise HTTPException(422, "Expected an endpoint ID")
         _validated_command("start", params)
         fingerprint = hashlib.sha256(json.dumps(params, sort_keys=True).encode("ascii")).digest()
         if request_id in starts:
@@ -282,12 +373,16 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
             admitted = asyncio.get_running_loop().create_future()
             starts[request_id] = fingerprint, admitted
             options = {key: params.pop(key) for key in ("wait_for_answer", "ai_speak_first", "gate_mode")}
+            if "endpoint_id" in params:
+                options["endpoint_id"] = params.pop("endpoint_id")
             task = asyncio.create_task(start_worker(request_id, admitted, SessionConfig(**params), options))
             start_tasks.add(task)
             task.add_done_callback(start_tasks.discard)
         result = await asyncio.shield(admitted)
         if isinstance(result, int):
-            detail = "An AI session is already active" if result == 409 else "Session start unavailable"
+            detail = {404: "Endpoint not found", 409: "An AI session is already active"}.get(
+                result, "Session start unavailable",
+            )
             raise HTTPException(result, detail)
         return {
             "session_id": result.session_id, "state": result.state, "gate_state": result.gate_state,

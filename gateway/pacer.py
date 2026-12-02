@@ -111,13 +111,18 @@ async def _send_frame(
     loop = asyncio.get_running_loop()
     packet = bytes([WS_FRAME_DOWNLINK_AI]) + frame
     ep = hub.active_endpoint
+    native = hub.active_native_endpoint
     ep_id = ep.endpoint_id if ep else hub.active_endpoint_id
     udp_peer = hub.udp_peers.get(ep_id) if ep_id else None
     t0 = loop.time()
     ok = False
-    external = bool(ep or (udp_peer and hub.udp_transport))
+    external = bool(native or ep or (udp_peer and hub.udp_transport) or hub._bound_endpoint_id)
     browser_dtmf = dtmf and not external
-    if udp_peer and hub.udp_transport:
+    if native is not None:
+        if generation != hub._pacer_gen or hub._out_epoch != hub.stream_epoch:
+            return False
+        ok = native.enqueue_playback(frame, epoch=hub.stream_epoch)
+    elif udp_peer and hub.udp_transport:
         try:
             hub._udp_tx_seq = (hub._udp_tx_seq + 1) & 0xFFFFFFFF
             dgram = UDP_AUDIO_HDR.pack(UDP_MAGIC, UDP_TYPE_DOWNLINK, 0, hub._udp_tx_seq) + frame
@@ -145,7 +150,7 @@ async def _send_frame(
         hub._last_downlink_sent_at = loop.time()
         if ok and external and on_sent is not None:
             on_sent()
-        if not browser_dtmf:
+        if not browser_dtmf and (native or ep or udp_peer or hub._bound_endpoint_id is None):
             hub._enqueue_ui_audio(packet, on_sent=on_sent if not external else None)
         return ok
     return False
@@ -274,7 +279,8 @@ async def flush_downlink(hub: Any, *, wait_for_repeat: bool = True) -> FlushStat
             hub._out_event.set()
 
 
-async def _flush_downlink(hub: Any, wait_for_repeat: bool) -> FlushStatus:
+def discard_downlink(hub: Any) -> None:
+    """Clear software buffers before a flush or when removing a local route."""
     dropped = len(hub._out_buf)
     hub._out_buf.clear()
     hub._playback.clear()
@@ -291,7 +297,11 @@ async def _flush_downlink(hub: Any, wait_for_repeat: bool) -> FlushStatus:
             queue.get_nowait()
     hub.telemetry.on_flush(dropped)
 
+
+async def _flush_downlink(hub: Any, wait_for_repeat: bool) -> FlushStatus:
+    discard_downlink(hub)
     ep = hub.active_endpoint
+    native = hub.active_native_endpoint
     ep_id = ep.endpoint_id if ep else hub.active_endpoint_id
     udp_peer = hub.udp_peers.get(ep_id) if ep_id else None
     if hub._udp_flush_handle is not None:
@@ -332,6 +342,12 @@ async def _flush_downlink(hub: Any, wait_for_repeat: bool) -> FlushStatus:
                 await asyncio.wait_for(ep.ws.send_text(json.dumps({"type": "flush"})), WS_SEND_TIMEOUT)
             except Exception:
                 ws_ok = False
+    native_status: FlushStatus | None = None
+    if native is not None:
+        try:
+            native_status = await native.flush(hub.stream_epoch)
+        except Exception:
+            native_status = "outcome_unknown"
     ui_sent, ui_ok = await hub._flush_ui_audio()
     if repeat is not None:
         if not wait_for_repeat and not repeat.done():
@@ -339,6 +355,8 @@ async def _flush_downlink(hub: Any, wait_for_repeat: bool) -> FlushStatus:
         udp_ok = (await asyncio.shield(repeat)) and udp_ok
     if not udp_ok or not ws_ok or not ui_ok:
         return "outcome_unknown"
+    if native_status is not None:
+        return native_status
     if ep or repeat is not None or ui_sent:
         return "flush_sent"
     return "flush_completed"

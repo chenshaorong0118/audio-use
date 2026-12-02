@@ -37,8 +37,13 @@ from call_gate import CallGateMixin
 from command_queue import CommandQueue
 from endpoints import AudioEndpoint, EndpointConnAdapter
 from endpoints.base import FlushStatus
+from endpoints.macos_capture import MacOSCaptureEndpoint
+from endpoints.native_desktop import DesktopTarget, NativeDesktopEndpoint
 from events import CommandKind, CommandReceipt, CommandStatus, TranscriptUpdate
-from pacer import DtmfSegment, PlaybackProgress, PlaybackTracker, finish_dtmf, flush_downlink, run_downlink_pacer
+from pacer import (
+    DtmfSegment, PlaybackProgress, PlaybackTracker, discard_downlink, finish_dtmf, flush_downlink,
+    run_downlink_pacer,
+)
 from protocol import (
     BURST_STEP_S,
     CHUNK_FRAME_BYTES,
@@ -106,6 +111,7 @@ async def lifespan(app: FastAPI):
     transport, protocol = await loop.create_datagram_endpoint(
         lambda: UdpAudioProtocol(loop), local_addr=(host, udp_port)
     )
+    hub._native_closing = False
     logger.info("UDP 20ms audio transport listening on %s:%d", host, udp_port)
     try:
         yield
@@ -114,7 +120,10 @@ async def lifespan(app: FastAPI):
         transport.close()
         protocol._consumer.cancel()
         try:
-            await hub.stop_session()
+            try:
+                await hub.stop_session()
+            finally:
+                await hub.stop_native_endpoints()
         finally:
             tasks = [protocol._consumer]
             for task in (hub._pacer_task, hub._metrics_task, *hub._ui_audio_tasks.values()):
@@ -149,6 +158,10 @@ class CallHub(CallGateMixin):
         self.endpoints: Dict[str, EndpointConn] = {}
         self._desktop_endpoints: set[str] = set()
         self._audio_endpoints: Dict[str, AudioEndpoint] = {}
+        self._native_endpoints: dict[str, NativeDesktopEndpoint] = {}
+        self._native_lock = asyncio.Lock()
+        self._native_closing = False
+        self._bound_endpoint_id: str | None = None
         self.registry = SessionRegistry()
         self._commands: dict[str, CommandQueue] = {}
         self._nudge_submitted_at: dict[str, dict[str, float]] = {}
@@ -216,6 +229,86 @@ class CallHub(CallGateMixin):
     def active_audio_endpoint(self) -> Optional[AudioEndpoint]:
         return self._audio_endpoints.get(self.active_endpoint_id) if self.active_endpoint_id else None
 
+    @property
+    def active_native_endpoint(self) -> NativeDesktopEndpoint | None:
+        return self._native_endpoints.get(self.active_endpoint_id or "")
+
+    async def start_native_endpoint(
+        self, target: DesktopTarget | str | int, *, playback: str | int | None = None,
+    ) -> NativeDesktopEndpoint:
+        async def on_pcm(pcm: bytes) -> None:
+            if self.active_native_endpoint is endpoint:
+                self.telemetry.on_uplink_frame(endpoint.endpoint_id, pcm, pcm16_rms(pcm))
+                await self.forward_uplink(pcm)
+
+        endpoint = MacOSCaptureEndpoint(target, on_pcm=on_pcm, playback=playback)
+        await self.register_native_endpoint(endpoint)
+        return endpoint
+
+    async def register_native_endpoint(self, endpoint: NativeDesktopEndpoint) -> None:
+        async with self._native_lock:
+            if self._native_closing:
+                raise RuntimeError("Gateway is shutting down")
+            ep_id = endpoint.endpoint_id
+            if ep_id in self._audio_endpoints:
+                raise ValueError("Endpoint ID already registered")
+            await endpoint.start()
+            if ep_id in self._audio_endpoints:
+                await endpoint.stop()
+                raise ValueError("Endpoint ID already registered")
+
+            def reset_uplink() -> None:
+                if self.active_native_endpoint is endpoint:
+                    self._call_generation += 1
+                    self._reset_answer_detector()
+
+            endpoint.on_capture_reset = reset_uplink
+            self._audio_endpoints[ep_id] = self._native_endpoints[ep_id] = endpoint
+            self._desktop_endpoints.add(ep_id)
+            if self.active_endpoint_id is None:
+                discard_downlink(self)
+                self._select_endpoint(ep_id)
+            self.telemetry.on_endpoint_connect(ep_id, "local", self.active_endpoint_id)
+        await self.broadcast_devices()
+
+    async def unregister_native_endpoint(self, ep_id: str) -> bool:
+        async with self._native_lock:
+            endpoint = self._native_endpoints.pop(ep_id, None)
+            if endpoint is None:
+                return False
+            del self._audio_endpoints[ep_id]
+            endpoint.on_capture_reset = None
+            self._desktop_endpoints.discard(ep_id)
+            if self.preferred_endpoint_id == ep_id:
+                self.preferred_endpoint_id = None
+            if self.active_endpoint_id == ep_id:
+                discard_downlink(self)
+                self._select_endpoint(self._bound_endpoint_id or next(iter(self._audio_endpoints), None))
+            try:
+                await endpoint.stop()
+            finally:
+                self.telemetry.on_endpoint_disconnect(ep_id, None, "native endpoint stopped")
+        await self.broadcast_devices()
+        return True
+
+    async def stop_native_endpoints(self) -> None:
+        self._native_closing = True
+        async with self._native_lock:
+            ids = tuple(self._native_endpoints)
+        results = await asyncio.gather(*(self.unregister_native_endpoint(ep_id) for ep_id in ids),
+                                       return_exceptions=True)
+        for result in results:
+            if isinstance(result, Exception):
+                logger.error("Native endpoint shutdown failed", exc_info=result)
+
+    def _select_endpoint(self, ep_id: str | None) -> None:
+        self.active_endpoint_id = ep_id
+        self._call_generation += 1
+        finish_dtmf(self)
+        self._reset_answer_detector()
+        self._hardware_was_active = False
+        self._hardware_idle_since = None
+
     def endpoints_snapshot(self) -> List[Dict[str, Any]]:
         items = []
         for ep_id, ep in self.endpoints.items():
@@ -223,9 +316,14 @@ class CallHub(CallGateMixin):
             st["id"] = ep_id
             st["active"] = (ep_id == self.active_endpoint_id)
             items.append(st)
+        items.extend({**ep.snapshot(), "active": ep_id == self.active_endpoint_id}
+                     for ep_id, ep in self._native_endpoints.items())
         return items
 
     def active_device_status(self) -> Dict[str, Any]:
+        native = self.active_native_endpoint
+        if native is not None:
+            return native.snapshot()
         ep = self.active_endpoint
         if not ep:
             return {"connected": False}
@@ -235,8 +333,10 @@ class CallHub(CallGateMixin):
         return st
 
     def register_endpoint(self, ws: WebSocket, requested_id: str, kind: str = "") -> str:
-        old_active = self.active_endpoint
+        old_active = self.active_audio_endpoint
         ep_id = requested_id.strip() or "device"
+        if ep_id in self._native_endpoints:
+            ep_id = f"ws-{uuid4().hex}"
         connection = EndpointConn(endpoint_id=ep_id, ws=ws, status={"connected": True, "board": ep_id})
         self.endpoints[ep_id] = connection
         if kind == "desktop":
@@ -244,13 +344,13 @@ class CallHub(CallGateMixin):
         else:
             self._desktop_endpoints.discard(ep_id)
         self._audio_endpoints[ep_id] = EndpointConnAdapter(connection, send_timeout=WS_SEND_TIMEOUT)
-        if self.preferred_endpoint_id == ep_id:
+        if self._bound_endpoint_id is None and (
+            self.preferred_endpoint_id == ep_id
+            or self.active_endpoint_id not in self._audio_endpoints
+            or (self.preferred_endpoint_id is None and ep_id == "sticks3" and not self.active_native_endpoint)
+        ):
             self.active_endpoint_id = ep_id
-        elif not self.active_endpoint_id or self.active_endpoint_id not in self.endpoints:
-            self.active_endpoint_id = ep_id
-        elif self.preferred_endpoint_id is None and ep_id == "sticks3":
-            self.active_endpoint_id = ep_id
-        if old_active is not self.active_endpoint:
+        if old_active is not self.active_audio_endpoint:
             self._call_generation += 1
             self._reset_answer_detector()
             self._hardware_was_active = False
@@ -267,24 +367,18 @@ class CallHub(CallGateMixin):
         self.udp_peers.pop(ep_id, None)
         self._udp_rx_last_seq.pop(ep_id, None)
         if self.active_endpoint_id == ep_id:
-            self.active_endpoint_id = next(iter(self.endpoints), None)
-            self._call_generation += 1
-            self._reset_answer_detector()
-            self._hardware_was_active = False
-            self._hardware_idle_since = None
+            self._select_endpoint(self._bound_endpoint_id or next(iter(self._audio_endpoints), None))
         return True
 
     async def set_active_endpoint(self, ep_id: str) -> bool:
-        if ep_id not in self.endpoints:
+        if ep_id not in self._audio_endpoints or self._bound_endpoint_id not in (None, ep_id):
             return False
         self.preferred_endpoint_id = ep_id
         if self.active_endpoint_id != ep_id:
             await self.send_flush()
-            self.active_endpoint_id = ep_id
-            self._call_generation += 1
-            self._reset_answer_detector()
-            self._hardware_was_active = False
-            self._hardware_idle_since = None
+            if ep_id not in self._audio_endpoints or self._bound_endpoint_id not in (None, ep_id):
+                return False
+            self._select_endpoint(ep_id)
         await self.broadcast_devices()
         await self.broadcast_ui({"type": "status", "message": f"Switched active endpoint to: {ep_id}"})
         return True
@@ -449,6 +543,7 @@ class CallHub(CallGateMixin):
     ) -> None:
         """Enqueue 16kHz PCM16 for paced 20ms streaming to active endpoint & UI clients."""
         if (not pcm16 or self.call_state == "armed" or self._out_epoch != self.stream_epoch
+                or (self._bound_endpoint_id is not None and self.active_audio_endpoint is None)
                 or (stream_epoch is not None and stream_epoch != self.stream_epoch)
                 or (stream is not None and stream.stream_epoch != self.stream_epoch)):
             return
@@ -494,7 +589,9 @@ class CallHub(CallGateMixin):
     def _start_dtmf(self, pcm: bytes) -> asyncio.Future[CommandStatus]:
         self._ensure_pacer()
         result = asyncio.get_running_loop().create_future()
-        if self._dtmf is not None or self._out_epoch != self.stream_epoch or self.call_state == "armed":
+        if (self._dtmf is not None or self._out_epoch != self.stream_epoch or self.call_state == "armed"
+                or (self._bound_endpoint_id is not None and self.active_audio_endpoint is None)
+                or (self.active_native_endpoint and not self.active_native_endpoint.capabilities.dtmf_inband)):
             result.set_result("accepted")
             return result
         self._dtmf = DtmfSegment(pcm, self.stream_epoch, self.active_endpoint, self.active_endpoint_id, result)
@@ -664,12 +761,15 @@ class CallHub(CallGateMixin):
         *,
         replace_active: bool = True,
         on_reserved: Callable[[SessionSnapshot], None] | None = None,
+        endpoint_id: str | None = None,
     ) -> None:
         if gate_mode not in VALID_GATE_MODES:
             raise ValueError(f"Unsupported gate mode: {gate_mode}")
         async with self._session_start_lock(replace_active) as revision:
             if revision != self._session_revision:
                 return
+            if endpoint_id is not None and endpoint_id not in self._audio_endpoints:
+                raise KeyError(endpoint_id)
             # A reserved non-replacing start has no previous provider to stop.
             # Admit it before waiting for any endpoint I/O.
             reserve_first = not replace_active and on_reserved is not None
@@ -678,6 +778,11 @@ class CallHub(CallGateMixin):
                 self._provider_needs_reconnect = False
             else:
                 await self._stop_session_locked()
+            if endpoint_id is not None:
+                if endpoint_id not in self._audio_endpoints:
+                    raise KeyError(endpoint_id)
+                self._bound_endpoint_id = endpoint_id
+                self._select_endpoint(endpoint_id)
             session = self.registry.start(cfg.provider, cfg.model)
             transcripts = self.registry.transcripts(session.session_id)
             session_id = session.session_id
@@ -781,6 +886,7 @@ class CallHub(CallGateMixin):
                     raise ValueError(f"Unsupported provider: {cfg.provider}")
             except Exception:
                 self.registry.finish(session.session_id, failed=True)
+                self._release_endpoint_binding()
                 raise
 
             self.provider = prov
@@ -832,6 +938,13 @@ class CallHub(CallGateMixin):
         finally:
             if session is not None:
                 self.registry.finish(session.session_id, failed=failed)
+            self._release_endpoint_binding()
+
+    def _release_endpoint_binding(self) -> None:
+        if self._bound_endpoint_id is not None:
+            self._bound_endpoint_id = None
+            if self.active_endpoint_id not in self._audio_endpoints:
+                self._select_endpoint(next(iter(self._audio_endpoints), None))
 
     async def stop_session(self, *, session_id: str | None = None) -> None:
         self._call_generation += 1
@@ -976,7 +1089,8 @@ async def ws_ui(ws: WebSocket) -> None:
                 break
             if "bytes" in msg and msg["bytes"]:
                 raw = msg["bytes"]
-                if raw[0] == WS_FRAME_UPLINK_CALLER and 1 < len(raw) <= MAX_WS_PAYLOAD and len(raw) % 2 == 1:
+                if (raw[0] == WS_FRAME_UPLINK_CALLER and 1 < len(raw) <= MAX_WS_PAYLOAD and len(raw) % 2 == 1
+                        and hub.active_native_endpoint is None and hub._bound_endpoint_id is None):
                     await hub.forward_uplink(raw[1:])
             elif "text" in msg and msg["text"]:
                 try:

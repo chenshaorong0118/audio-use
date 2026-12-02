@@ -1,0 +1,424 @@
+"""Shared process capture, playback buffering, and recovery for desktop endpoints."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import threading
+import time
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Protocol, TypeVar
+from uuid import uuid4
+
+import numpy as np
+
+from .base import EndpointCapabilities, FlushStatus
+
+if __package__ == "gateway.endpoints":
+    from ..audio_dsp import StreamingResampler
+    from ..desktop_audio_bridge import AudioQueue, BLOCK_BYTES, BLOCK_SECONDS, QueueLimits, SAMPLE_RATE
+else:
+    from audio_dsp import StreamingResampler
+    from desktop_audio_bridge import AudioQueue, BLOCK_BYTES, BLOCK_SECONDS, QueueLimits, SAMPLE_RATE
+
+logger = logging.getLogger(__name__)
+_LIMITS = QueueLimits()
+_PRESETS = {
+    "wechat": ("wechat", "weixin", "com.tencent.xinwechat"),
+    "phone": ("phone", "facetime", "avconferenced", "telephonyutilities",
+              "com.apple.mobilephone", "com.apple.facetime", "com.apple.avconferenced",
+              "com.apple.telephonyutilities"),
+    "meeting": ("zoom", "zoom.us", "us.zoom.xos", "teams", "microsoft teams",
+                "com.microsoft.teams", "com.microsoft.teams2", "tencent meeting",
+                "voov meeting", "wemeet", "com.tencent.wemeet", "webex", "com.cisco.webexmeetingsapp"),
+}
+DESKTOP_PRESETS = tuple(_PRESETS)
+
+
+class TargetNotFound(ValueError):
+    pass
+
+
+class AmbiguousTarget(ValueError):
+    pass
+
+
+class CaptureUnavailable(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class DesktopTarget:
+    pid: int
+    name: str
+    bundle_id: str | None = None
+    # Use the platform's process-instance identifier when it is available.
+    instance: int | None = None
+    handle: object = field(default=None, repr=False, compare=False)
+
+    def snapshot(self) -> dict:
+        return {"pid": self.pid, "name": self.name, "bundle_id": self.bundle_id}
+
+    @property
+    def identity(self) -> str:
+        return (self.bundle_id or self.name).casefold()
+
+
+CaptureCallback = Callable[[np.ndarray, float], None]
+PlaybackCallback = Callable[[np.ndarray], None]
+
+
+class CaptureStream(Protocol):
+    @property
+    def capture_failed(self) -> bool: ...
+    def start(self) -> None: ...
+    def stop(self) -> None: ...
+
+
+class PlaybackStream(Protocol):
+    def start(self) -> None: ...
+    def stop(self) -> None: ...
+    def flush(self) -> None: ...
+
+
+_Stream = TypeVar("_Stream", CaptureStream, PlaybackStream)
+
+
+class DesktopBackend(Protocol):
+    def list_targets(self) -> Sequence[DesktopTarget]: ...
+    def open_capture(self, target: DesktopTarget, on_buffer: CaptureCallback) -> CaptureStream: ...
+    def playback_rate(self, device: str | int) -> float: ...
+    def open_playback(self, device: str | int, rate: float, render: PlaybackCallback) -> PlaybackStream: ...
+
+
+def list_targets(backend: DesktopBackend, preset: str | None = None) -> list[DesktopTarget]:
+    aliases = None if preset is None else _PRESETS.get(preset.casefold())
+    if preset is not None and aliases is None:
+        raise ValueError("Unknown preset. Choose wechat, phone, or meeting.")
+    return sorted(
+        (target for target in backend.list_targets()
+         if aliases is None or target.identity in aliases or target.name.casefold() in aliases),
+        key=lambda target: (target.name.casefold(), target.pid),
+    )
+
+
+def resolve_target(backend: DesktopBackend, selector: DesktopTarget | str | int) -> DesktopTarget:
+    if isinstance(selector, DesktopTarget):
+        return selector
+    if isinstance(selector, int):
+        candidates = [target for target in list_targets(backend) if target.pid == selector]
+    else:
+        name = selector.strip().casefold()
+        candidates = list_targets(backend, name) if name in _PRESETS else [
+            target for target in list_targets(backend)
+            if name in (target.name.casefold(), target.identity)
+        ]
+    if not candidates:
+        raise TargetNotFound("No matching audio process. Open the call app and list desktop targets.")
+    if len(candidates) != 1:
+        raise AmbiguousTarget("Multiple audio processes match. List desktop targets and specify a PID.")
+    return candidates[0]
+
+
+class NativeDesktopEndpoint:
+    """Own one process capture stream and an optional independent playback stream."""
+
+    POLL_SECONDS = 0.5
+    WAKE_GAP_SECONDS = 3.0
+    SILENCE_FRAMES = 150
+
+    def __init__(
+        self, target: DesktopTarget | str | int, *,
+        on_pcm: Callable[[bytes], Awaitable[None]], playback: str | int | None, backend: DesktopBackend,
+    ) -> None:
+        self.endpoint_id = f"native-{uuid4().hex}"
+        self.capabilities = EndpointCapabilities(
+            process_isolated=True, capture=True, playback=playback is not None,
+            full_duplex=playback is not None, dtmf_inband=playback is not None,
+            flush_ack=playback is not None,
+        )
+        self._selector = target
+        self.target: DesktopTarget | None = None
+        self._on_pcm = on_pcm
+        self._playback_device = playback
+        self._backend = backend
+        self._lifecycle = asyncio.Lock()
+        self._capture_lock = threading.Lock()
+        self._playback_lock = threading.Lock()
+        self._capture_event = asyncio.Event()
+        self._capture: AudioQueue | None = None
+        self._playback: AudioQueue | None = None
+        self._playback_resampler: StreamingResampler | None = None
+        self._capture_stream: CaptureStream | None = None
+        self._playback_stream: PlaybackStream | None = None
+        self._reader: asyncio.Task | None = None
+        self._monitor: asyncio.Task | None = None
+        self._running = False
+        self._generation = 0
+        self._notified = False
+        self._epoch = 0
+        self._playback_flushing = False
+        self.on_capture_reset: Callable[[], None] | None = None
+        self.capture_failed = False
+        self.silence_warning = False
+
+    def snapshot(self) -> dict:
+        return {
+            "id": self.endpoint_id, "kind": "desktop", "board": "desktop", "capture_mode": "process",
+            "connected": self._running, "target": self.target.snapshot() if self.target else None,
+            "capture_failed": self.capture_failed, "silence_warning": self.silence_warning,
+        }
+
+    async def start(self) -> None:
+        async with self._lifecycle:
+            if self._running:
+                return
+            self.target = await asyncio.to_thread(resolve_target, self._backend, self._selector)
+            self._running = True
+            try:
+                if self._playback_device is not None:
+                    device = self._playback_device
+                    rate = await asyncio.to_thread(self._backend.playback_rate, device)
+                    self._playback = AudioQueue(rate)
+                    self._playback_resampler = StreamingResampler(SAMPLE_RATE, rate)
+                    self._playback_stream = await self._open_stream(
+                        lambda: self._backend.open_playback(device, rate, self._render),
+                    )
+                await self._open_capture(self.target)
+            except BaseException:
+                await self._close_streams()
+                raise
+            self._reader = asyncio.create_task(self._read_capture())
+            self._monitor = asyncio.create_task(self._watch_capture())
+
+    async def _open_capture(self, target: DesktopTarget) -> None:
+        loop = asyncio.get_running_loop()
+        generation = self._generation
+
+        def on_buffer(samples: np.ndarray, rate: float) -> None:
+            self._copy_capture(samples, rate, generation, loop)
+
+        self._capture_stream = await self._open_stream(lambda: self._backend.open_capture(target, on_buffer))
+        self.target = target
+        self.capture_failed = False
+
+    @staticmethod
+    async def _open_stream(open_stream: Callable[[], _Stream]) -> _Stream:
+        def open_and_start() -> _Stream:
+            stream = open_stream()
+            try:
+                stream.start()
+            except BaseException:
+                stream.stop()
+                raise
+            return stream
+
+        task = asyncio.create_task(asyncio.to_thread(open_and_start))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # The native operation can complete after its caller is cancelled.
+            result, = await asyncio.gather(task, return_exceptions=True)
+            if not isinstance(result, BaseException):
+                await asyncio.to_thread(result.stop)
+            raise
+
+    def _copy_capture(self, samples: np.ndarray, rate: float, generation: int, loop) -> None:
+        if not self._capture_lock.acquire(blocking=False):
+            return
+        try:
+            if not self._running or generation != self._generation or not len(samples):
+                return
+            if not math.isfinite(rate) or rate * _LIMITS.queued_ms < 1000:
+                return
+            if self._capture is None or self._capture.sample_rate != rate:
+                self._capture = AudioQueue(rate)
+            # Core Audio owns the source memory. Copy at most one queue's worth.
+            limit = self._capture.max_frames
+            self._capture.dropped_frames += max(0, len(samples) - limit)
+            self._capture.push(samples[-limit:].copy(), time.monotonic())
+            if not self._notified:
+                self._notified = True
+                loop.call_soon_threadsafe(self._capture_event.set)
+        finally:
+            self._capture_lock.release()
+
+    async def _read_capture(self) -> None:
+        pending = bytearray()
+        pending_at = 0.0
+        resampler = None
+        previous = None
+        zero_run = 0
+        while True:
+            await self._capture_event.wait()
+            with self._capture_lock:
+                queue = self._capture
+                generation = self._generation
+                block = queue.pop_block(time.monotonic()) if queue is not None else None
+                if block is None:
+                    self._notified = False
+                    self._capture_event.clear()
+                    continue
+                source = (queue, generation, queue.dropped_frames)
+            samples, captured_at = block
+            if source != previous or captured_at - pending_at > _LIMITS.age_ms / 1000:
+                pending.clear()
+                resampler = StreamingResampler(queue.sample_rate, SAMPLE_RATE)
+                zero_run = 0
+            previous = source
+            if not pending:
+                pending_at = captured_at
+            if samples.ndim == 2:
+                samples = samples.mean(axis=1, dtype=np.float32)
+            pcm = np.rint(np.clip(samples * 32768.0, -32768, 32767)).astype("<i2").tobytes()
+            pending.extend(resampler.process(pcm))
+            while len(pending) >= BLOCK_BYTES:
+                if generation != self._generation or time.monotonic() - pending_at > _LIMITS.age_ms / 1000:
+                    pending.clear()
+                    break
+                frame = bytes(pending[:BLOCK_BYTES])
+                del pending[:BLOCK_BYTES]
+                pending_at += BLOCK_SECONDS
+                zero_run = zero_run + 1 if not any(frame) else 0
+                warning = zero_run >= self.SILENCE_FRAMES
+                if warning and not self.silence_warning:
+                    logger.warning("Capture is all zero. On macOS, check system audio capture permission.")
+                self.silence_warning = warning
+                try:
+                    await self._on_pcm(frame)
+                except Exception:
+                    logger.exception("Native desktop uplink failed")
+            await asyncio.sleep(0)
+
+    async def _close_capture(self) -> None:
+        with self._capture_lock:
+            self._generation += 1
+            self._capture = None
+            self.silence_warning = False
+        stream, self._capture_stream = self._capture_stream, None
+        if stream is not None:
+            if self._running and self.on_capture_reset is not None:
+                self.on_capture_reset()
+            await asyncio.to_thread(stream.stop)
+
+    async def _watch_capture(self) -> None:
+        last_wall, last_mono = time.time(), time.monotonic()
+        while True:
+            await asyncio.sleep(self.POLL_SECONDS)
+            wall, mono = time.time(), time.monotonic()
+            # Wall time detects suspension even if the monotonic clock pauses.
+            woke = (mono - last_mono >= self.WAKE_GAP_SECONDS
+                    or wall - last_wall - (mono - last_mono) >= self.WAKE_GAP_SECONDS)
+            last_wall, last_mono = wall, mono
+            async with self._lifecycle:
+                try:
+                    await self._recover_capture(woke)
+                except Exception:
+                    self.capture_failed = True
+                    logger.exception("Native desktop capture recovery failed")
+                    try:
+                        await self._close_capture()
+                    except Exception:
+                        logger.exception("Could not close failed native capture")
+
+    async def _recover_capture(self, woke: bool) -> None:
+        assert self.target is not None
+        stream = self._capture_stream
+        if woke or (stream is not None and await asyncio.to_thread(lambda: stream.capture_failed)):
+            self.capture_failed = True
+            await self._close_capture()
+        targets = await asyncio.to_thread(self._backend.list_targets)
+        current = next((target for target in targets if target == self.target), None)
+        if current is not None and self._capture_stream is not None:
+            return
+        self.capture_failed = True
+        if self._capture_stream is not None:
+            await self._close_capture()
+        matches = [target for target in targets if target.identity == self.target.identity]
+        replacement = current or (matches[0] if len(matches) == 1 else None)
+        if replacement is not None:
+            await self._open_capture(replacement)
+
+    def enqueue_playback(self, pcm16: bytes, *, epoch: int) -> bool:
+        """Accept gateway PCM without waiting for an output device or callback."""
+        queue = self._playback
+        if not self._running or queue is None or self._playback_flushing or epoch < self._epoch:
+            return False
+        if epoch > self._epoch:
+            self._reset_playback(epoch)
+        limit = int(SAMPLE_RATE * _LIMITS.queued_ms / 1000) * 2
+        pcm = pcm16[:len(pcm16) & ~1]
+        if not pcm:
+            return False
+        if len(pcm) > limit:
+            self._playback_resampler.reset()
+        native = self._playback_resampler.process(pcm[-limit:])
+        samples = np.frombuffer(native, dtype="<i2").astype(np.float32) / 32768
+        with self._playback_lock:
+            queue.push(samples, time.monotonic())
+        return True
+
+    def _render(self, out: np.ndarray) -> None:
+        if not self._playback_lock.acquire(blocking=False):
+            out.fill(0)
+            return
+        try:
+            if self._playback is None:
+                out.fill(0)
+            else:
+                self._playback.pop_into(time.monotonic(), out)
+        finally:
+            self._playback_lock.release()
+
+    async def flush(self, epoch: int) -> FlushStatus:
+        async with self._lifecycle:
+            if not self._running or epoch < self._epoch:
+                return "outcome_unknown"
+            self._reset_playback(epoch)
+            stream = self._playback_stream
+            if stream is not None:
+                self._playback_flushing = True
+                task = asyncio.create_task(asyncio.to_thread(stream.flush))
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    await asyncio.gather(task, return_exceptions=True)
+                    raise
+                except Exception:
+                    logger.exception("Native desktop playback flush failed")
+                    return "outcome_unknown"
+                finally:
+                    self._playback_flushing = False
+            return "flush_completed"
+
+    def _reset_playback(self, epoch: int) -> None:
+        self._epoch = epoch
+        with self._playback_lock:
+            if self._playback is not None:
+                self._playback.clear()
+                self._playback_resampler.reset()
+
+    async def _close_streams(self) -> None:
+        self._running = False
+        try:
+            await self._close_capture()
+        finally:
+            with self._playback_lock:
+                self._playback = None
+                self._playback_resampler = None
+            stream, self._playback_stream = self._playback_stream, None
+            if stream is not None:
+                await asyncio.to_thread(stream.stop)
+
+    async def stop(self) -> None:
+        async with self._lifecycle:
+            tasks = [task for task in (self._reader, self._monitor) if task is not None]
+            for task in tasks:
+                task.cancel()
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                self._reader = self._monitor = None
+                await self._close_streams()

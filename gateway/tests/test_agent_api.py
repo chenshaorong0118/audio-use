@@ -6,16 +6,20 @@ import stat
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import AsyncExitStack, ExitStack
+from functools import partial
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ["AUDIO_USE_DISABLE_LOGS"] = "1"
 
 import agent_api
 import server
+from endpoints.macos_capture import MacOSCaptureEndpoint, list_targets
+from endpoints.native_desktop import DesktopTarget
 from events import TranscriptUpdate
+from gateway.tests.test_macos_capture import FakeBackend, wait_until
 
 
 TOKEN = "agent-test-token"
@@ -84,6 +88,130 @@ class AgentApiTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.hub = server.CallHub()
         self.app = agent_api.create_agent_app(self.hub, token=TOKEN)
+
+    async def test_desktop_targets_and_idempotent_start_stop(self):
+        backend = FakeBackend()
+        self.addAsyncCleanup(self.hub.stop_native_endpoints)
+        targets_path = "/v1/desktop/targets?preset=wechat"
+        start_path = "/v1/desktop/endpoints"
+        start = {"request_id": "create-desktop", "pid": 1, "playback_device": 0}
+        with patch.object(agent_api, "list_targets", partial(list_targets, backend=backend)), patch.object(
+            server, "MacOSCaptureEndpoint", partial(MacOSCaptureEndpoint, backend=backend),
+        ):
+            self.assertEqual((await asgi_request(self.app, targets_path, token=None))[0], 401)
+            self.assertEqual((await asgi_request(self.app, start_path, body=start, token=None))[0], 401)
+            code, result = await asgi_request(self.app, targets_path)
+            self.assertEqual((code, result), (200, {"targets": [backend.targets[0].snapshot()]}))
+            self.assertEqual((await asgi_request(self.app, targets_path + "x"))[0], 422)
+            self.assertEqual((await asgi_request(self.app, start_path, body={"pid": 1}))[0], 422)
+            self.assertEqual((await asgi_request(self.app, start_path, body={**start, "preset": "wechat"}))[0], 422)
+            backend.targets.append(DesktopTarget(2, "Weixin"))
+            ambiguous = {"request_id": "ambiguous", "preset": "wechat"}
+            self.assertEqual((await asgi_request(self.app, start_path, body=ambiguous))[0], 409)
+            first, replay = await asyncio.gather(*(asgi_request(self.app, start_path, body=start) for _ in range(2)))
+            self.assertEqual(first, replay)
+            code, result = first
+            self.assertEqual(code, 201)
+            self.assertEqual(len(backend.captures), 1)
+            endpoint_id = result["endpoint_id"]
+            self.assertTrue(result["capabilities"]["process_isolated"])
+            self.assertTrue(result["capabilities"]["playback"])
+            self.assertEqual(self.hub.active_endpoint_id, endpoint_id)
+            self.assertEqual(self.hub._target_lead_ms(), 90)
+            with patch.object(server, "TARGET_LEAD_MS", 12):
+                self.assertEqual(self.hub._target_lead_ms(), 12)
+            self.assertEqual((await asgi_request(self.app, start_path, body={**start, "pid": 2}))[0], 409)
+            _, snapshot = await asgi_request(self.app, "/v1/endpoints")
+            self.assertEqual(snapshot["endpoints"][0]["capture_mode"], "process")
+
+            stop_path = f"{start_path}/{endpoint_id}/stop"
+            stop = {"request_id": "stop-desktop"}
+            self.assertEqual((await asgi_request(self.app, stop_path, body=stop, token=None))[0], 401)
+            self.assertEqual((await asgi_request(self.app, stop_path, body=start))[0], 422)
+            first, replay = await asyncio.gather(*(asgi_request(self.app, stop_path, body=stop) for _ in range(2)))
+            self.assertEqual(first, replay)
+            self.assertEqual((first[0], first[1]["status"]), (200, "stopped"))
+            self.assertEqual((await asgi_request(self.app, start_path, body={**start, **stop}))[0], 409)
+            self.assertTrue(backend.captures[0].stopped)
+            backend.playback.stop.assert_called_once()
+            self.assertNotIn(endpoint_id, self.hub.audio_endpoints)
+
+    async def test_native_binding_routes_pcm_and_preserves_session_and_cursor_on_restart(self):
+        backend = FakeBackend()
+        self.addAsyncCleanup(self.hub.stop_native_endpoints)
+        ws = AsyncMock()
+        self.hub.register_endpoint(ws, "sticks3")
+        with patch.object(server, "MacOSCaptureEndpoint", partial(MacOSCaptureEndpoint, backend=backend)):
+            endpoint = await self.hub.start_native_endpoint(1, playback="virtual")
+        self.assertEqual(self.hub.active_endpoint_id, "sticks3")
+        body = {"request_id": "bind", "provider": "gemini", "model": "fake", "wait_for_answer": False}
+        self.assertEqual((await asgi_request(self.app, "/v1/sessions", body={**body, "endpoint_id": "missing"}))[0], 404)
+        start_gate = asyncio.Event()
+        start_gate.set()
+        provider = Provider(start_gate)
+        provider.send_audio_16k = AsyncMock()
+        async with AsyncExitStack() as resources:
+            await resources.enter_async_context(self.app.router.lifespan_context(self.app))
+            factory = resources.enter_context(patch.object(server, "GeminiLiveProvider", return_value=provider))
+            code, started = await asgi_request(self.app, "/v1/sessions", body={**body, "endpoint_id": endpoint.endpoint_id})
+            self.assertEqual(code, 202)
+            session_id = started["session_id"]
+            await wait_until(lambda: self.hub.registry.get(session_id).state == "ready")
+            self.assertFalse(await self.hub.set_active_endpoint("sticks3"))
+            self.hub.register_endpoint(AsyncMock(), "another")
+            self.assertEqual(self.hub.active_endpoint_id, endpoint.endpoint_id)
+            stream = backend.captures[0]
+            stream.emit(0.5)
+            await wait_until(lambda: provider.send_audio_16k.await_count == 1)
+            self.assertEqual(len(provider.send_audio_16k.await_args.args[0]), 640)
+            callbacks = factory.call_args.args[2]
+            await callbacks.on_transcript_metadata(TranscriptUpdate("caller", "before", final=True))
+            path = f"/v1/sessions/{session_id}"
+            _, before = await asgi_request(self.app, path)
+
+            async with self.hub._lock:
+                stream.emit(0.25)
+                await wait_until(self.hub._uplink_lock.locked)
+                backend.targets = [DesktopTarget(42, "WeChat", "com.tencent.xinWeChat", 202)]
+                await wait_until(lambda: endpoint.target.pid == 42 and backend.captures[-1].started)
+            stream.emit(0.25)
+            backend.captures[-1].emit(0.5)
+            await wait_until(lambda: provider.send_audio_16k.await_count == 2)
+            self.assertTrue(stream.stopped)
+            self.assertIs(self.hub.provider, provider)
+            self.assertEqual(self.hub.registry.active.session_id, session_id)
+            await callbacks.on_transcript_metadata(TranscriptUpdate("assistant", "after", final=True))
+            _, after = await asgi_request(self.app, f"{path}?after_seq={before['next_cursor']}")
+            self.assertEqual([event["text"] for event in after["events"]], ["after"])
+
+            await self.hub.broadcast_audio_downlink(b"\x00\x40" * 320)
+            await wait_until(lambda: endpoint._playback.queued_frames > 0)
+            ws.send_bytes.assert_not_awaited()
+            code, stopped = await asgi_request(self.app, f"{path}/stop", body={"request_id": "stop"})
+            self.assertEqual((code, stopped["status"]), (200, "flush_completed"))
+            self.assertEqual(endpoint._playback.queued_frames, 0)
+        for task in (self.hub._pacer_task, self.hub._metrics_task):
+            task.cancel()
+        await asyncio.gather(self.hub._pacer_task, self.hub._metrics_task, return_exceptions=True)
+
+    async def test_gateway_shutdown_releases_native_streams(self):
+        backend = FakeBackend()
+        transport = Mock()
+        consumer = asyncio.create_task(asyncio.sleep(60))
+        protocol = Mock(_consumer=consumer)
+        with patch.object(server, "hub", self.hub), patch.object(
+            server, "MacOSCaptureEndpoint", partial(MacOSCaptureEndpoint, backend=backend),
+        ), patch.object(
+            asyncio.get_running_loop(), "create_datagram_endpoint",
+            AsyncMock(return_value=(transport, protocol)),
+        ):
+            async with server.lifespan(server.app):
+                await self.hub.start_native_endpoint(1, playback="virtual")
+        transport.close.assert_called_once()
+        self.assertTrue(consumer.cancelled())
+        self.assertTrue(backend.captures[0].stopped)
+        backend.playback.stop.assert_called_once()
+        self.assertEqual(self.hub.audio_endpoints, {})
 
     async def test_diagnostics_requires_auth_and_only_reports_key_presence(self):
         path = "/v1/diagnostics"

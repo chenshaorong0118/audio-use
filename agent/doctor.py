@@ -8,6 +8,7 @@ import os
 import platform
 import re
 import shutil
+import sys
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
@@ -187,7 +188,7 @@ def _has_module(name: str) -> bool:
 def _capture_dependency(system: str, supported: bool | Unknown) -> NativeCaptureDependency:
     if system == "Darwin":
         return {"name": "catap", "status": (
-            "unsupported" if supported is False else
+            "unsupported" if supported is False or sys.version_info < (3, 11) else
             "unknown" if supported == "unknown" else
             "installed" if _has_module("catap") else "missing"
         )}
@@ -315,6 +316,10 @@ def _next_actions(
         device["direction"] in ("playback", "duplex") for device in devices
     )
     if system == "Darwin":
+        if desktop["native_capture_dependency"]["status"] == "missing":
+            human('If you choose native desktop process capture, install catap with pip install -e ".[macos-capture]".')
+        elif os_status["native_process_capture_supported"] is True and sys.version_info < (3, 11):
+            human("Use Python 3.11 or newer for native desktop process capture.")
         if devices != "unknown" and not has_route:
             if shutil.which("brew"):
                 run("Install BlackHole for desktop call audio.", "brew install --cask blackhole-2ch")

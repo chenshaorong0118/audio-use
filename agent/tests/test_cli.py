@@ -16,6 +16,29 @@ class CLITests(unittest.TestCase):
             code = main(list(args))
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_desktop_commands_and_bound_session(self):
+        cases = [
+            (["desktop-targets", "--preset", "phone"], "desktop_targets", {"preset": "phone"}),
+            (["desktop-start", "--pid", "9", "--playback-device", "BlackHole 2ch", "--request-id", "r"],
+             "desktop_start", {"pid": 9, "target": None, "preset": None,
+                               "playback_device": "BlackHole 2ch", "request_id": "r"}),
+            (["desktop-stop", "--endpoint", "native-1", "--request-id", "s"], "desktop_stop",
+             {"endpoint_id": "native-1", "request_id": "s"}),
+        ]
+        for argv, method, options in cases:
+            with self.subTest(command=argv[0]), patch("agent.cli.AgentClient") as client:
+                command = AsyncMock(return_value={"status": "ok"})
+                setattr(client.return_value, method, command)
+                code, output, error = self.invoke(*argv, "--json")
+                self.assertEqual((code, error, json.loads(output)), (0, "", {"status": "ok"}))
+                command.assert_awaited_once_with(**options)
+        with patch("agent.cli.AgentClient") as client:
+            client.return_value.start = AsyncMock(return_value={"session_id": "s"})
+            self.assertEqual(self.invoke("start", "--provider", "openai", "--endpoint", "native-1", "--json")[0], 0)
+            self.assertEqual(client.return_value.start.await_args.kwargs["endpoint_id"], "native-1")
+        for argv in ([], ["--pid", "9", "--preset", "phone"]):
+            self.assertEqual(self.invoke("desktop-start", *argv, "--json")[0], 2)
+
     def test_commands_forward_options_and_print_one_json_line(self):
         cases = [
             (["devices"], "devices", {}),

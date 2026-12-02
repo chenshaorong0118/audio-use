@@ -15,6 +15,10 @@ Use `audio-use devices --json` or `audio_devices` to confirm that the intended g
 
 ## Run the call
 
+On macOS 14.2+ with Python 3.11+, install native capture with `pip install -e ".[gateway,macos-capture]"`. Include the `desktop` extra for playback. Open the call app, then list candidate processes with `audio-use desktop-targets --preset wechat --json` (also accepts `phone` or `meeting`).
+
+Run `audio-use desktop-start --pid PID --playback-device "BlackHole 2ch" --json`. Select BlackHole as the microphone in the call app. Omit `--playback-device` for capture only. Use the returned endpoint ID with `audio-use start --endpoint ENDPOINT_ID --provider openai --no-wait-for-answer --json` if the call is already connected. After stopping the AI session, release the streams with `audio-use desktop-stop --endpoint ENDPOINT_ID --json`.
+
 1. Use native Computer Use to answer or dial in desktop WeChat or the meeting app. Verify the app's call state in its UI and keep the app microphone routed to the selected virtual input.
 2. Start the AI session with `audio_start` or `audio-use start --provider openai --prompt "<call brief>" --json`. Choose a provider with `key_configured` set to `true` in doctor and save the returned `session_id` and `next_cursor`. Check `audio_read` for `ready` and follow the gate state. Use `--no-wait-for-answer` when the call is already connected and the AI should start immediately.
 3. Poll `audio_read` with `after_seq` set to the last `next_cursor`, or run `audio-use watch SESSION_ID --after-seq CURSOR --format ndjson` for live subtitles. Continue through `has_more` pages and surface transcript gaps. On SSE reconnect, resume with the most recent transcript event ID.

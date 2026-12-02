@@ -13,7 +13,7 @@ from uuid import uuid4
 import httpx
 
 from .schemas import (
-    DiagnosticsModels, EndpointsSummary, GateMode, GatewayCallAction, GatewayDiagnostics,
+    DesktopPreset, DiagnosticsModels, EndpointsSummary, GateMode, GatewayCallAction, GatewayDiagnostics,
     JsonObject, ModelKeyStatus, NudgeScope, NudgeTiming, Provider, StreamEvent, Unknown,
 )
 
@@ -183,7 +183,7 @@ class AgentClient:
         self._timeout = timeout
 
     async def _request(
-        self, method: str, path: str, *, params: dict[str, int] | None = None,
+        self, method: str, path: str, *, params: dict[str, int | str] | None = None,
         body: JsonObject | None = None, request_id: str | None = None,
     ) -> JsonObject:
         if body is not None:
@@ -209,6 +209,24 @@ class AgentClient:
 
     async def devices(self) -> JsonObject:
         return await self._request("GET", "/v1/endpoints")
+
+    async def desktop_targets(self, *, preset: DesktopPreset | None = None) -> JsonObject:
+        params = {"preset": preset} if preset is not None else None
+        return await self._request("GET", "/v1/desktop/targets", params=params)
+
+    async def desktop_start(
+        self, *, pid: int | None = None, target: str | None = None, preset: DesktopPreset | None = None,
+        playback_device: str | int | None = None, request_id: str | None = None,
+    ) -> JsonObject:
+        fields = {"pid": pid, "target": target, "preset": preset, "playback_device": playback_device}
+        return await self._request(
+            "POST", "/v1/desktop/endpoints",
+            body={key: value for key, value in fields.items() if value is not None}, request_id=request_id,
+        )
+
+    async def desktop_stop(self, endpoint_id: str, *, request_id: str | None = None) -> JsonObject:
+        path = _resource_path("desktop/endpoints", endpoint_id)
+        return await self._request("POST", f"{path}/stop", body={}, request_id=request_id)
 
     async def _diagnostic_body(self, path: str) -> JsonObject:
         status, body = await diagnostic_get(self._options, path, self._timeout)
@@ -237,7 +255,7 @@ class AgentClient:
         self, provider: Provider, *, model: str | None = None, voice: str | None = None,
         prompt: str | None = None, language: str | None = None, wait_for_answer: bool | None = None,
         ai_speak_first: bool | None = None, gate_mode: GateMode | None = None,
-        request_id: str | None = None,
+        request_id: str | None = None, endpoint_id: str | None = None,
     ) -> JsonObject:
         if provider not in _MODELS:
             raise AgentError("configuration", "Provider must be openai or gemini")
@@ -248,6 +266,7 @@ class AgentClient:
             "provider": provider, "model": model, "voice": voice, "system_prompt": prompt,
             "language": language, "wait_for_answer": wait_for_answer,
             "ai_speak_first": ai_speak_first, "gate_mode": gate_mode,
+            "endpoint_id": endpoint_id,
         }
         return await self._request(
             "POST", "/v1/sessions",

@@ -82,6 +82,32 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             transport=transport, **options,
         ))
 
+    async def test_desktop_routes_and_endpoint_binding(self):
+        calls = []
+
+        def respond(request):
+            body = json.loads(request.content) if request.content else None
+            calls.append((request.method, request.url.path, dict(request.url.params), body))
+            return httpx.Response(200, json={"endpoint_id": "native-1"})
+
+        with self.transport(respond):
+            client = AgentClient(token="test")
+            await client.desktop_targets()
+            await client.desktop_targets(preset="wechat")
+            await client.desktop_start(pid=9, playback_device=0, request_id="create")
+            await client.desktop_start(target="WeChat", request_id="capture-only")
+            await client.desktop_stop("native-1", request_id="release")
+            await client.start("openai", model="fake", endpoint_id="native-1", request_id="bind")
+        self.assertEqual(calls, [
+            ("GET", "/v1/desktop/targets", {}, None),
+            ("GET", "/v1/desktop/targets", {"preset": "wechat"}, None),
+            ("POST", "/v1/desktop/endpoints", {}, {"pid": 9, "playback_device": 0, "request_id": "create"}),
+            ("POST", "/v1/desktop/endpoints", {}, {"target": "WeChat", "request_id": "capture-only"}),
+            ("POST", "/v1/desktop/endpoints/native-1/stop", {}, {"request_id": "release"}),
+            ("POST", "/v1/sessions", {}, {"provider": "openai", "model": "fake", "endpoint_id": "native-1",
+                                         "request_id": "bind"}),
+        ])
+
     async def test_loopback_precedence_no_proxy_redirects_or_token_in_url(self):
         requests = []
 

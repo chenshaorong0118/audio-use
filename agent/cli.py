@@ -7,10 +7,11 @@ import asyncio
 import json
 import sys
 from contextlib import aclosing
+from typing import get_args
 
 from .client import AgentClient, AgentError
 from .doctor import diagnose
-from .schemas import JsonObject
+from .schemas import DesktopPreset, JsonObject
 
 
 class _Parser(argparse.ArgumentParser):
@@ -30,6 +31,21 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("doctor", parents=[connection], help="Check local gateway and audio setup.")
     commands.add_parser("devices", parents=[connection], help="List connected audio endpoints.")
 
+    desktop_targets = commands.add_parser("desktop-targets", parents=[connection], help="List audio processes.")
+    desktop_targets.add_argument("--preset", choices=get_args(DesktopPreset))
+
+    desktop_start = commands.add_parser("desktop-start", parents=[connection], help="Capture a desktop process.")
+    target = desktop_start.add_mutually_exclusive_group(required=True)
+    target.add_argument("--pid", type=int)
+    target.add_argument("--target")
+    target.add_argument("--preset", choices=get_args(DesktopPreset))
+    desktop_start.add_argument("--playback-device", help="Name of the output device (for example, BlackHole 2ch).")
+    desktop_start.add_argument("--request-id")
+
+    desktop_stop = commands.add_parser("desktop-stop", parents=[connection], help="Release desktop audio streams.")
+    desktop_stop.add_argument("--endpoint", required=True, dest="endpoint_id")
+    desktop_stop.add_argument("--request-id")
+
     start = commands.add_parser("start", parents=[connection], help="Request a new AI session.")
     start.add_argument("--provider", choices=("openai", "gemini"), required=True)
     start.add_argument("--model")
@@ -39,6 +55,7 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument("--wait-for-answer", action=argparse.BooleanOptionalAction, default=None)
     start.add_argument("--ai-speak-first", action="store_true", default=None)
     start.add_argument("--gate-mode", choices=("auto_smart", "manual", "auto_mic"))
+    start.add_argument("--endpoint", dest="endpoint_id", default=argparse.SUPPRESS)
     start.add_argument("--request-id")
 
     read = commands.add_parser("read", parents=[connection], help="Read a page of transcript events.")
