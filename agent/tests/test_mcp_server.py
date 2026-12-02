@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from agent.client import AgentError
-from agent.mcp_server import register_tools, run_mcp
+from agent.mcp_server import _load_mcp_server_class, register_tools, run_mcp
 
 
 class ToolRegistry:
@@ -39,7 +39,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             ("stop", {"session_id": "s", "request_id": "r"}, ("s",), {"request_id": "r"}),
             ("call_control", {"endpoint_id": "e", "action": "hangup"}, ("e", "hangup"), {"request_id": None}),
         ]
-        with patch.dict(sys.modules, {"mcp.server.fastmcp": None}):
+        with patch.dict(sys.modules, {"mcp.server.mcpserver": None, "mcp.server.fastmcp": None}):
             register_tools(registry, client)
         self.assertEqual(set(registry.tools), {f"audio_{method}" for method, *_ in cases})
         for method, options, args, kwargs in cases:
@@ -71,8 +71,14 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         registry.run = Mock()
         registry.streamable_http_app = Mock()
         sdk = Mock(return_value=registry)
+        def fake_sdk(name, *, host="127.0.0.1", port=8000):
+            return sdk(name, host=host, port=port)
+
         with (
-            patch.dict(sys.modules, {"mcp.server.fastmcp": SimpleNamespace(FastMCP=sdk)}),
+            patch.dict(
+                sys.modules,
+                {"mcp.server.mcpserver": SimpleNamespace(MCPServer=fake_sdk), "mcp.server.fastmcp": None},
+            ),
             patch.dict(os.environ, {"AGENT_API_HOST": "localhost", "AGENT_API_PORT": "9999"}),
             patch("agent.mcp_server.AgentClient") as client,
         ):
@@ -83,9 +89,8 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("mcp"), "optional MCP SDK is unavailable")
     async def test_real_fastmcp_registration_and_forwarding(self):
-        from mcp.server.fastmcp import FastMCP
-
-        server = FastMCP("audio-use-test")
+        server_cls = _load_mcp_server_class()
+        server = server_cls("audio-use-test")
         client = SimpleNamespace(read=AsyncMock(return_value={"next_cursor": 5, "events": []}))
         register_tools(server, client)
         tools = {tool.name: tool for tool in await server.list_tools()}

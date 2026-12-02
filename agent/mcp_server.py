@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, Literal
 
 from .client import AgentClient, AgentError, validate_loopback
@@ -81,18 +82,41 @@ def register_tools(server: Any, client: AgentClient) -> None:
         return await forward(client.call_control, endpoint_id, action, request_id=request_id)
 
 
+def _load_mcp_server_class() -> type[Any]:
+    try:
+        from mcp.server.mcpserver import MCPServer
+
+        return MCPServer
+    except ImportError:
+        try:
+            from mcp.server.fastmcp import FastMCP
+
+            return FastMCP
+        except ImportError:
+            raise AgentError("dependency", f"MCP SDK unavailable. Install it with: {_INSTALL}") from None
+
+
 def run_mcp(
     *, transport: Literal["stdio", "streamable-http"] = "stdio",
     mcp_host: str = "127.0.0.1", mcp_port: int = 8768, token: str | None = None,
 ) -> None:
     mcp_port = validate_loopback(mcp_host, mcp_port)
+    server_cls = _load_mcp_server_class()
     try:
-        from mcp.server.fastmcp import FastMCP
-    except ImportError:
-        raise AgentError("dependency", f"MCP SDK unavailable. Install it with: {_INSTALL}") from None
-
-    server = FastMCP("audio-use", host=mcp_host, port=mcp_port)
-    if transport == "streamable-http" and not hasattr(server, "streamable_http_app"):
+        init_params = inspect.signature(server_cls).parameters
+    except (TypeError, ValueError):
+        init_params = {}
+    if "host" in init_params and "port" in init_params:
+        server = server_cls("audio-use", host=mcp_host, port=mcp_port)
+        run_kwargs: dict[str, Any] = {"transport": transport}
+    else:
+        server = server_cls("audio-use")
+        run_kwargs = {"transport": transport}
+        if transport == "streamable-http":
+            run_kwargs.update({"host": mcp_host, "port": mcp_port})
+    if transport == "streamable-http" and not (
+        hasattr(server, "streamable_http_app") or "host" in run_kwargs
+    ):
         raise AgentError("dependency", "Streamable HTTP requires a newer MCP SDK. Run: pip install -U mcp")
     register_tools(server, AgentClient(host="127.0.0.1", port=8767, token=token))
-    server.run(transport=transport)
+    server.run(**run_kwargs)

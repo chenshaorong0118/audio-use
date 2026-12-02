@@ -83,7 +83,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual([json.loads(line) for line in stdout.splitlines()], frames)
 
     def test_mcp_missing_sdk_has_install_hint(self):
-        with patch.dict(sys.modules, {"mcp.server.fastmcp": None}):
+        with patch.dict(sys.modules, {"mcp.server.mcpserver": None, "mcp.server.fastmcp": None}):
             code, stdout, stderr = self.invoke("mcp")
         self.assertEqual((code, stdout), (1, ""))
         self.assertIn('pip install -e ".[mcp]"', stderr)
