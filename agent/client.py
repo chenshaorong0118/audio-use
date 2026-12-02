@@ -13,7 +13,8 @@ from uuid import uuid4
 import httpx
 
 from .schemas import (
-    GateMode, GatewayCallAction, JsonObject, NudgeScope, NudgeTiming, Provider, StreamEvent,
+    DiagnosticsModels, EndpointsSummary, GateMode, GatewayCallAction, GatewayDiagnostics,
+    JsonObject, ModelKeyStatus, NudgeScope, NudgeTiming, Provider, StreamEvent, Unknown,
 )
 
 _MODELS = {
@@ -103,6 +104,50 @@ def _check_status(response: httpx.Response, request_id: str | None = None) -> No
     )
 
 
+def connection_options(host: str, port: int, token: str | None) -> dict:
+    authority = f"[{host}]:{port}" if host == "::1" else f"{host}:{port}"
+    headers = {"Host": authority}
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    return {
+        "base_url": f"http://{authority}", "headers": headers,
+        "trust_env": False, "follow_redirects": False,
+    }
+
+
+def unknown_models() -> DiagnosticsModels:
+    return {"openai": {"key_configured": "unknown"}, "gemini": {"key_configured": "unknown"}}
+
+
+def _key_status(models: object, provider: Provider) -> ModelKeyStatus:
+    model = models.get(provider) if isinstance(models, dict) else None
+    value = model.get("key_configured") if isinstance(model, dict) else None
+    return {"key_configured": value if isinstance(value, bool) else "unknown"}
+
+
+async def diagnostic_get(
+    options: dict, path: str, timeout: float, *, status_only: bool = False,
+) -> tuple[int, JsonObject | None]:
+    """Read a local diagnostic response without propagating server or transport details."""
+    async def request() -> tuple[int, JsonObject | None]:
+        async with httpx.AsyncClient(**options, timeout=timeout) as http:
+            async with http.stream("GET", path) as response:
+                status = response.status_code
+                if status_only or not response.is_success:
+                    return status, None
+                try:
+                    await response.aread()
+                    body = response.json()
+                except (ValueError, RecursionError):
+                    body = None
+                return status, body if isinstance(body, dict) else None
+
+    try:
+        return await asyncio.wait_for(request(), timeout)
+    except (asyncio.TimeoutError, httpx.RequestError):
+        raise AgentError("transport", "Gateway diagnostic request failed") from None
+
+
 async def _sse_events(response: httpx.Response) -> AsyncIterator[StreamEvent]:
     event, event_id, data = "message", None, []
     async for line in response.aiter_lines():
@@ -134,13 +179,7 @@ class AgentClient:
     ) -> None:
         host = os.getenv("AGENT_API_HOST", "127.0.0.1") if host is None else host
         port = validate_loopback(host, os.getenv("AGENT_API_PORT", "8767") if port is None else port)
-        authority = f"[{host}]:{port}" if host == "::1" else f"{host}:{port}"
-        self._options = {
-            "base_url": f"http://{authority}",
-            "headers": {"Authorization": f"Bearer {resolve_agent_token(token)}", "Host": authority},
-            "trust_env": False,
-            "follow_redirects": False,
-        }
+        self._options = connection_options(host, port, resolve_agent_token(token))
         self._timeout = timeout
 
     async def _request(
@@ -170,6 +209,29 @@ class AgentClient:
 
     async def devices(self) -> JsonObject:
         return await self._request("GET", "/v1/endpoints")
+
+    async def _diagnostic_body(self, path: str) -> JsonObject:
+        status, body = await diagnostic_get(self._options, path, self._timeout)
+        if not 200 <= status < 300:
+            raise AgentError("http", "Gateway diagnostic request rejected", status_code=status)
+        if body is None:
+            raise AgentError("response", "Invalid gateway diagnostic response", status_code=status)
+        return body
+
+    async def diagnostics(self) -> GatewayDiagnostics:
+        body = await self._diagnostic_body("/v1/diagnostics")
+        models = body.get("models")
+        return {"models": {"openai": _key_status(models, "openai"), "gemini": _key_status(models, "gemini")}}
+
+    async def endpoints_summary(self) -> EndpointsSummary:
+        body = await self._diagnostic_body("/v1/endpoints")
+        endpoints, active = body.get("endpoints"), body.get("active_endpoint_id")
+        has_active: bool | Unknown = "unknown"
+        if isinstance(active, str):
+            has_active = bool(active)
+        elif "active_endpoint_id" in body and active is None:
+            has_active = False
+        return {"count": len(endpoints) if isinstance(endpoints, list) else "unknown", "has_active_endpoint": has_active}
 
     async def start(
         self, provider: Provider, *, model: str | None = None, voice: str | None = None,

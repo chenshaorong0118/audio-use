@@ -16,3 +16,76 @@ class StreamEvent(TypedDict):
     id: int | None
     event: str
     data: JsonObject
+
+
+Unknown = Literal["unknown"]
+
+
+class ModelKeyStatus(TypedDict):
+    key_configured: bool | Unknown
+
+
+class DiagnosticsModels(TypedDict):
+    openai: ModelKeyStatus
+    gemini: ModelKeyStatus
+
+
+class GatewayDiagnostics(TypedDict):
+    models: DiagnosticsModels
+
+
+class EndpointsSummary(TypedDict):
+    count: int | Unknown
+    has_active_endpoint: bool | Unknown
+
+
+class DoctorGateway(GatewayDiagnostics):
+    reachable: bool | Unknown
+    authenticated: bool | Unknown
+    endpoints_summary: EndpointsSummary
+
+
+class DoctorOS(TypedDict):
+    platform: str
+    release: str
+    version: str
+    native_process_capture_supported: bool | Unknown
+
+
+class VirtualDevice(TypedDict):
+    name: str
+    id: str
+    direction: Literal["playback", "recording", "duplex"]
+    driver: Literal["blackhole", "vb_cable"]
+
+
+class NativeCaptureDependency(TypedDict):
+    name: str
+    status: Literal["installed", "missing", "built_in", "unsupported", "unknown"]
+
+
+class DoctorDesktop(TypedDict):
+    virtual_microphone: bool | Unknown
+    virtual_devices: list[VirtualDevice] | Unknown
+    native_capture_dependency: NativeCaptureDependency
+    permission_status: Unknown
+    routing_hint: str
+
+
+class AgentExecutableAction(TypedDict):
+    kind: Literal["agent_executable"]
+    message: str
+    command: str
+
+
+class HumanRequiredAction(TypedDict):
+    kind: Literal["human_required"]
+    message: str
+
+
+class DoctorReport(TypedDict):
+    version: str
+    os: DoctorOS
+    gateway: DoctorGateway
+    desktop: DoctorDesktop
+    next_actions: list[AgentExecutableAction | HumanRequiredAction]

@@ -9,6 +9,7 @@ import sys
 from contextlib import aclosing
 
 from .client import AgentClient, AgentError
+from .doctor import diagnose
 from .schemas import JsonObject
 
 
@@ -26,6 +27,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="audio-use", description="Control the local Audio Use gateway.", parents=[connection])
     commands = parser.add_subparsers(dest="command", required=True)
 
+    commands.add_parser("doctor", parents=[connection], help="Check local gateway and audio setup.")
     commands.add_parser("devices", parents=[connection], help="List connected audio endpoints.")
 
     start = commands.add_parser("start", parents=[connection], help="Request a new AI session.")
@@ -87,6 +89,9 @@ def _print_json(result: JsonObject, *, compact: bool, file=None) -> None:
 
 
 async def _run(command: str, connection: dict, options: dict, *, compact: bool) -> None:
+    if command == "doctor":
+        _print_json(await diagnose(**connection), compact=compact)
+        return
     client = AgentClient(**connection)
     if command == "watch":
         options.pop("format")
@@ -115,6 +120,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             asyncio.run(_run(command, connection, options, compact=compact))
     except AgentError as exc:
+        if "doctor" in argv and exc.payload["type"] == "arguments":
+            exc = AgentError("arguments", "Invalid doctor arguments. See audio-use doctor --help.")
         if compact:
             _print_json({"error": exc.payload}, compact=True)
         else:

@@ -85,6 +85,24 @@ class AgentApiTests(unittest.IsolatedAsyncioTestCase):
         self.hub = server.CallHub()
         self.app = agent_api.create_agent_app(self.hub, token=TOKEN)
 
+    async def test_diagnostics_requires_auth_and_only_reports_key_presence(self):
+        path = "/v1/diagnostics"
+        secrets = {"OPENAI_API_KEY": "sentinel-openai-real-key", "GEMINI_API_KEY": "sentinel-gemini-real-key"}
+        with patch.dict(os.environ, secrets):
+            for token in (None, "wrong"):
+                code, body = await asgi_request(self.app, path, token=token)
+                self.assertEqual(code, 401)
+                self.assertFalse(any(secret in json.dumps(body) for secret in (*secrets.values(), TOKEN)))
+            code, body = await asgi_request(self.app, path)
+            self.assertEqual(code, 200)
+            self.assertEqual(body, {"models": {
+                "openai": {"key_configured": True}, "gemini": {"key_configured": True},
+            }})
+            self.assertFalse(any(secret in json.dumps(body) for secret in (*secrets.values(), TOKEN)))
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "  "}):
+                _, body = await asgi_request(self.app, path)
+                self.assertIs(body["models"]["gemini"]["key_configured"], False)
+
     async def test_auth_and_exact_host_origin(self):
         path = "/v1/endpoints"
         for token in (None, "wrong"):

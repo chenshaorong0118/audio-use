@@ -239,6 +239,13 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
             ],
         }
 
+    @app.get("/v1/diagnostics")
+    async def diagnostics() -> dict[str, dict[str, dict[str, bool]]]:
+        return {"models": {
+            "openai": {"key_configured": bool(os.getenv("OPENAI_API_KEY", "").strip())},
+            "gemini": {"key_configured": bool(os.getenv("GEMINI_API_KEY", "").strip())},
+        }}
+
     async def start_worker(
         request_id: str, admitted: asyncio.Future[SessionSnapshot | int],
         config: SessionConfig, options: dict[str, Any],
