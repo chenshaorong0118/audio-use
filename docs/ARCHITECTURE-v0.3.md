@@ -109,15 +109,15 @@ All endpoints return fast (never block until call ends):
 
 ## 4. Milestones & Delivery Cadence
 
-- **M1 — Gateway Control Plane (PRs: M1-1 Registry/Assembler [DONE `fcc79aa`] → M1-2 Nudge/Epoch [DONE `f397ada`] → M1-3 Dual-Port 8767 API & SSE)**
+- **M1 — Gateway Control Plane [DONE: M1-1 `fcc79aa`, M1-2 `f397ada`, M1-3 `bb8aa38`]**
   - `LICENSE` (MIT) + `THIRD_PARTY_NOTICES.md`.
   - `SessionRegistry`, `UtteranceAssembler`, `CommandQueue`, `AudioEndpoint` Protocol, Nudge full-chain flush, single-process dual-port `127.0.0.1:8767` `/v1/*` + SSE.
   - Only update docs directly tied to M1 APIs. All existing 10 gateway test suites + Web UI + simulated disconnect/reconnect tests must pass with zero regression.
-- **M2 — Agent Integration & Desktop Bridge (2 separate PRs)**
+- **M2 — Agent Integration & Desktop Bridge [DONE: M2-Part1 `b314c21`, M2-Part2 `70eaf56`]**
   - **M2-Part1:** `pyproject.toml`, `agent/client.py`, `agent/cli.py` (`audio-use` with `--json`), `agent/mcp_server.py` (thin HTTP wrapper, no MCP Tasks yet).
     **★ Demo 1 Trigger Point:** Record external Agent whispering live instructions during a real iPhone WeChat call via StickS3 + MCP/CLI!
   - **M2-Part2:** `gateway/desktop_audio_bridge.py` bounded 100–200ms `queued_ms`/`age_ms` dual-watermark queues + native sample-rate open & stateful resampling.
-- **M3 — `doctor --json`, `SKILL.md` & Native Single-Process Desktop Capture**
+- **M3 — `doctor --json`, `SKILL.md` & Native Single-Process Desktop Capture [DONE: M3-1 `e50cf8b`, M3-2 `b437b22`, M3-3 `2e9f44e`]**
   - `audio-use doctor --json` with capability flags + `next_actions` (`agent_executable` vs `human_required`) + root `SKILL.md` (source of truth + Agent-specific skill install notes).
   - macOS native single-process capture (`catap`, zero work inside audio callback, reconnect on target restart/wake, all-zero TCC warning).
   - Windows 11 (build >= 20348) native single-process capture via Microsoft official Application Loopback API (`ProcTap` reference only; automated test enforcing `capture_mode == "process" or error.code == "process_capture_unavailable"`).

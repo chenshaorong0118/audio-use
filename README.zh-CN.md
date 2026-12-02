@@ -2,16 +2,17 @@
 
 # audio-use
 
-**一颗 \$5–\$25 的 ESP32-S3，给任意设备装上硬件级 *Audio Use*。**
+**面向 AI Agent 的全平台 *Audio Use* 底座 —— 桌面原生单进程抓音 + \$5–\$25 ESP32-S3 硬件通话声卡。**
 
-将 **ESP32-S3（M5Stack StickS3）** 变成免驱 **USB-C 全双工耳麦（UAC 2.0 + HID）**，或搭配内置的**电脑虚拟声卡桥**，让实时语音大模型（**Gemini Live** / **OpenAI Realtime GA**）跨 **iOS / macOS / Windows / Android** 直接听、说、打断、按 DTMF 过客服菜单并接管真实通话——手机零 App、免越狱、不依赖辅助功能。
+为 Claude Code、Codex、Cursor 及各类 Computer Use / Phone Use 装上低延迟全双工**音频运行时与本地控制面**（`audio-use` CLI、薄 MCP Server、`doctor --json` 与 `SKILL.md`）。电脑端支持 **macOS `catap` / Windows 11 官方 Application Loopback 单进程隔离抓音**（零硬件接管桌面微信/会议）；手机端直插 **ESP32-S3（M5Stack StickS3）USB-C 耳麦（UAC 2.0 + HID）** 打通真实 **iOS / Android** 通话——手机零 App、免越狱、不依赖辅助功能。
 
 [![Build StickS3 Firmware & Test Gateway](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml/badge.svg)](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml)
+![Agent](https://img.shields.io/badge/Agent-CLI%20%7C%20MCP%20%7C%20SKILL.md-purple)
 ![Hardware](https://img.shields.io/badge/Hardware-ESP32--S3%20%2F%20StickS3-blue)
 ![Verified](https://img.shields.io/badge/Verified-iOS%20%7C%20macOS%20%7C%20Windows-brightgreen)
 ![AI](https://img.shields.io/badge/Voice%20AI-Gemini%20Live%20%7C%20OpenAI%20Realtime%20GA-orange)
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Windows 指南](docs/SETUP-WINDOWS.md) · [macOS 指南](docs/SETUP-MACOS.md) · [电脑微信/会议接管](docs/DESKTOP-WECHAT.md) · [协议规范](docs/PROTOCOL.md) · [音频调优手册](docs/TUNING.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [桌面全自动实测指南](docs/QUICKSTART-DESKTOP-AGENT.md) · [Agent API](docs/AGENT-API.md) · [SKILL.md](SKILL.md) · [Windows 指南](docs/SETUP-WINDOWS.md) · [macOS 指南](docs/SETUP-MACOS.md) · [协议规范](docs/PROTOCOL.md) · [调优手册](docs/TUNING.md)
 
 </div>
 
@@ -49,36 +50,41 @@
 
 ## 系统架构
 
-一套极简 Python 网关，两种可互换音频端点（硬件 USB-C 耳麦 & 软件桌面虚拟声卡），原生对接双家 Live API：
+单进程 **音频运行时 + 物理隔离的本地控制面**（详见 [docs/ARCHITECTURE-v0.3.md](docs/ARCHITECTURE-v0.3.md)）：所有实时 PCM 与模型连接驻留常驻 `gateway/`，无状态 CLI/MCP 仅调 `127.0.0.1:8767`（Agent 断连绝不中断通话）：
 
 ```text
-[手机 / 电脑 (USB 音频宿主)]          (iOS · macOS · Windows · Android)
-        │  ▲  USB-C: Synchronous UAC 2.0 (16k / 48k 单声道) + HID 线控
-        ▼  │
-[端点 1: M5Stack StickS3 (ESP32-S3, ESP-IDF v5.4)]
-        │  ▲  Wi-Fi: UDP 8766 (20ms 16kHz PCM16) + WS 8765 (控制 / flush / HID)
-        ▼  │
-[Audio Use Python 网关 (gateway/)]  ◄── [端点 2: desktop_audio_bridge.py (BlackHole / VB-Cable)]
-  ├── 模型引擎 : Gemini Live (gemini-3.8-live) | OpenAI Realtime GA (gpt-realtime-2.1)
-  ├── 音频核心 : 16↔24k 连续重采样 · 抗抖动下行稳流 · 回声门控 · DTMF 音频合成
-  ├── 通话门控 : 可选外呼彩铃过滤与对方开口自动解除静音（支持手动空格键覆盖）
-  └── Web 控台 : 切模型/音色/语言 · 实时字幕 · 机主文字提词 · 双声道实时监听
+[上层 AI Agent：Claude Code · Codex · Cursor · Computer Use]
+        │  SKILL.md · `audio-use` CLI (--json) · 薄 MCP Server (stdio / HTTP)
+        ▼  127.0.0.1:8767 (/v1/* HTTP + SSE，独立 AGENT_API_TOKEN 鉴权)
+┌─────────────────────────────────────────────────────────────────────────┐
+│  Audio Use Gateway (gateway/，单进程同 asyncio 事件循环共享内存)        │
+│  ├── 控制面   : SessionRegistry · CommandQueue · UtteranceAssembler     │
+│  ├── 模型引擎 : Gemini Live (gemini-3.8-live) | OpenAI Realtime GA      │
+│  ├── 音频核心 : 16↔24k 重采样 · stream_epoch 即时打断 · 独占 DTMF       │
+│  └── LAN/UI   : 0.0.0.0:8765 (/ws/device, /ws/ui) + UDP 8766            │
+└───────────────▲───────────────────────────────────────▲─────────────────┘
+                │                                       │
+   [桌面原生单进程抓音（零硬件）]             [硬件端点：StickS3 USB-C 耳麦]
+   · macOS 14.2+ 单进程抓音 (`catap`)         · 免驱 UAC 2.0 + HID (0x0402)
+   · Win11 20348+ 官方 Application Loopback   · iOS / Android / 电脑真实通话
+   · 兼容旧 `desktop_audio_bridge.py`         · UDP 8766 (650ms 稳流缓冲)
 ```
 
-底层 UDP 协议帧、650 ms 抖动缓冲、外呼 Answer Gate 阈值与回声抑制细节均沉淀在 [docs/TUNING.md](docs/TUNING.md) 和 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
+更多细节参见 [docs/AGENT-API.md](docs/AGENT-API.md)、[docs/ARCHITECTURE-v0.3.md](docs/ARCHITECTURE-v0.3.md)、[docs/TUNING.md](docs/TUNING.md) 与 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
 
 ---
 
-## 实机验证进度
+## 实机与 CI 验证进度
 
-严格区分**已真机跑通的实测结果**与**待验证项**：
+严格区分**已真机实测结果**与**已过 CI 自动化测试、待实机听感验收项**：
 
-| 平台 / 目标 | 状态 | 实测证据 / 备注 |
+| 平台 / 模块 | 状态 | 实测证据 / 备注 |
 |---|---|---|
-| **iOS USB-C iPhone + StickS3 (`bridge48k`)** | ✅ 已实测通关 | 端到端跑通**蜂窝电话 & 微信语音**（Gemini Live 与 OpenAI Realtime GA，UDP 8766）。实录连续全双工通话：**165 秒，0 断线，0 `tx_fail`，0 削波**。 |
-| **macOS CoreAudio + StickS3** | ✅ 已实测通关 | 免驱识别；2 s `tone440` 实录 **64000/64000 B（440 Hz，peak 8000）**；全双工 400 ms 回环 **0 丢帧**。 |
-| **Windows 11 + StickS3** | ✅ 已实测通关 | 免驱识别播放 + 录音 + `HID-compliant headset`（错误码 `0`）；2 s `tone440` 实录 **64000/64000 B**。 |
-| **电脑端零硬件虚拟声卡桥** | ✅ 已实现 | `gateway/desktop_audio_bridge.py` 支持 BlackHole / VB-Cable / VoiceMeeter 接电脑微信与会议。 |
+| **iOS USB-C iPhone + StickS3 (`bridge48k`)** | ✅ 真机实测通关 | 端到端跑通**蜂窝电话 & 微信语音**（Gemini Live 与 OpenAI Realtime GA，UDP 8766）。实录连续全双工通话：**165 秒，0 断线，0 `tx_fail`，0 削波**。 |
+| **macOS CoreAudio + StickS3** | ✅ 真机实测通关 | 免驱识别；2 s `tone440` 实录 **64000/64000 B（440 Hz，peak 8000）**；全双工 400 ms 回环 **0 丢帧**。 |
+| **Windows 11 + StickS3** | ✅ 真机实测通关 | 免驱识别播放 + 录音 + `HID-compliant headset`（错误码 `0`）；2 s `tone440` 实录 **64000/64000 B**。 |
+| **Agent 控制面（v0.3 M1–M2）** | ✅ CI 全部通过 | 双端口 `127.0.0.1:8767` `/v1/*` + SSE、全链路 `stream_epoch` Nudge 打断、`audio-use` CLI（`--json`）、薄 MCP Server（双兼容 `mcp 2.x`/`1.x`）、`doctor --json`、`SKILL.md`（**176 项网关 + 31 项 CLI/体检 + 4 项 MCP 测试全绿**）。 |
+| **桌面原生单进程抓音（M3）** | 🧪 CI 通过（待实机通话验收） | macOS 14.2+（`catap==0.6.1`，免配 Multi-Output）与 Windows 11 20348+（官方 Application Loopback COM，锁死隐私红线：绝不静默回退全系统录音）。模拟单测全绿，待实机微信/会议听感验收。 |
 | **USB HID 自动挂断** | ⚠️ 部分完成 | 已实现 Consumer Play/Pause（`0xCD`）+ Telephony Drop（`0x26`）；国行微信无 CallKit，iOS 蜂窝 HID 挂断仍在核验。 |
 | **Android USB-C / Lightning iPhone** | ⏳ 待真机实测 | Android 路由待实测；Lightning 机型需 OTG/相机转接头。 |
 
@@ -86,19 +92,32 @@
 
 ## 快速上手
 
-### 1. 启动网关（零硬件先测双家 Live API）
+### 1. 桌面全自动接打电话（零硬件 · Computer Use + Audio Use）
 
 ```bash
 git clone https://github.com/chenshaorong0118/audio-use.git
-cd audio-use/gateway
+cd audio-use
 python3 -m venv .venv
 source .venv/bin/activate   # Windows PowerShell: .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-cp .env.example .env        # 填入 GEMINI_API_KEY 和/或 OPENAI_API_KEY
-python server.py
+
+# macOS 14.2+（需 Python 3.11+）：
+pip install -e ".[gateway,mcp,desktop,macos-capture]"
+# Windows 11（build >= 20348）：
+# pip install -e ".[gateway,mcp,desktop,windows-capture]"
+
+cp gateway/.env.example gateway/.env   # 填入 OPENAI_API_KEY 和/或 GEMINI_API_KEY
+python gateway/server.py
 ```
 
-浏览器打开 `http://127.0.0.1:8765`，选 **Gemini Live** 或 **OpenAI Realtime**，点 **浏览器麦克风试聊** 即可先验语音与打断。接入硬件板子时，请放行局域网入站 **TCP 8765 + UDP 8766**。
+另开终端执行自检与控制（或把 `audio-use mcp --transport stdio` 配进 Claude Code / Codex / Cursor）：
+
+```bash
+audio-use doctor --json
+audio-use desktop-targets --preset wechat --json
+audio-use mcp --transport stdio
+```
+
+完整一步步操作请看 **[桌面全自动接打电话实测指南](docs/QUICKSTART-DESKTOP-AGENT.md)** 与 **[SKILL.md](SKILL.md)**。也可以直接打开 `http://127.0.0.1:8765` 使用网页控制台与浏览器麦克风试聊。
 
 ### 2. 给 StickS3 刷入 CI 预编译固件（无需本地装 ESP-IDF）
 
@@ -123,9 +142,13 @@ python -m esptool --chip esp32s3 --port <串口> write_flash 0x10000 esp32_uac_c
 
 | 文档 | 内容 |
 |---|---|
+| [docs/QUICKSTART-DESKTOP-AGENT.md](docs/QUICKSTART-DESKTOP-AGENT.md) | **桌面全自动接打电话实测指南**（macOS / Win11 单进程抓音 + Computer Use 联动） |
+| [docs/AGENT-API.md](docs/AGENT-API.md) | 本地 `127.0.0.1:8767` `/v1/*` HTTP + SSE 接口、`audio-use` CLI 与 MCP 配置 |
+| [SKILL.md](SKILL.md) | 给 Claude Code / Codex / Cursor 使用的规范 Skill 源文件 |
+| [docs/ARCHITECTURE-v0.3.md](docs/ARCHITECTURE-v0.3.md) | Audio Use v0.3 工程架构基线、硬约束与里程碑 |
 | [docs/SETUP-WINDOWS.md](docs/SETUP-WINDOWS.md) | Windows 启动网关、防火墙放行、StickS3 刷机 |
 | [docs/SETUP-MACOS.md](docs/SETUP-MACOS.md) | macOS 启动网关、CoreAudio 排障、StickS3 刷机 |
-| [docs/DESKTOP-WECHAT.md](docs/DESKTOP-WECHAT.md) | 电脑版微信语音 / 腾讯会议 / Zoom 接入（物理板子 & 虚拟声卡双方案） |
+| [docs/DESKTOP-WECHAT.md](docs/DESKTOP-WECHAT.md) | 电脑版微信语音 / 会议接入（旧版虚拟声卡桥 & 物理板子方案） |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | UDP 8766 / WebSocket 8765 协议帧格式与四平台验收矩阵 |
 | [docs/TUNING.md](docs/TUNING.md) | 48kHz DSP、650ms 下行稳流、彩铃门控、回声抑制与 WAV 诊断开关 |
 
@@ -133,6 +156,8 @@ python -m esptool --chip esp32s3 --port <串口> write_flash 0x10000 esp32_uac_c
 
 ## 隐私与合规提示
 
+- 本地 Agent 控制面严格仅监听 `127.0.0.1:8767`，采用独立随机 Bearer Token（落盘在仓库外用户目录）与严格 `Host`/`Origin` 校验。
+- Windows 11 单进程抓音失败时直接报 `process_capture_unavailable`，**绝不静默回退为全系统录音**（全系统回环仅允许显式传 `--allow-system-loopback` 开启）。
 - 本地通话 WAV 录音（`AUDIO_DEBUG_WAV`）**默认关闭（`0`）**，仅排障时在 `.env` 显式设为 `1`（保存在已忽略的 `gateway/logs/`）。
 - `GATEWAY_TOKEN` 仅校验 `/ws/device` WebSocket，不加密 UDP 或网页控制台，请在可信局域网内运行。
 - 请遵守当地通话录音与 AI 语音告知法规，仅在双方知情同意的通话中使用与测试。

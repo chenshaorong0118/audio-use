@@ -2,16 +2,17 @@
 
 # audio-use
 
-**Hardware-level *Audio Use* for any device — powered by a $5–$25 ESP32-S3.**
+**Cross-platform *Audio Use* infrastructure for AI Agents — native desktop process capture + $5–$25 ESP32-S3 hardware audio.**
 
-Turn an ESP32-S3 (M5Stack StickS3) into a driverless **USB-C full-duplex headset (UAC 2.0 + HID)**, or use the included **desktop virtual-audio bridge**, so Realtime Voice AI (**Gemini Live** / **OpenAI Realtime GA**) can listen, speak, barge in, navigate IVR menus via DTMF, and manage real calls across **iOS, macOS, Windows, and Android** — no phone app, no jailbreak, no Accessibility hacks.
+Give Claude Code, Codex, Cursor, or any Computer/Phone Use agent a clean, full-duplex **Audio Runtime + Local Control Plane** (`audio-use` CLI, thin MCP server, `doctor --json`, and `SKILL.md`). Attach **native per-process desktop capture** (macOS `catap` / Windows 11 official Application Loopback) for zero-hardware WeChat/meeting calls, or plug in an **ESP32-S3 (M5Stack StickS3)** USB-C headset (`UAC 2.0 + HID`) for real **iOS / Android** phone calls — no phone app, no jailbreak, no Accessibility hacks.
 
 [![Build StickS3 Firmware & Test Gateway](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml/badge.svg)](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml)
+![Agent](https://img.shields.io/badge/Agent-CLI%20%7C%20MCP%20%7C%20SKILL.md-purple)
 ![Hardware](https://img.shields.io/badge/Hardware-ESP32--S3%20%2F%20StickS3-blue)
 ![Verified](https://img.shields.io/badge/Verified-iOS%20%7C%20macOS%20%7C%20Windows-brightgreen)
 ![AI](https://img.shields.io/badge/Voice%20AI-Gemini%20Live%20%7C%20OpenAI%20Realtime%20GA-orange)
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Windows Setup](docs/SETUP-WINDOWS.md) · [macOS Setup](docs/SETUP-MACOS.md) · [Desktop WeChat / Meeting](docs/DESKTOP-WECHAT.md) · [Protocol](docs/PROTOCOL.md) · [Audio Tuning](docs/TUNING.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Desktop Agent Guide](docs/QUICKSTART-DESKTOP-AGENT.md) · [Agent API](docs/AGENT-API.md) · [SKILL.md](SKILL.md) · [Windows Setup](docs/SETUP-WINDOWS.md) · [macOS Setup](docs/SETUP-MACOS.md) · [Protocol](docs/PROTOCOL.md) · [Tuning](docs/TUNING.md)
 
 </div>
 
@@ -49,36 +50,41 @@ Software-only mobile call agents hit OS sandboxes, Live Captions lag/announcemen
 
 ## Architecture
 
-One Python gateway, two interchangeable endpoint adapters (hardware USB-C & software virtual sound card), and two native Live AI providers:
+Single-process **Audio Runtime + Isolated Local Control Plane** (`docs/ARCHITECTURE-v0.3.md`): live PCM stays inside `gateway/`, while stateless CLI/MCP clients talk to `127.0.0.1:8767` (disconnecting an Agent never drops an active call):
 
 ```text
-[Phone / Computer (USB Audio Host)]   (iOS · macOS · Windows · Android)
-        │  ▲  USB-C: Synchronous UAC 2.0 (16 or 48 kHz mono) + HID
-        ▼  │
-[Adapter 1: M5Stack StickS3 (ESP32-S3, ESP-IDF v5.4)]
-        │  ▲  Wi-Fi: UDP 8766 (20ms 16kHz PCM16) + WS 8765 (control/flush/HID)
-        ▼  │
-[Audio Use Python Gateway (gateway/)]  ◄── [Adapter 2: desktop_audio_bridge.py (BlackHole / VB-Cable)]
-  ├── Providers : Gemini Live (gemini-3.8-live) | OpenAI Realtime GA (gpt-realtime-2.1)
-  ├── Audio Core: 16↔24 kHz resampler · jitter-resilient pacer · echo guard · DTMF synth
-  ├── Call Gate : optional outgoing ringtone filter & auto-unmute on callee speech
-  └── Web UI    : model/voice/language switcher · live captions · whisper nudge · dual-channel monitor
+[AI Agents: Claude Code · Codex · Cursor · Computer Use]
+        │  SKILL.md · `audio-use` CLI (--json) · Thin MCP Server (stdio / HTTP)
+        ▼  127.0.0.1:8767 (/v1/* HTTP + SSE, independent AGENT_API_TOKEN)
+┌─────────────────────────────────────────────────────────────────────────┐
+│  Audio Use Gateway (gateway/, single process / single asyncio loop)     │
+│  ├── Control Plane : SessionRegistry · CommandQueue · UtteranceAssembler│
+│  ├── Live Models   : Gemini Live (gemini-3.8-live) | OpenAI Realtime GA │
+│  ├── Audio Core    : 16↔24 kHz resampler · stream_epoch nudge · DTMF    │
+│  └── LAN & Web UI  : 0.0.0.0:8765 (/ws/device, /ws/ui) + UDP 8766       │
+└───────────────▲───────────────────────────────────────▲─────────────────┘
+                │                                       │
+  [Native Desktop Capture (Zero Hardware)]   [Hardware Adapter: StickS3 USB-C]
+  · macOS 14.2+ per-process (`catap`)        · Driverless UAC 2.0 + HID (0x0402)
+  · Win11 20348+ Application Loopback        · iOS / Android / PC real calls
+  · Legacy `desktop_audio_bridge.py`         · UDP 8766 (650ms pacer cushion)
 ```
 
-For low-level transport framing, pacer cushion, ringtone Answer Gate thresholds, and telemetry details, see [docs/TUNING.md](docs/TUNING.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md).
+For API details, transport framing, and audio tuning, see [docs/AGENT-API.md](docs/AGENT-API.md), [docs/ARCHITECTURE-v0.3.md](docs/ARCHITECTURE-v0.3.md), [docs/TUNING.md](docs/TUNING.md), and [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ---
 
 ## Verification Matrix
 
-Real-hardware results verified so far (honestly separated from unverified platforms):
+Real-hardware results verified so far (honestly separated from CI-only / pending real-device checks):
 
 | Platform / Target | Status | Verified Result / Notes |
 |---|---|---|
-| **iOS USB-C iPhone + StickS3 (`bridge48k`)** | ✅ Verified | End-to-end **Cellular & WeChat Voice** calls with **Gemini Live** and **OpenAI Realtime GA** over UDP 8766. Measured continuous full-duplex call: **165 s, 0 disconnects, 0 `tx_fail`, 0 clipping**. |
-| **macOS CoreAudio + StickS3** | ✅ Verified | Driverless enumeration; 2 s `tone440` capture **64000/64000 B (440 Hz, peak 8000)**; full-duplex 400 ms loopback **0 dropouts**. |
-| **Windows 11 + StickS3** | ✅ Verified | Driverless `AudioUse` playback + capture + `HID-compliant headset` (`ErrorCode = 0`); 2 s `tone440` capture **64000/64000 B**. |
-| **Desktop Virtual Audio Bridge** | ✅ Implemented | `gateway/desktop_audio_bridge.py` for zero-hardware PC WeChat / Tencent Meeting / Zoom via BlackHole / VB-Cable / VoiceMeeter. |
+| **iOS USB-C iPhone + StickS3 (`bridge48k`)** | ✅ Real-Device Verified | End-to-end **Cellular & WeChat Voice** calls with **Gemini Live** and **OpenAI Realtime GA** over UDP 8766. Measured continuous full-duplex call: **165 s, 0 disconnects, 0 `tx_fail`, 0 clipping**. |
+| **macOS CoreAudio + StickS3** | ✅ Real-Device Verified | Driverless enumeration; 2 s `tone440` capture **64000/64000 B (440 Hz, peak 8000)**; full-duplex 400 ms loopback **0 dropouts**. |
+| **Windows 11 + StickS3** | ✅ Real-Device Verified | Driverless `AudioUse` playback + capture + `HID-compliant headset` (`ErrorCode = 0`); 2 s `tone440` capture **64000/64000 B**. |
+| **Agent Control Plane (v0.3 M1–M2)** | ✅ CI Verified | Dual-port `127.0.0.1:8767` `/v1/*` + SSE, full-chain `stream_epoch` Whisper Nudge, `audio-use` CLI (`--json`), thin MCP Server (`mcp 2.x` & `1.x`), `doctor --json`, `SKILL.md` (**176 gateway + 31 CLI/doctor + 4 MCP tests green**). |
+| **Native Desktop Per-Process Capture (M3)** | 🧪 CI Verified (Live Call Pending) | macOS 14.2+ (`catap==0.6.1`, no Multi-Output needed) & Windows 11 20348+ (official Application Loopback COM, strict privacy guard: never silently falls back to system loopback). Mocked CI suites pass; live WeChat/meeting call tests pending. |
 | **HID Auto Hang-up** | ⚠️ Partial | Consumer Play/Pause (`0xCD`) + Telephony Drop (`0x26`) implemented; mainland WeChat lacks CallKit, iOS cellular HID hang-up still under verification. |
 | **Android USB-C / Lightning iPhone** | ⏳ Pending | Android USB routing pending device test; Lightning iPhones require an OTG/Camera Adapter. |
 
@@ -86,19 +92,32 @@ Real-hardware results verified so far (honestly separated from unverified platfo
 
 ## Quick Start
 
-### 1. Run the Gateway (Zero Hardware Needed to Test APIs)
+### 1. Desktop AI Agent Quick Start (Zero Hardware — Computer Use + Audio Use)
 
 ```bash
 git clone https://github.com/chenshaorong0118/audio-use.git
-cd audio-use/gateway
+cd audio-use
 python3 -m venv .venv
 source .venv/bin/activate   # Windows PowerShell: .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-cp .env.example .env        # Set GEMINI_API_KEY and/or OPENAI_API_KEY
-python server.py
+
+# macOS 14.2+ (Python 3.11+):
+pip install -e ".[gateway,mcp,desktop,macos-capture]"
+# Windows 11 (build >= 20348):
+# pip install -e ".[gateway,mcp,desktop,windows-capture]"
+
+cp gateway/.env.example gateway/.env   # Set OPENAI_API_KEY and/or GEMINI_API_KEY
+python gateway/server.py
 ```
 
-Open `http://127.0.0.1:8765`, pick **Gemini Live** or **OpenAI Realtime**, and use **Browser Mic Test** to verify voice, barge-in, and whisper nudges right away. For hardware boards on LAN, allow inbound **TCP 8765 + UDP 8766**.
+In a second terminal, run preflight diagnostics and control calls via CLI or MCP:
+
+```bash
+audio-use doctor --json
+audio-use desktop-targets --preset wechat --json
+audio-use mcp --transport stdio        # Connect to Claude Code / Codex / Cursor
+```
+
+See [docs/QUICKSTART-DESKTOP-AGENT.md](docs/QUICKSTART-DESKTOP-AGENT.md) and [SKILL.md](SKILL.md) for the complete desktop WeChat / meeting test walkthrough. You can also open `http://127.0.0.1:8765` for the human Web Console & Browser Mic Test.
 
 ### 2. Flash StickS3 Firmware (Prebuilt from CI — No ESP-IDF Needed)
 
@@ -123,9 +142,13 @@ Join the board's **`AudioUse-Setup`** Wi-Fi AP and open **`http://192.168.4.1`**
 
 | Doc | Contents |
 |---|---|
+| [docs/QUICKSTART-DESKTOP-AGENT.md](docs/QUICKSTART-DESKTOP-AGENT.md) | Step-by-step guide for macOS / Windows 11 desktop WeChat & Computer Use + Audio Use calls |
+| [docs/AGENT-API.md](docs/AGENT-API.md) | Local `127.0.0.1:8767` `/v1/*` HTTP + SSE contract, `audio-use` CLI & MCP setup |
+| [SKILL.md](SKILL.md) | Agent SOP source of truth for Claude Code, Codex, and Cursor |
+| [docs/ARCHITECTURE-v0.3.md](docs/ARCHITECTURE-v0.3.md) | Architecture baseline, invariants, and milestones |
 | [docs/SETUP-WINDOWS.md](docs/SETUP-WINDOWS.md) | Windows gateway setup, firewall rules, StickS3 flashing |
 | [docs/SETUP-MACOS.md](docs/SETUP-MACOS.md) | macOS gateway setup, CoreAudio debugging, StickS3 flashing |
-| [docs/DESKTOP-WECHAT.md](docs/DESKTOP-WECHAT.md) | Zero-hardware & hardware setups for desktop WeChat / meetings |
+| [docs/DESKTOP-WECHAT.md](docs/DESKTOP-WECHAT.md) | Legacy virtual-audio bridge & physical StickS3 setups for desktop apps |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | UDP 8766 / WebSocket 8765 wire framing & device test matrix |
 | [docs/TUNING.md](docs/TUNING.md) | 48kHz DSP, pacer cushion, Answer Gate, Echo Guard & WAV debug options |
 
@@ -133,6 +156,8 @@ Join the board's **`AudioUse-Setup`** Wi-Fi AP and open **`http://192.168.4.1`**
 
 ## Privacy & Responsible Use
 
+- Local Agent API binds strictly to `127.0.0.1:8767` with an independent random Bearer token stored outside the repo, plus strict `Host`/`Origin` checks.
+- Windows 11 per-process capture returns `process_capture_unavailable` on failure and **never silently falls back to system-wide loopback** (explicit `--allow-system-loopback` opt-in required).
 - Local WAV recording (`AUDIO_DEBUG_WAV`) is **OFF by default** (`0`); enable `AUDIO_DEBUG_WAV=1` only when explicitly diagnosing call audio (saved to gitignored `gateway/logs/`).
 - `GATEWAY_TOKEN` protects `/ws/device` WebSocket only (not UDP or `/ws/ui`); run on a trusted local network.
 - Always comply with local call-recording and AI-disclosure laws, and test only on calls where all participants are informed and consenting.
