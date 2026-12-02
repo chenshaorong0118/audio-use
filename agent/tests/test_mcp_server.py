@@ -95,7 +95,8 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         register_tools(server, client)
         tools = {tool.name: tool for tool in await server.list_tools()}
         self.assertEqual(len(tools), 7)
-        self.assertEqual(tools["audio_read"].inputSchema["required"], ["session_id"])
+        schema = getattr(tools["audio_read"], "input_schema", None) or tools["audio_read"].inputSchema
+        self.assertEqual(schema["required"], ["session_id"])
         result = await server.call_tool("audio_read", {"session_id": "s", "after_seq": 2})
         self.assertIn("next_cursor", str(result))
         client.read.assert_awaited_once_with("s", after_seq=2, limit=50, byte_budget=32768)
