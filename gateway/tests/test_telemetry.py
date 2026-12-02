@@ -42,6 +42,15 @@ class TelemetryTests(unittest.TestCase):
             self.assertIn('"event": "gateway_start"', t.jsonl_path.read_text())
             self.assertEqual(len(list(Path(tmp).iterdir())), 1)
 
+    def test_wav_capture_defaults_to_off_for_privacy(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
+            env = {k: v for k, v in os.environ.items() if k != "AUDIO_DEBUG_WAV"}
+            env["AUDIO_USE_DISABLE_LOGS"] = "0"
+            with patch.dict(os.environ, env, clear=True):
+                t = CallTelemetry(Path(tmp), enabled=True)
+                self.assertFalse(t.save_wav)
+                t.close()
+
     def test_close_finalizes_wavs_flushes_metrics_and_prevents_reopening(self):
         import wave
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp, patch.dict(os.environ, {

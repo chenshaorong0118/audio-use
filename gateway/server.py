@@ -1,10 +1,15 @@
-"""Audio Use Voice Gateway (FastAPI + WebSocket).
+"""Audio Use Voice Gateway (FastAPI + WebSocket + UDP).
 
-Bridges:
-  - /ws/device  : Multiple audio endpoints (ESP32-S3 StickS3 / Mac & Win desktop virtual
-                  audio bridges), 20ms 16kHz PCM16 binary frames, with active endpoint switching
-  - /ws/ui      : Browser Control Console (endpoint switcher, live transcripts, whisper nudge,
-                  DTMF, test tone, HID hook control, and browser-mic test mode)
+Core hub orchestrating:
+  - /ws/device + UDP (port+1): Hardware (ESP32-S3 StickS3) & desktop virtual-audio endpoints
+  - /ws/ui                   : Web Control Console (endpoint switcher, live transcripts,
+                               whisper nudge, DTMF, HID hook, browser-mic test)
+
+Submodules keep concerns separated:
+  - protocol.py      : wire constants, JSON/command validation, language lock
+  - udp_transport.py : connectionless 20ms UDP PCM16 audio ingress
+  - pacer.py         : 650ms jitter-resilient downlink pacer & barge-in flush
+  - call_gate.py     : optional outgoing-ringtone Answer Gate & heartbeat idle rearm
 """
 
 from __future__ import annotations
@@ -12,11 +17,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import os
-import struct
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Set
 
@@ -25,6 +27,34 @@ from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 
 from audio_dsp import CallAnswerDetector, UplinkAGC, generate_dtmf, pcm16_rms
+from call_gate import CallGateMixin
+from pacer import flush_downlink, run_downlink_pacer
+from protocol import (
+    BURST_STEP_S,
+    CHUNK_FRAME_BYTES,
+    CHUNK_FRAME_MS,
+    MAX_OUT_BYTES,
+    MAX_WS_PAYLOAD,
+    TAIL_IDLE_S,
+    TARGET_LEAD_MS,
+    UDP_AUDIO_HDR,
+    UDP_FLAG_FLUSH,
+    UDP_MAGIC,
+    UDP_TYPE_DOWNLINK,
+    UDP_TYPE_HELLO,
+    UDP_TYPE_UPLINK,
+    UI_AUDIO_QUEUE_SIZE,
+    VALID_GATE_MODES,
+    VALID_HOOK_ACTIONS,
+    WS_FRAME_DOWNLINK_AI,
+    WS_FRAME_UPLINK_CALLER,
+    WS_SEND_TIMEOUT,
+    EndpointConn,
+    apply_language_lock,
+    generate_test_tone_16k,
+    json_object as _json_object,
+    validate_command,
+)
 from providers import (
     GeminiLiveProvider,
     LiveCallbacks,
@@ -33,6 +63,7 @@ from providers import (
     SessionConfig,
 )
 from telemetry import CallTelemetry
+from udp_transport import UdpAudioProtocol as _UdpAudioProtocol
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -43,70 +74,14 @@ logging.basicConfig(
 )
 logger = logging.getLogger("audiouse.gateway")
 
-WS_FRAME_UPLINK_CALLER = 0x01
-WS_FRAME_DOWNLINK_AI = 0x02
-CHUNK_FRAME_MS = 20
-CHUNK_FRAME_BYTES = CHUNK_FRAME_MS * 32  # 20 ms * 16 kHz * 2 bytes = 640 B (atomic UDP datagram)
-TARGET_LEAD_MS = 650.0
-BURST_STEP_S = 0.003
-TAIL_IDLE_S = 0.060
-UI_AUDIO_QUEUE_SIZE = 40
-MAX_OUT_BYTES = 30 * 16000 * 2
-WS_SEND_TIMEOUT = 1.0
-MAX_WS_PAYLOAD = 64 * 1024
-
 
 def json_object(raw: str) -> Dict[str, Any]:
-    if len(raw) > MAX_WS_PAYLOAD:
-        raise ValueError("JSON frame too large")
-    def invalid_constant(value: str) -> None:
-        raise ValueError("Non-finite JSON number")
-    def finite_float(value: str) -> float:
-        result = float(value)
-        if not math.isfinite(result):
-            raise ValueError("Non-finite JSON number")
-        return result
-    data = json.loads(raw, parse_constant=invalid_constant, parse_float=finite_float)
-    if not isinstance(data, dict):
-        raise ValueError("Expected a JSON object")
-    return data
+    return _json_object(raw, max_payload=MAX_WS_PAYLOAD)
 
 
-def validate_command(data: Dict[str, Any]) -> None:
-    cmd = data.get("cmd")
-    if not isinstance(cmd, str) or cmd not in (
-        "start", "stop", "call_answered", "arm_call", "select_endpoint",
-        "test_tone", "monitor", "interrupt", "nudge", "dtmf", "hook",
-    ):
-        raise ValueError("Unsupported command")
-    for key in ("wait_for_answer", "ai_speak_first", "enabled"):
-        if key in data and not isinstance(data[key], bool):
-            raise ValueError(f"{key} must be boolean")
-    for key in ("provider", "model", "voice", "system_prompt", "language",
-                "gate_mode", "id", "text", "digits", "action"):
-        if key in data and not isinstance(data[key], str):
-            raise ValueError(f"{key} must be a string")
-    if cmd == "start":
-        if data.get("provider") not in ("gemini", "openai"):
-            raise ValueError("Unsupported provider")
-        if not data.get("model", "").strip() or len(data["model"]) > 256:
-            raise ValueError("Expected a model name of at most 256 characters")
-        if data.get("language", "zh") not in ("zh", "en", "auto"):
-            raise ValueError("Unsupported language")
-        if data.get("gate_mode", "auto_smart") not in ("auto_smart", "manual", "auto_mic"):
-            raise ValueError("Unsupported gate mode")
-    if cmd == "dtmf" and (len(data.get("digits", "")) > 64 or any(
-            ch not in "0123456789ABCDabcd*#," for ch in data.get("digits", ""))):
-        raise ValueError("Expected at most 64 DTMF digits")
-    if cmd == "hook" and data.get("action") not in ("answer", "hangup", "center", "drop", "pulse", "mute"):
-        raise ValueError("Unsupported hook action")
-
-UDP_AUDIO_HDR = struct.Struct("<2sBBI")  # magic(2)='AU', type(1), flags(1), seq(4 LE)
-UDP_MAGIC = b"AU"
-UDP_TYPE_UPLINK = 0x01
-UDP_TYPE_DOWNLINK = 0x02
-UDP_TYPE_HELLO = 0x03
-UDP_FLAG_FLUSH = 0x01
+class UdpAudioProtocol(_UdpAudioProtocol):
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        super().__init__(loop, hub_getter=lambda: hub)
 
 
 @asynccontextmanager
@@ -115,7 +90,8 @@ async def lifespan(app: FastAPI):
     host = os.getenv("GATEWAY_HOST", "0.0.0.0")
     udp_port = int(os.getenv("GATEWAY_PORT", "8765")) + 1
     transport, protocol = await loop.create_datagram_endpoint(
-        lambda: UdpAudioProtocol(loop), local_addr=(host, udp_port))
+        lambda: UdpAudioProtocol(loop), local_addr=(host, udp_port)
+    )
     logger.info("UDP 20ms audio transport listening on %s:%d", host, udp_port)
     try:
         yield
@@ -147,31 +123,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Audio Use Voice Gateway", lifespan=lifespan)
 
 
-def generate_test_tone_16k(freq_hz: float = 440.0, duration_s: float = 3.0, amp: float = 10000.0) -> bytes:
-    """Generate a smooth 16kHz mono PCM16 sine wave for non-echo uplink verification."""
-    n = int(16000 * duration_s)
-    fade = min(400, n // 10)
-    out = bytearray(n * 2)
-    for i in range(n):
-        env = 1.0
-        if i < fade:
-            env = i / fade
-        elif i >= n - fade:
-            env = (n - 1 - i) / fade
-        sample = int(math.sin(2.0 * math.pi * freq_hz * i / 16000.0) * amp * env)
-        struct.pack_into("<h", out, i * 2, sample)
-    return bytes(out)
-
-
-@dataclass
-class EndpointConn:
-    endpoint_id: str
-    ws: WebSocket
-    status: Dict[str, Any] = field(default_factory=lambda: {"connected": True})
-    previous_mic_active: Optional[bool] = None
-
-
-class CallHub:
+class CallHub(CallGateMixin):
     def __init__(self) -> None:
         self.endpoints: Dict[str, EndpointConn] = {}
         self.active_endpoint_id: Optional[str] = None
@@ -189,7 +141,6 @@ class CallHub:
         self.gate_mode: Literal["auto_smart", "manual", "auto_mic"] = "auto_smart"
         self.wait_for_answer = True
         self.ai_speak_first = False
-        # Invalidate audio queued before activation, re-arming, or a session change.
         self._call_generation = 0
         self._session_revision = 0
         self.answer_detector = CallAnswerDetector()
@@ -248,7 +199,6 @@ class CallHub:
         elif not self.active_endpoint_id or self.active_endpoint_id not in self.endpoints:
             self.active_endpoint_id = ep_id
         elif self.preferred_endpoint_id is None and ep_id == "sticks3":
-            # Auto-focus hardware StickS3 when it comes online unless user explicitly pinned another endpoint
             self.active_endpoint_id = ep_id
         if old_active is not self.active_endpoint:
             self._call_generation += 1
@@ -298,7 +248,7 @@ class CallHub:
         )
 
     async def broadcast_caller_monitor(self, pcm16: bytes) -> None:
-        """Forward live caller audio (0x01) to UI clients that enabled real-time Mac monitoring."""
+        """Forward live caller audio (0x01) to UI clients that enabled real-time monitoring."""
         if not self.monitor_clients or not pcm16:
             return
         packet = bytes([WS_FRAME_UPLINK_CALLER]) + pcm16
@@ -311,208 +261,11 @@ class CallHub:
         for ws in stale:
             self.monitor_clients.discard(ws)
 
-    def _reset_answer_detector(self) -> None:
-        self.answer_detector.reset()
-        self._answer_pending.clear()
-        self._answer_frame_time = None
-        self._auto_answer_generation = None
-
-    async def forward_uplink(
-        self, pcm16: bytes, generation: Optional[int] = None,
-        timestamp: Optional[float] = None,
-    ) -> None:
-        """Monitor all audio; detect answers before opening the AI uplink gate."""
-        if not pcm16:
-            return
-        if generation is None:
-            generation = self._call_generation
-        if timestamp is None:
-            timestamp = asyncio.get_running_loop().time()
-        await self.broadcast_caller_monitor(pcm16)
-        async with self._uplink_lock:
-            if not self.provider or generation not in (self._call_generation, self._auto_answer_generation):
-                return
-            if self.call_state == "live":
-                await self._send_live_uplink(pcm16, generation)
-                return
-            if self.call_state != "armed" or self.gate_mode != "auto_smart":
-                return
-            ep = self.active_endpoint
-            if ep and ep.status.get("mic_active") is False:
-                self._reset_answer_detector()
-                return
-            # Detect on raw audio; AGC must never lift faint noise over the
-            # answer threshold. Only confirmed speech is amplified for the AI.
-            self._answer_pending.extend(pcm16)
-            offset = 0
-            while len(self._answer_pending) >= CHUNK_FRAME_BYTES:
-                frame = bytes(self._answer_pending[:CHUNK_FRAME_BYTES])
-                del self._answer_pending[:CHUNK_FRAME_BYTES]
-                frame_time = timestamp + offset * CHUNK_FRAME_MS / 1000
-                if self._answer_frame_time is not None:
-                    # UDP/WS can deliver several contiguous frames in a burst.
-                    frame_time = max(frame_time, self._answer_frame_time + 0.02)
-                self._answer_frame_time = frame_time
-                offset += 1
-                reason = self.answer_detector.process(frame, frame_time)
-                if reason:
-                    preroll = self.answer_detector.take_preroll()
-                    activated = await self.activate_call(reason, generation=generation, preroll=preroll)
-                    if activated and self.provider and self.call_state == "live":
-                        # Trigger frame was included in preroll. Preserve the
-                        # rest of a coalesced WS packet exactly once.
-                        tail = bytes(self._answer_pending)
-                        self._answer_pending.clear()
-                        if tail:
-                            await self._send_live_uplink(tail, generation)
-                    return
-
-    async def _send_live_uplink(self, pcm16: bytes, generation: int) -> None:
-        # Lock order is always uplink -> lifecycle. Lifecycle never waits for
-        # the uplink lock, including when a detector activates a sleeping AI.
-        async with self._lock:
-            if (self.provider and self.call_state == "live"
-                    and generation in (self._call_generation, self._auto_answer_generation)):
-                await self.provider.send_audio_16k(
-                    self.uplink_agc.process(pcm16, ai_playing=self.is_ai_playing()))
-
-    async def handle_heartbeat(self, ep_id: str, data: Dict[str, Any]) -> None:
-        for key in ("mic_active", "spk_active", "usb_mounted"):
-            if key in data and not isinstance(data[key], bool):
-                return
-        if any(isinstance(value, (dict, list)) or
-               (isinstance(value, str) and len(value) > 1024)
-               for value in data.values()):
-            return
-        ep = self.endpoints.get(ep_id)
-        if not ep:
-            return
-        data = {**data, "connected": True}
-        ep.status.update(data)
-        previous = ep.previous_mic_active
-        if "mic_active" in data:
-            ep.previous_mic_active = bool(data["mic_active"])
-            if ep_id == self.active_endpoint_id and previous is False and ep.previous_mic_active:
-                self._reset_answer_detector()
-                if self.call_state == "armed":
-                    self._call_generation += 1
-                if self.call_state == "armed" and self.gate_mode == "auto_mic":
-                    await self.activate_call("mic_active")
-        if ep_id == self.active_endpoint_id and self.wait_for_answer and self.call_state == "live":
-            if data.get("spk_active") is True or data.get("mic_active") is True:
-                self._hardware_was_active = True
-                self._hardware_idle_since = None
-            elif data.get("spk_active") is False and data.get("mic_active") is False:
-                now = asyncio.get_running_loop().time()
-                if self._hardware_was_active:
-                    if self._hardware_idle_since is None:
-                        self._hardware_idle_since = now
-                    elif now - self._hardware_idle_since >= 4.0:
-                        await self.arm_call()
-                        await self.broadcast_ui({"type": "status", "message": "检测到通话已结束，已自动重新静音等待下一通"})
-            else:
-                # An incomplete heartbeat cannot prove continuous hardware idle.
-                self._hardware_idle_since = None
-        self.telemetry.on_heartbeat(ep_id, data)
-        await self.broadcast_devices()
-
-    async def _set_call_state(
-        self, state: Literal["idle", "armed", "live"], trigger: Optional[str] = None
-    ) -> None:
-        self.call_state = state
-        self._hardware_idle_since = None
-        ep = self.active_endpoint
-        self._hardware_was_active = bool(state == "live" and ep and (
-            ep.status.get("mic_active") is True or ep.status.get("spk_active") is True))
-        self._call_generation += 1
-        if state != "live":
-            # Clear queued speech before yielding to the pacer or notifying clients.
-            await self.send_flush()
-        payload = {"type": "call_state", "state": state}
-        if trigger is not None:
-            payload["trigger"] = trigger
-        self.telemetry.on_provider_event("call_state", payload)
-        await self.broadcast_ui(payload)
-
-    async def activate_call(
-        self, trigger: str, *, generation: Optional[int] = None, preroll: bytes = b"",
-    ) -> bool:
-        expected_generation = self._call_generation if generation is None else generation
-        async with self._lock:
-            if self.call_state != "armed" or self.provider is None:
-                return False
-            if expected_generation != self._call_generation:
-                return False
-            ep = self.active_endpoint
-            if trigger.startswith("auto_") and ep and ep.status.get("mic_active") is False:
-                return False
-            if self._provider_needs_reconnect:
-                try:
-                    await self.provider.start()
-                    self._provider_needs_reconnect = False
-                    await self.broadcast_ui({"type": "provider_sleep", "sleeping": False})
-                except BaseException:
-                    await self._stop_session_locked()
-                    await self.broadcast_ui({"type": "session", "active": False})
-                    raise
-            # Reconnection yields to hardware heartbeats. Recheck the gate
-            # before releasing any buffered audio from the old detection run.
-            ep = self.active_endpoint
-            if expected_generation != self._call_generation:
-                return False
-            if trigger.startswith("auto_") and ep and ep.status.get("mic_active") is False:
-                return False
-            # Auto detection consumes queued audio in order; subsequent queued
-            # frames belong to live speech. Manual override discards old ringing.
-            self._auto_answer_generation = generation if trigger.startswith("auto_") else None
-            self.uplink_agc.reset()
-            await self._set_call_state("live", trigger)
-            if self._call_generation != expected_generation + 1:
-                return False
-            if preroll:
-                await self.provider.send_audio_16k(self.uplink_agc.process(preroll))
-            message = f"Call answered: AI audio live (trigger={trigger})"
-            logger.info(message)
-            await self.broadcast_ui({"type": "status", "message": message})
-            if self.ai_speak_first and trigger in ("auto_ring_stop", "manual", "mic_active"):
-                await self.provider.send_text_nudge(
-                    "电话刚刚接通，现在请立刻自然地开口说你的第一句开场白。"
-                )
-            return True
-
-    async def arm_call(self) -> None:
-        self._call_generation += 1
-        self._session_revision += 1
-        async with self._lock:
-            if self.provider is None:
-                return
-            self._reset_answer_detector()
-            await self._set_call_state("armed")
-            if not self._provider_needs_reconnect:
-                await self.provider.cancel_response()
-            await self.broadcast_ui(
-                {"type": "status", "message": "Call armed: waiting for answer (AI muted)"}
-            )
-
-    async def _provider_disconnected(self, provider: LiveProvider, reason: str) -> None:
-        async with self._lock:
-            if self.provider is not provider:
-                return
-            self.telemetry.on_provider_event("disconnect", {"reason": reason})
-            if self.call_state == "armed" and any(word in reason.lower() for word in ("1008", "inactivity")):
-                self._provider_needs_reconnect = True
-                await provider.stop()
-                await self.broadcast_ui({"type": "provider_sleep", "sleeping": True})
-                await self.broadcast_ui({"type": "status", "message": "待机休眠中，接通后自动重连"})
-            else:
-                await self._stop_session_locked()
-                await self.broadcast_ui({"type": "session", "active": False})
-                await self.broadcast_ui({"type": "status", "message": f"AI session disconnected: {reason}"})
-
     def is_ai_playing(self) -> bool:
         return bool(self._out_buf) or (
             self._last_downlink_sent_at is not None
-            and asyncio.get_running_loop().time() - self._last_downlink_sent_at < .7)
+            and asyncio.get_running_loop().time() - self._last_downlink_sent_at < 0.7
+        )
 
     async def broadcast_ui(self, payload: Dict[str, Any]) -> None:
         if not self.ui_clients:
@@ -572,119 +325,23 @@ class CallHub:
             self.telemetry.maybe_flush_window(self.active_endpoint_id, len(self._out_buf))
 
     async def _downlink_pacer_loop(self) -> None:
-        """Build and maintain a 650ms playback cushion, with rate-limited refills."""
-        assert self._out_event is not None
-        loop = asyncio.get_running_loop()
-        utterance_t0: Optional[float] = None
-        sent_ms = 0.0
-        next_send_at = 0.0
-        last_gen = self._pacer_gen
-
-        async def wait_for_audio_or_flush(delay: Optional[float] = None) -> None:
-            if delay is None:
-                await self._out_event.wait()
-            elif delay > 0:
-                try:
-                    await asyncio.wait_for(self._out_event.wait(), delay)
-                except asyncio.TimeoutError:
-                    pass
-
-        while True:
-            self._out_event.clear()
-            if self._pacer_gen != last_gen:
-                last_gen = self._pacer_gen
-                utterance_t0 = None
-                sent_ms = 0.0
-                next_send_at = 0.0
-
-            now = loop.time()
-            est_lead_ms = sent_ms - (now - utterance_t0) * 1000.0 if utterance_t0 is not None else 0.0
-            if utterance_t0 is not None and est_lead_ms <= 0:
-                if len(self._out_buf) < CHUNK_FRAME_BYTES:
-                    utterance_t0 = None
-                    sent_ms = 0.0
-                else:
-                    # Playback cannot accumulate negative lead during a long loop stall.
-                    utterance_t0 = now - sent_ms / 1000.0
-                est_lead_ms = 0.0
-
-            # Hold new speech until the redundant flush has also been sent. Otherwise
-            # that second flush could discard the first frames of the next utterance.
-            if self._udp_flush_handle is not None:
-                await wait_for_audio_or_flush()
-                continue
-
-            if len(self._out_buf) < CHUNK_FRAME_BYTES:
-                delay = None
-                if self._out_buf:
-                    assert self._out_last_audio_at is not None
-                    delay = self._out_last_audio_at + TAIL_IDLE_S - now
-                    if delay <= 0:
-                        self._out_buf.extend(b"\x00" * (CHUNK_FRAME_BYTES - len(self._out_buf)))
-                        continue
-                if utterance_t0 is not None:
-                    drained_in = est_lead_ms / 1000.0
-                    delay = min(delay, drained_in) if delay is not None else drained_in
-                await wait_for_audio_or_flush(delay)
-                continue
-
-            delay = next_send_at - now
-            if utterance_t0 is not None and est_lead_ms >= TARGET_LEAD_MS:
-                delay = max(delay, utterance_t0 + (sent_ms - TARGET_LEAD_MS) / 1000.0 - now)
-            if delay > 0:
-                await wait_for_audio_or_flush(delay)
-                continue
-
-            if utterance_t0 is None:
-                utterance_t0 = now
-            frame = bytes(self._out_buf[:CHUNK_FRAME_BYTES])
-            del self._out_buf[:CHUNK_FRAME_BYTES]
-            sent_ms += CHUNK_FRAME_MS
-            next_send_at = now + BURST_STEP_S
-
-            packet = bytes([WS_FRAME_DOWNLINK_AI]) + frame
-            ep = self.active_endpoint
-            ep_id = ep.endpoint_id if ep else self.active_endpoint_id
-            udp_peer = self.udp_peers.get(ep_id) if ep_id else None
-            if udp_peer and self.udp_transport:
-                t0 = loop.time()
-                ok = True
-                try:
-                    self._udp_tx_seq = (self._udp_tx_seq + 1) & 0xFFFFFFFF
-                    dgram = UDP_AUDIO_HDR.pack(UDP_MAGIC, UDP_TYPE_DOWNLINK, 0, self._udp_tx_seq) + frame
-                    self.udp_transport.sendto(dgram, udp_peer)
-                except Exception:
-                    ok = False
-                self.telemetry.on_downlink_frame_sent(
-                    ep_id or "udp", frame, (loop.time() - t0) * 1000.0, len(self._out_buf), ok
-                )
-            elif ep:
-                t0 = loop.time()
-                ok = True
-                try:
-                    await asyncio.wait_for(ep.ws.send_bytes(packet), WS_SEND_TIMEOUT)
-                except Exception:
-                    ok = False
-                self.telemetry.on_downlink_frame_sent(
-                    ep.endpoint_id, frame, (loop.time() - t0) * 1000.0, len(self._out_buf), ok
-                )
-            if self._pacer_gen == last_gen:
-                self._last_downlink_sent_at = loop.time()
-                self._enqueue_ui_audio(packet)
+        await run_downlink_pacer(
+            self,
+            get_target_lead_ms=lambda: TARGET_LEAD_MS,
+            get_burst_step_s=lambda: BURST_STEP_S,
+            get_tail_idle_s=lambda: TAIL_IDLE_S,
+        )
 
     async def broadcast_audio_downlink(self, pcm16: bytes) -> None:
         """Enqueue 16kHz PCM16 for paced 20ms streaming to active endpoint & UI clients."""
         if not pcm16 or self.call_state == "armed":
             return
         self._ensure_pacer()
-        # Ensure 2-byte PCM16 sample alignment
         aligned = len(pcm16) & ~1
         if aligned <= 0:
             return
         chunk = pcm16[:aligned]
-        # Preserve the head of the current utterance, dropping overflow rather
-        # than retaining arbitrary amounts of stale speech behind a slow peer.
-        accepted = chunk[:max(0, MAX_OUT_BYTES - len(self._out_buf))]
+        accepted = chunk[: max(0, MAX_OUT_BYTES - len(self._out_buf))]
         if not accepted:
             return
         self._out_buf.extend(accepted)
@@ -694,61 +351,16 @@ class CallHub:
         self._out_event.set()
 
     async def send_flush(self) -> None:
-        dropped = len(self._out_buf)
-        self._out_buf.clear()
-        self._out_last_audio_at = None
-        self._last_downlink_sent_at = None
-        self._pacer_gen += 1
-        if self._out_event is not None:
-            self._out_event.set()
-        for queue in self._ui_audio_queues.values():
-            while not queue.empty():
-                queue.get_nowait()
-        self.telemetry.on_flush(dropped)
-        ep = self.active_endpoint
-        ep_id = ep.endpoint_id if ep else self.active_endpoint_id
-        udp_peer = self.udp_peers.get(ep_id) if ep_id else None
-        if self._udp_flush_handle is not None:
-            self._udp_flush_handle.cancel()
-            self._udp_flush_handle = None
-        if udp_peer and self.udp_transport:
-            transport = self.udp_transport
-
-            def send_udp_flush() -> None:
-                try:
-                    self._udp_tx_seq = (self._udp_tx_seq + 1) & 0xFFFFFFFF
-                    transport.sendto(
-                        UDP_AUDIO_HDR.pack(UDP_MAGIC, UDP_TYPE_DOWNLINK, UDP_FLAG_FLUSH, self._udp_tx_seq),
-                        udp_peer,
-                    )
-                except Exception:
-                    pass
-
-            def repeat_udp_flush() -> None:
-                send_udp_flush()
-                self._udp_flush_handle = None
-                if self._out_event is not None:
-                    self._out_event.set()
-
-            send_udp_flush()
-            self._udp_flush_handle = asyncio.get_running_loop().call_later(0.005, repeat_udp_flush)
-        if ep:
-            try:
-                await asyncio.wait_for(ep.ws.send_text(json.dumps({"type": "flush"})), WS_SEND_TIMEOUT)
-            except Exception:
-                pass
-        await self.broadcast_ui({"type": "flush"})
+        await flush_downlink(self)
 
     async def send_hook(self, action: str) -> str:
         ep = self.active_endpoint
         if not ep:
             return "no_device_connected"
-        if action not in ("answer", "hangup", "center", "drop", "pulse", "mute"):
+        if action not in VALID_HOOK_ACTIONS:
             raise ValueError("Unsupported hook action")
         await asyncio.wait_for(ep.ws.send_text(json.dumps({"type": "hook", "action": action})), WS_SEND_TIMEOUT)
-        await self.broadcast_ui(
-            {"type": "status", "message": f"Sent USB HID hook ({ep.endpoint_id}): {action}"}
-        )
+        await self.broadcast_ui({"type": "status", "message": f"Sent USB HID hook ({ep.endpoint_id}): {action}"})
         return f"hook_{action}_sent"
 
     async def inject_dtmf(self, digits: str) -> str:
@@ -763,9 +375,7 @@ class CallHub:
         ep = self.active_endpoint
         pcm = generate_test_tone_16k(freq_hz=440.0, duration_s=3.0)
         target = ep.endpoint_id if ep else "browser-only"
-        await self.broadcast_ui(
-            {"type": "status", "message": f"Injecting 3s clean 440Hz test tone -> {target}"}
-        )
+        await self.broadcast_ui({"type": "status", "message": f"Injecting 3s clean 440Hz test tone -> {target}"})
         await self.broadcast_audio_downlink(pcm)
         return "test_tone_sent"
 
@@ -776,7 +386,7 @@ class CallHub:
         ai_speak_first: bool = False,
         gate_mode: Literal["auto_smart", "manual", "auto_mic"] = "auto_smart",
     ) -> None:
-        if gate_mode not in ("auto_smart", "manual", "auto_mic"):
+        if gate_mode not in VALID_GATE_MODES:
             raise ValueError(f"Unsupported gate mode: {gate_mode}")
         self._call_generation += 1
         self._session_revision += 1
@@ -798,9 +408,7 @@ class CallHub:
                 if self.provider is not prov or self.call_state != "live":
                     return
                 self.telemetry.on_transcript(role, text, is_final)
-                await self.broadcast_ui(
-                    {"type": "transcript", "role": role, "text": text, "final": is_final}
-                )
+                await self.broadcast_ui({"type": "transcript", "role": role, "text": text, "final": is_final})
 
             async def on_tool(name: str, args: Dict[str, Any]) -> str:
                 if self.provider is not prov or self.call_state != "live":
@@ -835,36 +443,10 @@ class CallHub:
                 on_disconnect=on_disconnect,
             )
 
-            if cfg.language == "zh":
-                lang_guard = (
-                    "\n\n【严格语言与对话节奏锁定】对方全程讲中文普通话。无论电话音质有多模糊、声音多轻或带有口音/杂音，"
-                    "都绝对禁止切换到西班牙语、法语、英语或其他任何外语；全程严格只用自然中文普通话听懂并回复。"
-                    "每次回复务必简洁（1～2句、不超过5秒），说完立刻停顿等对方回应，绝不长篇大论。"
-                    "如果某一句话实在没听清，直接用中文自然问一句“不好意思刚才没听清，你再说一遍？”。"
-                )
-                cfg = SessionConfig(
-                    provider=cfg.provider,
-                    model=cfg.model,
-                    voice=cfg.voice,
-                    system_prompt=cfg.system_prompt + lang_guard,
-                    language=cfg.language,
-                )
-            elif cfg.language == "en":
-                lang_guard = (
-                    "\n\n[Strict Language Lock] The caller is speaking English. "
-                    "Never switch to Spanish, French, or any other language even if the line is quiet or noisy. "
-                    "Always reply concisely in natural English."
-                )
-                cfg = SessionConfig(
-                    provider=cfg.provider,
-                    model=cfg.model,
-                    voice=cfg.voice,
-                    system_prompt=cfg.system_prompt + lang_guard,
-                    language=cfg.language,
-                )
-
+            cfg = apply_language_lock(cfg)
             self.uplink_agc.reset()
             self._reset_answer_detector()
+
             if cfg.provider == "gemini":
                 api_key = os.getenv("GEMINI_API_KEY", "").strip()
                 prov: LiveProvider = GeminiLiveProvider(api_key, cfg, cbs)
@@ -887,20 +469,13 @@ class CallHub:
                     await self.broadcast_ui({"type": "session", "active": False})
                     return
                 if not wait_for_answer and ai_speak_first:
-                    await prov.send_text_nudge(
-                        "电话刚刚接通，现在请立刻自然地开口说你的第一句开场白。"
-                    )
+                    await prov.send_text_nudge("电话刚刚接通，现在请立刻自然地开口说你的第一句开场白。")
             except BaseException:
                 await self._stop_session_locked()
                 await self.broadcast_ui({"type": "session", "active": False})
                 raise
             await self.broadcast_ui(
-                {
-                    "type": "session",
-                    "active": True,
-                    "provider": cfg.provider,
-                    "model": cfg.model,
-                }
+                {"type": "session", "active": True, "provider": cfg.provider, "model": cfg.model}
             )
 
     async def _stop_session_locked(self) -> None:
@@ -914,7 +489,6 @@ class CallHub:
             await provider.stop()
 
     async def stop_session(self) -> None:
-        # Invalidate activation *before* waiting for an in-progress connect.
         self._call_generation += 1
         self._session_revision += 1
         async with self._lock:
@@ -926,63 +500,6 @@ class CallHub:
 hub = CallHub()
 
 
-class UdpAudioProtocol(asyncio.DatagramProtocol):
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        self.loop = loop
-        self._uplink_q: asyncio.Queue[tuple[bytes, int, float]] = asyncio.Queue(maxsize=100)
-        self._consumer = loop.create_task(self._uplink_loop())
-
-    def connection_made(self, transport: asyncio.BaseTransport) -> None:
-        hub.udp_transport = transport  # type: ignore[assignment]
-
-    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
-        if len(data) < UDP_AUDIO_HDR.size:
-            return
-        magic, ptype, _flags, seq = UDP_AUDIO_HDR.unpack_from(data, 0)
-        if magic != UDP_MAGIC:
-            return
-        if not ((ptype == UDP_TYPE_UPLINK and len(data) == UDP_AUDIO_HDR.size + CHUNK_FRAME_BYTES)
-                or (ptype == UDP_TYPE_HELLO and len(data) == UDP_AUDIO_HDR.size)):
-            return
-
-        ip = addr[0]
-        ep_id = None
-        for cid, ep in hub.endpoints.items():
-            if ep.ws.client and ep.ws.client.host == ip:
-                ep_id = cid
-                break
-        if ep_id is None:
-            return
-        if hub.udp_peers.get(ep_id) != addr:
-            hub.udp_peers[ep_id] = addr
-            logger.info("UDP audio peer bound: %s <-> %s:%d", ep_id, addr[0], addr[1])
-            hub._ensure_pacer()
-
-        if ptype == UDP_TYPE_UPLINK and len(data) == UDP_AUDIO_HDR.size + CHUNK_FRAME_BYTES:
-            prev = hub._udp_rx_last_seq.get(ep_id)
-            if prev is not None and seq > prev + 1 and (seq - prev - 1) < 1000:
-                hub.udp_rx_lost += seq - prev - 1
-            hub._udp_rx_last_seq[ep_id] = seq
-
-            pcm = data[UDP_AUDIO_HDR.size :]
-            hub.telemetry.on_uplink_frame(ep_id, pcm, pcm16_rms(pcm))
-            if ep_id == hub.active_endpoint_id or hub.active_endpoint_id is None:
-                try:
-                    self._uplink_q.put_nowait((pcm, hub._call_generation, self.loop.time()))
-                except asyncio.QueueFull:
-                    pass
-
-    async def _uplink_loop(self) -> None:
-        while True:
-            pcm, generation, timestamp = await self._uplink_q.get()
-            try:
-                await hub.forward_uplink(pcm, generation, timestamp)
-            except Exception:
-                logger.exception("Uplink frame failed; keeping UDP consumer alive")
-            finally:
-                self._uplink_q.task_done()
-
-
 @app.get("/favicon.ico")
 async def favicon() -> Response:
     return Response(status_code=204)
@@ -990,10 +507,7 @@ async def favicon() -> Response:
 
 @app.get("/")
 async def index() -> FileResponse:
-    return FileResponse(
-        BASE_DIR / "static" / "index.html",
-        headers={"Cache-Control": "no-store"},
-    )
+    return FileResponse(BASE_DIR / "static" / "index.html", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/defaults")
@@ -1183,8 +697,6 @@ if __name__ == "__main__":
 
     host = os.getenv("GATEWAY_HOST", "0.0.0.0")
     port = int(os.getenv("GATEWAY_PORT", "8765"))
-    # Disable Uvicorn's 20s ws_ping_interval so busy ESP32 audio streaming isn't killed at ~40s;
-    # ESP32's 2s status heartbeat + TCP keepalive handle liveness cleanly.
     uvicorn.run(
         "server:app",
         host=host,

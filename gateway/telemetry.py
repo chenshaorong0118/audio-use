@@ -32,7 +32,7 @@ class CallTelemetry:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         self.run_id = stamp
         self.jsonl_path = self.logs_dir / f"call-{stamp}.jsonl"
-        self.save_wav = self.enabled and os.getenv("AUDIO_DEBUG_WAV", "1").strip().lower() not in ("0", "false", "no")
+        self.save_wav = self.enabled and os.getenv("AUDIO_DEBUG_WAV", "0").strip().lower() in ("1", "true", "yes")
 
         self._uplink_wav: Optional[wave.Wave_write] = None
         self._downlink_wav: Optional[wave.Wave_write] = None
