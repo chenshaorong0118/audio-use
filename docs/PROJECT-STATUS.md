@@ -3,10 +3,23 @@
 This is the engineering handoff for the current `0.4.0` package in
 [pyproject.toml](../pyproject.toml). It records implemented behavior, reported
 live verification, setup, configuration, and remaining work. The
-[v0.3 architecture](ARCHITECTURE-v0.3.md) remains the design baseline; use this
-page for current release status and [MCP setup](MCP-SETUP.md) for client wiring.
+[v0.5 product architecture](ARCHITECTURE-v0.5.md) is the current positioning
+baseline; [v0.3](ARCHITECTURE-v0.3.md) remains the historical engineering baseline
+and compatibility contract. This is a v0.5 documentation alignment, not a
+package release. Use this page for status and [MCP setup](MCP-SETUP.md) for client wiring.
 
 ## 1. Current release and platform verification
+
+**Audio Use is a cross-platform Audio Runtime and Agent Control Plane.**
+Priorities: Audio Runtime → Agent Control Plane → Desktop Native Endpoints →
+Virtual Audio → Voice Engine Providers → Mobile Compatibility. StickS3 is an
+optional USB Audio Class endpoint, primarily the tested iOS compatibility route.
+
+Current source baseline: `c388b6b` (2026-12-03). Package version remains `0.4.0`.
+Additions after the initial v0.4.0 handoff include local console key/server configuration and
+connection probes (`418b342`), then Python 3.12 installers, `install-agent` and
+`audio-use gateway` (`9b5f432`). These features do not establish new physical
+platform verification. The architecture document was added by `c388b6b`.
 
 v0.4.0 brings **Gateway Visual Console v2** at
 <http://127.0.0.1:8765/>, a **Unified Voice Engine Registry**, a turnkey
@@ -20,12 +33,38 @@ Gemini Live and OpenAI Realtime are runnable engines. `tts_pipeline`,
 metadata and option schemas; they remain `available: false`, `status: planned`.
 They are extension contracts, not working TTS or browser voice adapters.
 
-| Platform / path | Implemented and verified | Remaining verification / boundary |
-| --- | --- | --- |
-| **macOS, Apple Silicon / Intel** | Universal arm64+x86_64 AudioUse Virtual Mic/Sink HAL driver; `catap` per-process capture on macOS 14.2+ / Python 3.11+. Reported live **WeChat 4.2 zero-hardware, zero-echo call**, Console v2, 13 MCP tools, and Codex CLI integration. | The live result covers the tested setup, not every Intel/Apple Silicon model or app version. Universal compilation supports both architectures; installed-driver/app checks remain necessary on each new host. Signed/notarized distribution is pending. |
-| **Windows 11, build 20348+** | Official WASAPI Application Loopback using COM activation, VB-CABLE playback routing, CLI/MCP/console integration, and mocked unit tests. Per-process capture failure returns `process_capture_unavailable`; no silent system-loopback fallback. | Ready for a **physical Windows call verification**. Desktop WeChat/meeting audio, interruption, permissions, and recovery must be heard and checked on a Windows machine. Existing StickS3 enumeration/tone results do not verify the native desktop path. |
-| **Linux** | Gateway, CLI, MCP, browser microphone test, and StickS3 hardware transport are ready. The gateway can run on Linux while the board is plugged into another host. | No native Linux per-process capture backend is implemented. Use StickS3 for call audio; Linux USB routing/end-to-end results still need a recorded device check. |
-| **ESP32-S3 / M5Stack StickS3** | Optional USB-C UAC 2.0 + HID headset adapter for a phone, PC, Mac, or Linux host. Wi-Fi provisioning, UDP audio, and five firmware variants exist. USB-C iPhone cellular/WeChat calls are reported verified with both live providers; macOS and Windows USB enumeration/tone checks are reported verified. | Host call routing varies. Android, Lightning adapters, and Linux physical calls remain to verify. HID delivery is not proof that the handset answered/hung up; mainland WeChat and iOS cellular hang-up limitations remain. |
+### Platform support and evidence levels
+
+| Platform / path | Capability | Verification status | Evidence / remaining boundary |
+|---|---|---|---|
+| **macOS 14.2+** | catap Process Tap + AudioUse Virtual Mic/Sink; Python 3.11+ | **Real-device verified on tested setup** | Reported WeChat 4.2 / Phone zero-hardware calls. Universal arm64+x86_64 compilation does not verify every Intel/Apple Silicon host or app version. Signed/notarized distribution pending. Console v2, the 13-tool MCP workflow and Codex CLI integration were also reported on that tested setup. |
+| **Windows 11 build 20348+** | Microsoft WASAPI Application Loopback + VB-CABLE | **Implemented; CI/unit-test verified; live call pending** | Mocked process-capture/privacy tests; physical call audibility, echo, interruption, permission and recovery checks pending. No silent whole-system fallback. |
+| **Linux** | Gateway, CLI/MCP, browser microphone test, USB endpoint transport | **Implemented; physical USB call verification pending** | No native Linux process-capture backend; that capability is **planned**. Gateway may run here while a board plugs into another host. |
+| **iOS USB-C** | Optional StickS3 UAC headset bridge | **Real-device verified on tested iPhone path** | Cellular/WeChat with both live providers reported verified; not every device/app/network combination. |
+| **Android USB-C** | Generic UAC headset firmware/routing path | **Implemented generic endpoint; not physically verified on Android** | Device/ROM/WeChat routing and OTG power checks pending; no native Android backend. |
+| **Agent control plane** | CLI / MCP / HTTP / SSE / Skill | **CI/unit-test verified** | 13 MCP tools; client disconnection does not terminate gateway sessions. |
+| **TTS / Web Voice Bridge** | Reserved provider registry entries | **Planned; not runnable** | Available=false, status=planned until a working adapter is registered. |
+
+“Implemented” states source availability; “CI/unit-test verified” states automated
+coverage; “real-device verified” requires a recorded physical result and stays
+limited to the tested setup. An implementation can remain physically unverified.
+
+### Retained USB endpoint evidence
+
+StickS3 remains a UAC 2.0 + HID compatibility endpoint with Wi-Fi provisioning,
+UDP transport and five firmware variants. Existing reported hardware checks:
+
+| Tested path | Recorded result | Boundary |
+|---|---|---|
+| macOS CoreAudio + StickS3 | Driverless enumeration; 2 s tone440 **64000/64000 B, 440 Hz, peak 8000**; 400 ms full-duplex loopback **peak 9999/10000, 660 Hz, 0 dropouts** | USB results do not expand desktop app/model coverage. |
+| Windows 11 + StickS3 | Playback/capture and HID enumeration **ErrorCode 0**; 2 s tone440 **64000/64000 B** | Does not verify native WASAPI call capture. |
+| USB-C iPhone + bridge48k | Cellular/WeChat reported verified with Gemini Live/OpenAI Realtime; **165 s, 0 disconnects, 0 tx_fail, 0 clipping** in one recorded run | Not 165 s for every combination; not proof of zero UDP packet loss. |
+| HID call control | Consumer Play/Pause (0xCD) + Telephony Drop (0x26) implemented | iOS cellular/mainland WeChat answer/hang-up effect not established. |
+
+Android, Lightning adapters and Linux physical USB calls remain to verify.
+See the [USB / Mobile Endpoint guide](SETUP-USB-ENDPOINT.md) for firmware and
+provisioning; the [91-second demo](../README.md#8-mobile-compatibility-android--ios--sticks3)
+remains in the README's Mobile Compatibility section.
 
 The reported iPhone hardware run lasted 165 seconds with zero disconnects,
 `tx_fail`, or clipping. This is one measured run, not a guarantee of zero UDP
@@ -73,6 +112,29 @@ the sink to avoid feeding the caller back into the call.
 
 ## 3. Installation and configuration
 
+### Recommended installer and local configuration
+
+From an existing checkout use `bash install.sh` on macOS/Linux or
+`.\install.ps1` on Windows 11. [MCP setup](MCP-SETUP.md) includes the remote
+one-line commands. The installers use uv/Python 3.12 (or an existing Python 3.12
+fallback), select platform extras, and register detected **project** clients.
+macOS may build/install the HAL driver with sudo and restart CoreAudio;
+`--skip-driver` skips this step. Windows VB-CABLE is installed separately.
+
+Activate the root `.venv`, run `audio-use gateway`, then open
+<http://127.0.0.1:8765> to configure/test at least one voice provider. The local
+settings API stores keys in `gateway/.env` without returning plaintext secrets.
+Process environment variables take precedence. Key-configuration/probe routes
+are loopback-only; the console is not made generally authenticated by them.
+
+Installers pass `--scope project`; standalone `audio-use install-agent` defaults
+to **user** scope. Always specify the intended scope; use `--dry-run` to preview.
+Existing client configuration changes create `.bak` backups. See
+[MCP setup](MCP-SETUP.md) for client detection and configuration paths.
+
+Manual installation remains available below. Do not overwrite an existing
+`gateway/.env`; use the local console or edit the existing file privately.
+
 ### Common prerequisites
 
 Use Python 3.10+ for gateway/CLI/MCP and **Python 3.11+ for macOS native
@@ -97,7 +159,7 @@ repository root:
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[macos]"
-cp gateway/.env.example gateway/.env
+[ -f gateway/.env ] || cp gateway/.env.example gateway/.env
 # Edit gateway/.env privately and configure a provider key.
 (cd drivers/macos-virtual-mic && ./build.sh && sudo ./install.sh)
 python gateway/server.py
@@ -120,7 +182,7 @@ Use Windows 11 build 20348+ and PowerShell, from the repository root:
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[windows]"
-Copy-Item gateway/.env.example gateway/.env
+if (-not (Test-Path gateway/.env)) { Copy-Item gateway/.env.example gateway/.env }
 notepad gateway/.env
 python gateway/server.py
 ```
@@ -141,7 +203,7 @@ Gateway/CLI/MCP plus StickS3 need no desktop virtual microphone package:
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[gateway,mcp]"
-cp gateway/.env.example gateway/.env
+[ -f gateway/.env ] || cp gateway/.env.example gateway/.env
 # Edit gateway/.env privately.
 python gateway/server.py
 ```
@@ -162,43 +224,12 @@ PortAudio/sounddevice installation.
 
 ### Optional StickS3 hardware
 
-Use a data-capable USB-C cable. Download a successful CI firmware artifact;
-`bridge48k` is the recommended iPhone VoIP path. `bridge` uses 16 kHz USB,
-`bridge48k` uses 48 kHz USB, and `tone440`, `loopback`, `loopback48k` provide
-offline checks. Gateway/Wi-Fi audio remains 16 kHz PCM16 in 20 ms frames.
-
-Hold the StickS3 PWR/Reset button for about two seconds until the green LED
-blinks to enter ROM download mode. Replace the port and image paths below:
-
-```sh
-python -m pip install esptool
-python -m esptool --chip esp32s3 --port PORT write_flash 0x0 audio-use-sticks3-bridge48k-merged.bin
-# Subsequent app-only update, same partition layout, preserving NVS settings:
-python -m esptool --chip esp32s3 --port PORT write_flash 0x10000 esp32_uac_call_poc.bin
-```
-
-Ports are typically `/dev/cu.usbmodem…` on macOS, `COM5` on Windows, and
-`/dev/ttyACM0` on Linux; Linux may require local serial-device permissions.
-Reconnect after flashing. Join **AudioUse-Setup**, open <http://192.168.4.1>,
-and save Wi-Fi credentials, `ws://GATEWAY_LAN_IP:8765/ws/device`, and optional
-`GATEWAY_TOKEN` to NVS. Use the gateway's reachable LAN IP, not `127.0.0.1`.
-Allow TCP 8765 **and UDP 8766** on the gateway's trusted LAN interface.
-Plug the board into the call host and confirm **AudioUse Headset** routing.
-
-For source development, activate ESP-IDF **v5.4** in its supported shell
-(ESP-IDF PowerShell on Windows), then run from the repository root:
-
-```sh
-idf.py set-target esp32s3
-idf.py menuconfig
-idf.py build
-idf.py -p PORT flash
-```
-
-Keep Wi-Fi credentials out of committed `sdkconfig` and use portal provisioning.
-The [CI workflow](../.github/workflows/build.yml) defines the five build variants;
-see [macOS flashing](SETUP-MACOS.md) or [Windows flashing](SETUP-WINDOWS.md)
-for recovery and image-layout details.
+Hardware is optional for native desktop calls. For iOS compatibility or a USB
+headset host, use the [USB / Mobile Endpoint guide](SETUP-USB-ENDPOINT.md).
+It preserves the five CI variants, bridge48k recommendation, initial 0x0 and
+NVS-preserving 0x10000 application updates, SoftAP, LAN firewall, source builds
+and platform-specific checks. Hardware audio remains 16 kHz PCM16 / 20 ms over
+UDP 8766; hardware WebSocket 8765 remains JSON control/status.
 
 ### Complete gateway environment reference
 
@@ -216,6 +247,8 @@ claim. Console/session requests can override model and voice.
 | `OPENAI_API_KEY` | Empty | OpenAI Realtime credential. |
 | `OPENAI_REALTIME_MODEL` | `gpt-realtime-2.1` | Default OpenAI model ID. |
 | `OPENAI_VOICE` | `marin` | Default OpenAI voice. |
+| `GEMINI_BASE_URL` / `GEMINI_LIVE_URL` | Empty | Optional compatible Gemini server base/direct WebSocket URL; direct URL takes precedence. |
+| `OPENAI_BASE_URL` / `OPENAI_REALTIME_URL` | Empty | Optional compatible OpenAI server base/direct WebSocket URL; direct URL takes precedence. |
 | `GATEWAY_HOST` | `0.0.0.0` | Console/device TCP and hardware UDP bind host. For desktop-only local use, prefer `127.0.0.1`; StickS3 needs a reachable LAN interface. |
 | `GATEWAY_PORT` | `8765` | Console/WebSocket TCP port; UDP is this port + 1. |
 | `GATEWAY_TOKEN` | Empty | Optional `/ws/device` token; match board provisioning. Does not authenticate UDP or the console. Independent from the Agent token. |
@@ -230,6 +263,10 @@ claim. Console/session requests can override model and voice.
 | `UPLINK_ECHO_PASS_RMS` | `1300.0` | Gain ramps to 100% at this RMS. Both thresholds must be finite and satisfy `0 <= floor < pass`; invalid configuration resets the pair to defaults. |
 | `AUDIO_DEBUG_WAV` | `0` | Optional local 16 kHz mono WAV taps in ignored `gateway/logs/`. `1`, `true`, or `yes` enables; off by default. JSONL telemetry remains enabled unless disabled below. |
 | `AUDIO_USE_DISABLE_LOGS` | `0` | Set exactly `1` to disable telemetry JSONL and WAV file creation, including in tests. Does not silence ordinary console logging. |
+
+Custom realtime server URLs require wss:// for public hosts; ws:// is allowed
+only for loopback. A URL probe checks the intended realtime WebSocket handshake,
+not every feature of a compatible server.
 
 The gateway does not share its `.env` automatically with separately launched
 CLI/MCP processes. Prefer the generated token file. If setting an explicit
@@ -405,7 +442,7 @@ Report those exclusions explicitly and rerun the full suite on a host allowing
 socket binds before treating integration verification as complete. Local test
 passes do not replace a Windows physical call or installed-driver macOS checks.
 
-### Final hygiene verification snapshot
+### Historical v0.4.0 hygiene verification snapshot
 
 The v0.4.0 hygiene pass on macOS / Python 3.12 passed **51 agent tests**,
 **228 runnable gateway tests**, the explicit Node console regression, Python
@@ -418,8 +455,10 @@ The audit removed the unused endpoint sequence counter, an obsolete console
 defaults variable, and duplicate MCP startup argument initialization. It retained
 server wire-constant re-exports, provider hooks, shared schema types, and test
 fixtures for compatibility. All local link/image references across both READMEs, root SKILL.md, and
-docs/*.md resolved to existing targets. The environment
-table covers all 20 example variables and the MCP overview covers all 13 tools.
+docs/*.md resolved to existing targets. That snapshot predates the later server-URL and installer changes. The current
+environment reference includes those URL settings; do not treat the historical
+test counts as a fresh run on the current source baseline. The MCP overview
+covers all 13 tools.
 
 ## 5. Next-phase roadmap
 

@@ -140,7 +140,7 @@ CI（`.github/workflows/build.yml`，ESP-IDF v5.4）配置五种构建：
 - OpenAI 使用medium eagerness `semantic_vad`，插话时显式 `response.cancel` 并 flush。
 - 提供方连接及设置确认总计最多等待 15 秒，失败或取消会清理 socket；下行队列最多 30 秒，溢出丢弃新增音频。非法 JSON、非对象消息、错误类型及未知命令不会终止控制连接。
 - 接听检测使用原始音频；`UplinkAGC` 对确认后的上行做噪声门及有限增益。AI 播放期间及发送后 700 ms 内冻结增益，并衰减原始 RMS 低于 550 的回声，较大语音原样通过；控制台提供模型/音色下拉、中文/英文语言锁定或自动语言、多端点切换、实时 Mac 双通道监听、文字提词及 DTMF。
-- 结构化 JSONL 遥测、可选双路 16 kHz WAV 位于 `gateway/logs/`，`/api/metrics` 提供当前指标。**WAV 默认开启**，`AUDIO_DEBUG_WAV=0` 可禁用，JSONL 仍写入。`AUDIO_USE_DISABLE_LOGS=1` 同时禁用 JSONL/WAV，供测试使用。退出时停止提供方、关闭 UDP、取消后台任务并完成 WAV 文件头。
+- 结构化 JSONL 遥测、可选双路 16 kHz WAV 位于 `gateway/logs/`，`/api/metrics` 提供当前指标。**WAV 默认关闭**（`AUDIO_DEBUG_WAV=0`），仅排障时显式设置 `AUDIO_DEBUG_WAV=1` 启用，JSONL 仍写入。`AUDIO_USE_DISABLE_LOGS=1` 同时禁用 JSONL/WAV，供测试使用。退出时停止提供方、关闭 UDP、取消后台任务并完成 WAV 文件头。
 - 在 `gateway/` 执行 `python analyze_call.py` 分析最新日志；也可指定 `python analyze_call.py logs/<call-file>.jsonl`。分析包括断连、发送失败、节拍队列、WAV 峰值/削波等；不能将 `tx_fail=0` 当作 UDP 零丢包证明。
 
 ## 7. 已完成的真实硬件验证

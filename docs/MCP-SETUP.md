@@ -1,5 +1,12 @@
 # MCP setup
 
+Audio Use is a cross-platform Audio Runtime and Agent Control Plane. MCP is a
+stateless client of the resident gateway; native desktop endpoints are the default
+route and the optional USB endpoint is a mobile compatibility path. See the
+[v0.5 architecture](ARCHITECTURE-v0.5.md), [desktop walkthrough](QUICKSTART-DESKTOP-AGENT.md)
+and [platform evidence](PROJECT-STATUS.md). This documentation alignment does
+not change the package version or tool behavior.
+
 ## Quick install and client registration
 
 - **macOS / Linux** `curl -fsSL https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.sh | bash`

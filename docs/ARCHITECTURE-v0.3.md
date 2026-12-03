@@ -1,5 +1,9 @@
 # Audio Use Architecture v0.3 (Engineering Baseline)
 
+> Historical engineering baseline. [Product architecture v0.5](ARCHITECTURE-v0.5.md)
+> defines current positioning and endpoint priorities; the runtime invariants and
+> wire-protocol compatibility rules below remain relevant. Package version is unchanged.
+
 > **Positioning:** Cross-platform **Audio Runtime + Agent Control Plane** (the Playwright of live audio) for AI Agents (Claude Code, Codex, Cursor, OpenClaw, Computer/Phone Use).
 > **Non-goal:** Not an all-in-one Agent Framework; not SIP, Bluetooth HFP, MCP Tasks (yet), custom macOS HAL plugins, or custom Windows kernel drivers.
 

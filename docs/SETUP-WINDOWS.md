@@ -1,124 +1,76 @@
-# Windows 端开发与调试指南
+# Windows 安装、桌面音频与诊断
 
-本指南适用于在 **Windows 10 / 11（PowerShell）** 上同时干以下三件事：
-1. 启动 Audio Use Python 网关并用浏览器先调通 Gemini Live / OpenAI Realtime；
-2. 无需本地安装 ESP-IDF，直接用 `esptool` 将云端 CI 编译好的固件刷入 **M5Stack StickS3**；
-3. 如需修改 Wi-Fi/网关地址并本地编译固件，快速配置 Windows ESP-IDF。
-
----
-
-v0.4.0 原生桌面抓音使用 **Windows 11 build 20348+**：在仓库根目录的虚拟环境执行 `pip install -e ".[windows]"`（原 `.[gateway,mcp,desktop,windows-capture]` 仍可用），另装 VB-CABLE。AI 播放到 **CABLE Input**，通话 App 麦克风选 **CABLE Output**；官方 WASAPI 单进程抓音已实现并通过模拟单测，仍待 Windows 真机通话验收。以下 Windows 10 步骤仅适用于网关/StickS3 路径。完整配置见 [PROJECT-STATUS.md](PROJECT-STATUS.md)，13 工具客户端配置见 [MCP-SETUP.md](MCP-SETUP.md)。
+Audio Use 是跨平台 Audio Runtime 与 Agent Control Plane；默认体验为 **Microsoft WASAPI Application Loopback + VB-CABLE**，无需 StickS3。原生进程抓音要求 **Windows 11 build 20348+**，实现与模拟/CI 测试通过，**真实微信/会议通话仍待验收**。既有 Windows USB 枚举/测试音不能证明原生桌面路径已通过，详见[平台矩阵](PROJECT-STATUS.md)。
 
 ## 一、拉取仓库
+
+可使用 [README 一句话安装](../README.zh-CN.md#4-桌面快速开始macos--windows)，或先克隆后在根目录运行安装器：
 
 ```powershell
 git clone https://github.com/chenshaorong0118/audio-use.git
 cd audio-use
+.\install.ps1
 ```
 
----
+安装器使用 uv/Python 3.12（或已有 Python 3.12），创建根目录 .venv 并注册检测到的项目客户端。`.\install.ps1 -SkipAgent` 跳过注册。VB-CABLE 不会由安装器自动安装。
+
+## 二、启动网关与原生桌面音频
+
+手动安装继续支持，基础网关/CLI Python 3.10+；以下从仓库根目录执行，不另建 gateway/.venv：
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e ".[windows]"
+if (-not (Test-Path gateway/.env)) { Copy-Item gateway/.env.example gateway/.env }
+# 私下编辑已有配置，或使用本地控制台配置 Key。
+audio-use gateway
+```
+
+若安装器已建好环境，直接激活它并启动即可。模块化 `.[gateway,mcp,desktop,windows-capture]` 仍可用；`python gateway/server.py` 仍从根目录启动。打开 <http://127.0.0.1:8765> 配置并测试至少一家 OpenAI / Gemini Key，可选填写兼容服务器 URL。环境变量优先于本地文件；不要覆盖已有 .env。仅本机桌面可用 `audio-use gateway --host 127.0.0.1`。
+
+### 安装与选择 VB-CABLE
+
+从 [VB-Audio 官方页面](https://vb-audio.com/Cable/) 下载 VB-CABLE，管理员安装，按提示重启并重新打开通话 App。
+
+| 音频方向 | 应选设备 |
+|---|---|
+| 网关 AI 播放输出 | **CABLE Input**（播放设备） |
+| 微信/会议 App 麦克风 | **CABLE Output**（录音设备） |
+| 对方声音 | WASAPI 指定进程树抓取；App 扬声器保持正常输出 |
+
+不要把对方声音送入 CABLE Input，避免回送；无需修改系统默认设备。另开已激活环境的终端：
+
+```powershell
+audio-use doctor --json
+audio-use desktop-targets --preset wechat --json
+audio-use desktop-start --pid PID --playback-device "CABLE Input" --json
+```
+
+将 PID 替换为发现结果，保留 endpoint_id 并核对 `capture_mode: process`。会话启动、字幕、Nudge 与释放见[桌面快速开始](QUICKSTART-DESKTOP-AGENT.md)；13 工具、客户端注册与 Skill 见 [MCP 指南](MCP-SETUP.md)。微信拨号/接听/挂断由用户手动操作；stop 只停止 AI，不挂断 App 通话。
+
+### 隐私与排障
+
+- 进程抓音失败返回 **process_capture_unavailable**，不静默回退全系统录音。检查系统 build、comtypes 和最新 PID；正常路线保持 `--allow-system-loopback` 关闭。显式启用该参数将允许抓取默认输出上的其他系统音频。
+- AI 无声时检查 CABLE Input → CABLE Output 方向、App 内实际选麦、设备名称与重启状态。收到 accepted 不能证明对方听到了声音。
+- 401 时检查是否有冲突的 AGENT_API_TOKEN；优先使用本地生成的状态文件，勿把 Token 放进命令。
+- WAV 默认关闭；JSONL/WAV 及完整配置见 [PROJECT-STATUS.md](PROJECT-STATUS.md)。
+- 默认控制台/设备 TCP 8765、硬件 UDP 8766；Agent HTTP/SSE 固定使用默认 loopback 8767。仅本机桌面不需要新增 LAN 防火墙规则；硬件接入时见下方 USB 指南。
+
+### 网关与 USB 兼容路径
+
+Windows 10 的历史步骤只针对网关/USB 耳麦，不代表支持原生进程抓音；Windows 安装器以 Windows 11 为目标。浏览器麦克风试聊可先检查引擎与字幕，它不验证真实 App 通话。旧版音频桥仍在 [DESKTOP-WECHAT.md](DESKTOP-WECHAT.md) 保留。
 
 ## 二、3 分钟跑通网关 + 双 Live API（零硬件先测）
 
-要求：Python 3.10+。
-
-```powershell
-cd gateway
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-
-# 复制配置并填入你的 GEMINI_API_KEY / OPENAI_API_KEY
-Copy-Item .env.example .env
-notepad .env
-```
-
-启动网关：
-
-```powershell
-# 运行单元测试（可选）
-python -m unittest discover -s tests -v
-
-# 启动服务（默认监听 0.0.0.0:8765）
-python server.py
-```
-
-1. 打开浏览器访问 `http://127.0.0.1:8765`。
-2. 顶部应显示 **网关: 已连接**，日志区显示 Gemini / OpenAI Key 状态 `✓`。
-3. 点击 **启动 AI 通话会话** → 点击 **浏览器麦克风试聊**，直接对着电脑说话测试语音回复、插话打断、文字提词和模型切换。
-4. **Windows 防火墙放行（让局域网 StickS3 连过来）**：
-   - 查本机局域网 IP：`ipconfig`（记下无线局域网适配器 WLAN 的 IPv4，如 `192.168.1.100`）。
-   - 用管理员 PowerShell 在可信局域网放行入站 TCP 8765（控制）与 UDP 8766（硬件音频）：
-     ```powershell
-     New-NetFirewallRule -DisplayName "Audio Use Gateway 8765" -Direction Inbound -Protocol TCP -LocalPort 8765 -Action Allow
-     New-NetFirewallRule -DisplayName "Audio Use Audio 8766" -Direction Inbound -Protocol UDP -LocalPort 8766 -Action Allow
-     ```
-
----
+旧章节入口保留：请使用上方仓库根目录环境与本地控制台。可以任选一家引擎试聊，不要求同时配置两家；所需时间随下载和系统环境变化。
 
 ## 三、无需 ESP-IDF，直接刷云端编译好的 StickS3 固件
 
-### 1. 安装 `esptool`
+StickS3 是可选 USB 兼容端点。五种 CI 固件、bridge48k 推荐、下载模式、COM 口查询、首次 0x0 与后续保留 NVS 的 0x10000 刷写见 [USB 指南](SETUP-USB-ENDPOINT.md#9-windows-下载模式刷写与免驱检查)。SoftAP 配网与 TCP 8765 / UDP 8766 私有 LAN 防火墙规则也在那里。
 
-```powershell
-pip install esptool
-```
-
-### 2. 下载 CI 固件包
-
-打开仓库 GitHub Actions → 点最新绿灯 `Build StickS3 Firmware & Test Gateway` → 下载以下任一 Artifact 并解压：
-- `audio-use-sticks3-tone440`（440Hz 测试音 + 下行电平监控，**最适合首测 USB 声卡识别**）
-- `audio-use-sticks3-loopback`（400ms 延迟数字回环，**最适合首测手机双向通话**）
-- `audio-use-sticks3-bridge`（Wi-Fi WebSocket 网关桥接版）
-
-### 3. 让 M5Stack StickS3 进入下载模式（重要！）
-
-StickS3 跑 UAC 固件时 USB-OTG 被声卡占用，**不会自动弹出普通串口**，刷机必须手动进 ROM Bootloader：
-
-1. 用支持数据传输的 USB-C 线将 StickS3 插到 Windows 电脑；
-2. **长按 StickS3 侧面的 PWR / Reset 按键约 2 秒**，看到内部绿色 LED 闪烁后松开，即进入下载模式；
-3. 在 PowerShell 查看新出现的 COM 口号：
-   ```powershell
-   Get-CimInstance Win32_SerialPort | Select-Object DeviceID, Description
-   ```
-   （或打开 **设备管理器 → 端口 (COM 和 LPT)** 查看 `USB 串行设备 (COMx)`）
-
-### 4. 一键刷入合并固件（地址 `0x0`）
-
-```powershell
-python -m esptool --chip esp32s3 --port COM5 write_flash 0x0 audio-use-sticks3-tone440-merged.bin
-```
-
-> 将 `COM5` 替换为实际端口号。刷完后：**拔掉 USB 线 → 双击侧面 PWR 键彻底关机（或按一下复位）→ 重新插回 USB-C**。
-
-### 5. 验证 Windows 免驱识别
-
-重新插入后：
-- 打开 **设置 → 系统 → 声音**：输入与输出设备列表中应出现 **`AudioUse Headset`**（麦克风 + 扬声器）。
-- 打开 **设备管理器 → 声音、视频和游戏控制器** 与 **人体学输入设备 (HID)**，确认无黄色感叹号（若出现错误代码 10，记录截图/错误详情用于调整描述符）。
-- 用 Windows 自带 **录音机** 录 5 秒（刷 `tone440` 固件时应录到清晰的 440Hz 间歇哔声）。
-
----
+保留已有 Windows USB 证据：播放/录音与 HID 免驱枚举 **错误码 0**，2 秒 tone440 **64000/64000 B**。Android/Lightning/Linux USB 通话与 iOS HID 挂断边界见 [USB 指南](SETUP-USB-ENDPOINT.md#11-移动平台验证边界)。
 
 ## 四、Windows 本地编译固件（修改 Wi-Fi 与网关 IP）
 
-当四平台 USB 声卡验证通过、需要把自己的 Wi-Fi 和网关 IP 编进 `bridge` 固件时：
-
-1. 安装乐鑫官方 **ESP-IDF Tools Installer（推荐 v5.4）**：`https://dl.espressif.com/dl/esp-idf/`
-2. 打开 **ESP-IDF 5.4 PowerShell**，进入仓库根目录：
-   ```powershell
-   idf.py set-target esp32s3
-   idf.py menuconfig
-   ```
-3. 进入 `AudioUse UAC AI Bridge (StickS3)` 菜单：
-   - `Operating Mode` → 选 `Wi-Fi WebSocket AI Gateway Bridge`
-   - `Wi-Fi SSID` / `Wi-Fi Password` → 填家里 Wi-Fi 或手机热点
-   - `Gateway WebSocket URL` → 填 `ws://<你的电脑局域网IP>:8765/ws/device`
-   - 保存退出（`S` → `Q`）。
-4. 编译并刷机（先让 StickS3 进下载模式）：
-   ```powershell
-   idf.py build
-   idf.py -p COM5 flash
-   ```
-
-> **注意安全**：不要把包含个人 Wi-Fi 密码的 `sdkconfig` 提交到 Git（`.gitignore` 已忽略 `sdkconfig` 和 `.env`）。
+仅开发固件时需要 ESP-IDF v5.4。预编译 bridge/bridge48k 直接用 SoftAP 配网即可；不要求把 Wi-Fi 密码编入固件。原 menuconfig、build、flash 和安全说明见 [Windows USB 构建](SETUP-USB-ENDPOINT.md#10-windows-可选-esp-idf-构建)。

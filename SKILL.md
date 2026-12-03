@@ -1,9 +1,40 @@
 ---
 name: audio-use
-description: Prepare local call audio, take over a desktop call with Audio Use, read live transcripts, and redirect the AI during the call.
+description: Use the cross-platform Audio Runtime and Agent Control Plane to capture desktop process audio, inject speech, manage live sessions, read transcripts, and redirect the AI.
 ---
 
 # Audio Use
+
+Audio Use is a cross-platform **Audio Runtime and Agent Control Plane**, the audio
+execution layer alongside Computer Use and Browser Use. Prefer native desktop
+process capture and virtual microphone injection. StickS3 is an optional USB
+Audio Class endpoint, primarily the tested iOS compatibility route; it is not
+required for desktop sessions.
+
+Priority: Runtime → CLI/MCP/HTTP/SSE/Skill → desktop native endpoints → virtual
+audio → live voice engines → mobile compatibility. The gateway owns PCM,
+providers and sessions; stateless agent clients do not own the audio loop.
+
+Evidence: macOS WeChat 4.2 / Phone and tested iPhone USB paths have reported
+real-device results. Windows native capture is implemented and CI/unit-tested,
+with live calls pending. Android USB routing and Linux physical USB calls remain
+unverified; Linux/Android native capture is planned. Do not extrapolate USB tone
+tests to native desktop call verification. See [project status](docs/PROJECT-STATUS.md).
+
+## Installation and client registration
+
+From the Audio Use checkout use `bash install.sh` (macOS/Linux) or `.\install.ps1`
+(Windows 11); the installers create a Python 3.12 environment and explicitly
+register detected project clients. Activate the root `.venv`, run
+`audio-use gateway`, then configure/test a voice key and optional server URL at
+<http://127.0.0.1:8765>. Do not overwrite an existing gateway/.env.
+
+Standalone `install-agent` defaults to user scope; always specify the intended
+scope. Preview with `audio-use install-agent --client codex --scope project --dry-run`,
+then apply without `--dry-run`. Existing config gets a .bak. Client detection,
+user scope and manual config generation are described in [MCP setup](docs/MCP-SETUP.md).
+Driver administrator prompts, permissions and reboot decisions remain user
+actions; macOS driver installation restarts CoreAudio, so end calls first.
 
 ## Preflight
 
@@ -19,7 +50,7 @@ Discover engines with `audio_providers`, `audio-use providers --json`, or authen
 
 On macOS 14.2+ with Python 3.11+, install native capture with `pip install -e ".[gateway,macos-capture]"`. Include the `desktop` extra for playback. Open the call app, then list candidate processes with `audio-use desktop-targets --preset wechat --json` (also accepts `phone` or `meeting`).
 
-For the verified zero-hardware, zero-echo macOS setup, install from the repository root with `cd drivers/macos-virtual-mic && ./build.sh && sudo ./install.sh` (Xcode command line tools required). This builds the universal arm64+x86_64 CoreAudio HAL plugin **AudioUseVirtualAudio.driver**: two independent USB-transport devices, **AudioUse Virtual Mic** (input-only, 1ch, 48 kHz) and **AudioUse Virtual Sink** (output-only, 2ch, 48 kHz), bridged by a lock-free ring buffer. Installation restarts CoreAudio with SIP-compatible `sudo killall coreaudiod`; end active calls first and reopen the call app afterward.
+For the verified zero-hardware, zero-echo macOS setup, install from the repository root with `(cd drivers/macos-virtual-mic && ./build.sh && sudo ./install.sh)` (Xcode command line tools required). This builds the universal arm64+x86_64 CoreAudio HAL plugin **AudioUseVirtualAudio.driver**: two independent USB-transport devices, **AudioUse Virtual Mic** (input-only, 1ch, 48 kHz) and **AudioUse Virtual Sink** (output-only, 2ch, 48 kHz), bridged by a lock-free ring buffer. Installation restarts CoreAudio with SIP-compatible `sudo killall coreaudiod`; end active calls first and reopen the call app afterward.
 
 WeChat 4.x and macOS Continuity Phone filter virtual/duplex devices such as BlackHole 2ch (Transport: Virtual) and Aggregate Devices (Transport: Unknown) out of their microphone picker, silently falling back to the built-in mic and causing echo. AudioUse Virtual Mic passes these native app filters without changing the Mac's default speaker or mic. Capture the caller per process, keep the app speaker on its normal output, and send only AI voice to the sink to eliminate the acoustic echo path. The driver does not perform acoustic echo cancellation. BlackHole 2ch remains a legacy alternative for apps that accept virtual devices: `brew install --cask blackhole-2ch`, then use it for both AI playback and the app mic.
 
@@ -40,6 +71,16 @@ Use `audio_dial_prepare(channel, target, launch=False)` or `audio-use dial --cha
 3. Poll `audio_read` with `after_seq` set to the last `next_cursor`, or run `audio-use watch SESSION_ID --after-seq CURSOR --format ndjson` for live subtitles. Continue through `has_more` pages and surface transcript gaps. On SSE reconnect, resume with the most recent transcript event ID.
 4. To change direction mid-call, use Whisper Nudge with `audio_nudge` and `timing="now"`, or `audio-use nudge --session SESSION_ID --timing now --text "Ask for the order number" --json`. Use `audio_dtmf` or `audio-use dtmf --session SESSION_ID --digits '12#' --json` when navigating a keypad menu. Check the receipt and listen for independent confirmation where the result matters.
 5. End AI participation with `audio_stop` or `audio-use stop --session SESSION_ID --json`. If the call itself should end, have the user hang up in WeChat (or another app with anti-automation controls) and verify it ended in the app UI.
+
+## Optional USB / mobile endpoint
+
+Use `audio-use devices --json` to discover the actual USB endpoint and its
+capabilities; choose its returned ID for `start --endpoint`. A gateway host is
+still required. Firmware downloads, five variants, flashing, SoftAP, LAN ports
+and retained test evidence are in the [USB / Mobile Endpoint guide](docs/SETUP-USB-ENDPOINT.md).
+Do not flash firmware or change phone routing merely because this Skill is
+available. A USB endpoint or HID receipt does not prove a remote call connected
+or hung up; iOS cellular/mainland WeChat hang-up remains unestablished.
 
 ## Read command receipts
 

@@ -1,36 +1,165 @@
-<div align="center">
+# Audio Use
 
-# audio-use
+**Cross-platform real-time audio runtime for AI agents — native desktop process capture, virtual microphone injection, live voice engines, and a unified CLI/MCP control plane.**
 
-**Cross-platform *Audio Use* infrastructure for AI Agents — native desktop process capture + $5–$25 ESP32-S3 hardware audio.**
+Audio Use is a cross-platform **Audio Runtime and Agent Control Plane**: the audio execution layer that complements Computer Use and Browser Use.
 
-Give Claude Code, Codex, Cursor, or any Computer/Phone Use agent a clean, full-duplex **Audio Runtime + Local Control Plane** (`audio-use` CLI, thin MCP server, `doctor --json`, and `SKILL.md`). Attach **native per-process desktop capture** (macOS `catap` / Windows 11 official Application Loopback) for zero-hardware WeChat/meeting calls, or plug in an **ESP32-S3 (M5Stack StickS3)** USB-C headset (`UAC 2.0 + HID`) for real **iOS / Android** phone calls — no phone app, no jailbreak, no Accessibility hacks.
+Start with native macOS or Windows desktop endpoints; use the CLI, MCP or Skill to capture selected application audio, inject AI speech, manage sessions and read live events. An optional USB Audio Class endpoint provides a compatibility route for platforms such as iOS.
 
-[![Build StickS3 Firmware & Test Gateway](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml/badge.svg)](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml)
-![Agent](https://img.shields.io/badge/Agent-CLI%20%7C%20MCP%20%7C%20SKILL.md-purple)
-![Hardware](https://img.shields.io/badge/Hardware-ESP32--S3%20%2F%20StickS3-blue)
-![Verified](https://img.shields.io/badge/Verified-iOS%20%7C%20macOS%20%7C%20Windows-brightgreen)
-![AI](https://img.shields.io/badge/Voice%20AI-Gemini%20Live%20%7C%20OpenAI%20Realtime%20GA-orange)
+[![CI](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml/badge.svg)](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml)
+![Agent](https://img.shields.io/badge/Agent-CLI%20%7C%20MCP%20%7C%20Skill-purple)
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Desktop Agent Guide](docs/QUICKSTART-DESKTOP-AGENT.md) · [Agent API](docs/AGENT-API.md) · [SKILL.md](SKILL.md) · [Windows Setup](docs/SETUP-WINDOWS.md) · [macOS Setup](docs/SETUP-MACOS.md) · [Protocol](docs/PROTOCOL.md) · [Tuning](docs/TUNING.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Desktop Quick Start](docs/QUICKSTART-DESKTOP-AGENT.md) · [Architecture v0.5](docs/ARCHITECTURE-v0.5.md) · [MCP setup](docs/MCP-SETUP.md)
 
-</div>
+## 1. What is Audio Use?
 
----
+A long-lived local gateway owns real-time audio, routing, DSP, provider connections and session state. Stateless CLI/MCP clients control it through an authenticated loopback HTTP/SSE API; an agent client disconnect does not stop an active audio session.
 
-## Quick install
+Capability priorities:
 
-- **macOS / Linux** `curl -fsSL https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.sh | bash`
-- **Windows 11 PowerShell** `irm https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.ps1 | iex`
+1. **Audio Runtime** — capture, processing, playback, interruption and session lifecycle.
+2. **Agent Control Plane** — CLI / MCP / HTTP / SSE / Skill.
+3. **Desktop Native Endpoints** — macOS process taps and Windows application loopback.
+4. **Virtual Audio** — virtual microphone/sink routing and application injection.
+5. **Voice Engine Providers** — Gemini Live and OpenAI Realtime.
+6. **Mobile Compatibility** — Android USB routing (pending verification), USB Audio and optional StickS3.
 
-From an existing checkout, run `bash install.sh` or `.\install.ps1`. The installer creates a Python 3.12 environment and registers detected project clients. Open that checkout in your agent, or run `audio-use install-agent --client auto --scope user --dry-run` from the activated `.venv` to preview user-level registration. Remove `--dry-run` to apply it.
+## 2. Why Audio Use?
 
-1. Run `audio-use gateway` from the activated `.venv`, or use the full executable path printed by the installer.
-2. Open <http://127.0.0.1:8765> to configure and test an OpenAI or Gemini key and optional custom server URL, then use Audio Use from your agent.
+Agents that can see and click also need an audio layer for live conversations, meetings and IVR menus. Audio Use separates the audio runtime from the agent, application, model and endpoint so the same control workflow can serve different audio paths.
 
-See [MCP setup](docs/MCP-SETUP.md) for scope, transport, and client options.
+Desktop-native process capture avoids rerouting all system playback. On iOS, an optional USB headset bridge supplies the currently tested compatibility path where ordinary third-party apps lack unrestricted access to another app's call audio.
 
-## Live Hardware Demo (Real iPhone WeChat Call)
+Audio Use is independent of screen automation. Combine it with Computer Use, Browser Use or Phone Use when a task needs both audio and UI actions.
+
+## 3. Architecture
+
+```text
+External Agent
+    ↓
+CLI / MCP / Skill
+    ↓
+Local Agent Control Plane (127.0.0.1:8767, HTTP / SSE)
+    ↓
+Audio Use Gateway
+├── SessionRegistry
+├── UtteranceAssembler
+├── CommandQueue
+├── ProviderRegistry → Gemini Live / OpenAI Realtime
+├── Audio DSP / Pacer / Echo Guard
+└── Endpoint Manager (endpoint lifecycle and routing)
+    ├── macOS Process Capture (catap Process Tap)
+    ├── macOS Virtual Mic / Sink
+    ├── Windows WASAPI Application Loopback
+    ├── Windows Virtual Microphone (VB-CABLE)
+    ├── USB Audio Class Endpoint (optional ESP32-S3 / StickS3)
+    │   └── LAN Hardware Transport: TCP/WS 8765 + UDP 8766
+    └── Future Linux / Android Native Endpoints (planned)
+```
+
+“Endpoint Manager” describes the gateway's endpoint lifecycle/routing responsibility, not a new standalone service. Linux/Android native endpoints are future work; Android USB headset routing is separately pending device verification. Native desktop endpoints feed the gateway directly and do not require LAN hardware transport.
+
+The authenticated control plane stays at **127.0.0.1:8767**. The existing **8765** listener also serves the human console and legacy WebSocket bridge. See [v0.5 product architecture](docs/ARCHITECTURE-v0.5.md), [Agent API](docs/AGENT-API.md) and [protocol](docs/PROTOCOL.md); [v0.3](docs/ARCHITECTURE-v0.3.md) remains the historical engineering baseline.
+
+## 4. Desktop Quick Start (macOS / Windows)
+
+### Install and configure
+
+From an existing checkout, run **macOS** `bash install.sh` or **Windows PowerShell** `.\install.ps1`. Alternatively:
+
+```bash
+# macOS
+curl -fsSL https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.sh | bash
+```
+
+```powershell
+# Windows 11
+irm https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.ps1 | iex
+```
+
+The installers create a Python 3.12 environment and register detected project clients. Open that checkout in your agent. macOS driver installation requires Xcode command line tools and administrator approval, and restarts CoreAudio: end calls first and reopen the call app. Windows VB-CABLE is installed separately. The installer does not establish that audio routing or a live call works.
+
+Activate the repository's environment (`source .venv/bin/activate` on macOS; `.\.venv\Scripts\Activate.ps1` in PowerShell), then:
+
+```sh
+audio-use gateway
+```
+
+Open <http://127.0.0.1:8765> to configure and test an OpenAI or Gemini key and optional custom server URL. Existing environment variables take precedence over the local settings file. Manual installation and existing modular extras remain documented in the [macOS](docs/SETUP-MACOS.md) and [Windows](docs/SETUP-WINDOWS.md) guides. For a gateway-only Linux install, see [project status](docs/PROJECT-STATUS.md); Linux has no native process capture backend.
+
+### macOS 14.2+: Process Tap + AudioUse Virtual Mic / Sink
+
+Use `catap` Process Tap for selected-process capture. Grant the running terminal/host the requested macOS audio capture permissions. Send AI playback to **AudioUse Virtual Sink** and select **AudioUse Virtual Mic** inside WeChat / Phone / the meeting app. Keep app speaker output on its normal device; **no system default speaker or microphone change is required**.
+
+For manual driver installation from the repository root:
+
+```bash
+(cd drivers/macos-virtual-mic && ./build.sh && sudo ./install.sh)
+```
+
+The universal arm64+x86_64 HAL driver connects the output-only Sink to the input-only Mic. It does not perform acoustic echo cancellation. BlackHole remains an alternative for apps accepting virtual devices; tested WeChat 4.x / Phone routing uses AudioUse Virtual Mic. See [macOS setup](docs/SETUP-MACOS.md) for permissions and Phone/Continuity specifics.
+
+### Windows: WASAPI Application Loopback + VB-CABLE
+
+Requires Windows 11 with build **20348+**. Install [VB-CABLE](https://vb-audio.com/Cable/) and reopen the call app after any requested reboot. Microsoft WASAPI Application Loopback captures the selected process tree. Send AI playback to **CABLE Input** (playback device); select **CABLE Output** (recording device) as the app microphone. Keep caller audio out of CABLE Input.
+
+Process capture failure returns `process_capture_unavailable`; **there is no silent fallback to whole-system recording**. Leave `--allow-system-loopback` off for normal use. Native Windows live-call verification remains pending.
+
+In a second activated terminal at the repository root:
+
+```sh
+audio-use doctor --json
+audio-use desktop-targets --preset wechat --json
+# macOS:
+audio-use desktop-start --pid PID --playback-device "AudioUse Virtual Sink" --json
+# Windows (run this instead):
+audio-use desktop-start --pid PID --playback-device "CABLE Input" --json
+```
+
+Replace PID with the discovered process and retain the returned endpoint ID. Follow the [complete desktop walkthrough](docs/QUICKSTART-DESKTOP-AGENT.md) for session start, transcripts, Nudge, stop and endpoint release. Manually dial/accept/hang up in WeChat; stopping AI participation does not hang up the app call.
+
+## 5. Agent Integration (CLI / MCP / Skill)
+
+With the gateway running, register a project client explicitly or generate a configuration snippet:
+
+```sh
+audio-use install-agent --client codex --scope project --dry-run
+audio-use install-agent --client codex --scope project
+audio-use mcp-config --client codex
+audio-use-mcp --transport stdio
+```
+
+MCP clients normally launch the last command themselves. The server exposes **13 tools** and forwards control to the local Agent API; PCM stays in the gateway. The backward-compatible `audio-use mcp` entry point remains supported. `install-agent` writes configuration and copies the Skill; `mcp-config` only prints configuration. The standalone install command defaults to **user scope**, so examples specify project scope. Preview user registration with `audio-use install-agent --client auto --scope user --dry-run` before applying it.
+
+[SKILL.md](SKILL.md) provides the agent workflow; [MCP setup](docs/MCP-SETUP.md) covers Claude Code, Codex, Cursor and Antigravity; [Agent API](docs/AGENT-API.md) defines session, cursor and command receipts.
+
+## 6. Voice Engine Providers
+
+**Gemini Live** and **OpenAI Realtime** have runnable adapters. Discover availability, configured credentials and engine options before starting:
+
+```sh
+audio-use providers --json
+```
+
+The local console can configure/test keys and optional compatible server URLs. Discovery is not proof of a successful connection to a specific server. **TTS Pipeline, Web ChatGPT and Web Gemini are planned registry entries, not running features.** The browser microphone test is a separate existing console feature. See the [provider contract](docs/PROVIDER-INTERFACE.md).
+
+## 7. Platform Support Matrix
+
+| Platform | Capability | Status / evidence boundary |
+|---|---|---|
+| macOS 14.2+ | Native process capture + AudioUse virtual audio | **Real-device verified on tested setup**: reported WeChat 4.2 / Phone calls; other hosts/app versions remain to verify |
+| Windows 11 build 20348+ | WASAPI process capture + VB-CABLE | **Implemented; CI/unit-test verified; live call pending** |
+| Linux | Gateway + CLI/MCP + USB endpoint transport | **Implemented; physical USB call verification pending**; native process capture is **planned** |
+| iOS USB-C | Optional StickS3 USB headset bridge | **Real-device verified on tested iPhone path**: cellular and WeChat calls |
+| Android USB-C | USB Audio Class headset routing | **Implemented generic USB endpoint; device/ROM verification pending**; no native Android backend |
+
+“Real-device verified”, “CI/unit-test verified”, “implemented but not physically verified”, and “planned” describe different evidence levels. A build or USB tone test does not verify native call audio. See [project status](docs/PROJECT-STATUS.md) for precise remaining checks.
+
+## 8. Mobile Compatibility (Android / iOS / StickS3)
+
+ESP32-S3 / StickS3 is an **optional USB Audio Class endpoint**, primarily the tested iOS compatibility bridge. A gateway host is still required. Android routing, Lightning adapters and HID answer/hang-up need their own device evidence.
+
+### Tested iPhone demonstration
 
 <div align="center">
 
@@ -46,154 +175,36 @@ See [MCP setup](docs/MCP-SETUP.md) for scope, transport, and client options.
 
 </div>
 
----
+### Existing USB evidence and setup
 
-## Why *Audio Use*?
+- USB-C iPhone + `bridge48k`: cellular and WeChat calls reported verified with Gemini Live and OpenAI Realtime; one **165 s** full-duplex run recorded **0 disconnects, 0 tx_fail, 0 clipping**. This does not establish zero UDP loss or 165 s testing of every combination.
+- macOS + StickS3: driverless enumeration, **2 s tone440: 64000/64000 B, 440 Hz, peak 8000**; 400 ms full-duplex loopback: **peak 9999/10000, 660 Hz, 0 dropouts**.
+- Windows 11 + StickS3: playback/capture and HID enumeration with **ErrorCode 0**; **2 s tone440: 64000/64000 B**. These results do not verify native Windows application capture.
+- Consumer Play/Pause (`0xCD`) and Telephony Drop (`0x26`) are implemented; iOS cellular/mainland WeChat hang-up is not established.
 
-We already have **Computer Use**, **Browser Use**, and **Phone Use** — all built around screens, pixels, and clicks. Yet many everyday tasks happen purely over **live audio**: phone calls, WeChat voice calls, courier/delivery check-ins, customer-support IVR menus, and online meetings.
+[Download successful CI firmware](https://github.com/chenshaorong0118/audio-use/actions): `bridge48k` for the tested iPhone route; `bridge`, `tone440`, `loopback` and `loopback48k` remain available. Follow the [USB / Mobile Endpoint guide](docs/SETUP-USB-ENDPOINT.md) for initial/app-only flashing, SoftAP provisioning, network ports, host tests and source builds. [Protocol](docs/PROTOCOL.md) and [tuning](docs/TUNING.md) retain the hardware technical details.
 
-Software-only mobile call agents hit OS sandboxes, Live Captions lag/announcements, or require separate SIP numbers that never touch your personal phone or WeChat.
+## 9. Security & Privacy
 
-**`audio-use` takes the simplest universal path:** standard USB audio (`AudioUse Headset`, terminal `0x0402`). Plug in an ESP32-S3 over USB-C — or attach a desktop virtual sound card — and any real-time voice model gains a clean, low-latency, full-duplex audio bus.
+- Agent HTTP/SSE binds to **127.0.0.1:8767** with an independent Bearer token stored outside the repo and strict Host/Origin checks. Keep credentials out of commands and transcripts.
+- Process capture must not silently degrade to system-wide recording. Whole-system Windows capture requires explicit opt-in.
+- Local WAV recording is **off by default** (`AUDIO_DEBUG_WAV=0`); enable only for consented diagnostics. JSONL telemetry is separate; `AUDIO_USE_DISABLE_LOGS=1` disables JSONL/WAV file creation.
+- `GATEWAY_TOKEN` protects only `/ws/device`, not UDP or the console. Use a trusted LAN for hardware transport; keep Agent/MCP listeners loopback.
+- Use and test calls with participants informed and consenting. Command receipts do not prove remote call state, DTMF recognition or handset action.
 
-> **Relationship to Phone Use (`esp32-iphone-agent`):** `audio-use` is the standalone **ears + mouth** layer (real-time audio), completely decoupled from screen-clicking **Phone Use**. Use it on its own for calls/meetings, or pair it with an upper-layer agent later.
+## 10. Development / Contributing
 
----
+The product architecture is v0.5; the package version remains **0.4.0**. See [project status](docs/PROJECT-STATUS.md) for development checks, exact environment requirements, evidence and the roadmap. Firmware source, five CI variants, existing protocols and tests remain part of the project. Validate each new endpoint/app combination before broadening compatibility claims.
 
-## Architecture
-
-**v0.4.0:** [Visual Console v2](http://127.0.0.1:8765/) adds desktop audio controls, live transcripts, and telemetry. The **Unified Voice Engine Registry** serves Gemini / OpenAI and reserves TTS & Web Voice Bridge plugin slots (not runnable yet). Standalone **`audio-use-mcp`** exposes **13 tools**; `audio-use mcp-config --client ...` generates Codex, Claude, Cursor, and Antigravity configuration. `audio_dial_prepare` prepares safe dialing while WeChat dial/accept/hang-up remains human-in-the-loop. See [project status](docs/PROJECT-STATUS.md) for the multi-platform handoff and pending checks.
-
-Single-process **Audio Runtime + Isolated Local Control Plane** (`docs/ARCHITECTURE-v0.3.md`): live PCM stays inside `gateway/`, while stateless CLI/MCP clients talk to `127.0.0.1:8767` (disconnecting an Agent never drops an active call):
-
-```text
-[AI Agents: Claude Code · Codex · Cursor · Computer Use]
-        │  SKILL.md · `audio-use` CLI (--json) · Thin MCP Server (stdio / HTTP)
-        ▼  127.0.0.1:8767 (/v1/* HTTP + SSE, independent AGENT_API_TOKEN)
-┌─────────────────────────────────────────────────────────────────────────┐
-│  Audio Use Gateway (gateway/, single process / single asyncio loop)     │
-│  ├── Control Plane : SessionRegistry · CommandQueue · UtteranceAssembler│
-│  ├── Live Models   : Gemini Live (gemini-3.8-live) | OpenAI Realtime GA │
-│  ├── Audio Core    : 16↔24 kHz resampler · stream_epoch nudge · DTMF    │
-│  └── LAN & Web UI  : 0.0.0.0:8765 (/ws/device, /ws/ui) + UDP 8766       │
-└───────────────▲───────────────────────────────────────▲─────────────────┘
-                │                                       │
-  [Native Desktop Capture (Zero Hardware)]   [Hardware Adapter: StickS3 USB-C]
-  · macOS 14.2+ per-process (`catap`)        · Driverless UAC 2.0 + HID (0x0402)
-  · Win11 20348+ Application Loopback        · iOS / Android / PC real calls
-  · Legacy `desktop_audio_bridge.py`         · UDP 8766 (650ms pacer cushion)
-```
-
-For API details, transport framing, and audio tuning, see [docs/AGENT-API.md](docs/AGENT-API.md), [docs/ARCHITECTURE-v0.3.md](docs/ARCHITECTURE-v0.3.md), [docs/TUNING.md](docs/TUNING.md), and [docs/PROTOCOL.md](docs/PROTOCOL.md).
-
----
-
-## Verification Matrix
-
-Verification results so far (separated from CI-only / pending real-device checks):
-
-| Platform / Target | Status | Verified Result / Notes |
-|---|---|---|
-| **iOS USB-C iPhone + StickS3 (`bridge48k`)** | ✅ Real-Device Verified | End-to-end **Cellular & WeChat Voice** calls with **Gemini Live** and **OpenAI Realtime GA** over UDP 8766. Measured continuous full-duplex call: **165 s, 0 disconnects, 0 `tx_fail`, 0 clipping**. |
-| **macOS CoreAudio + StickS3** | ✅ Real-Device Verified | Driverless enumeration; 2 s `tone440` capture **64000/64000 B (440 Hz, peak 8000)**; full-duplex 400 ms loopback **0 dropouts**. |
-| **Windows 11 + StickS3** | ✅ Real-Device Verified | Driverless `AudioUse` playback + capture + `HID-compliant headset` (`ErrorCode = 0`); 2 s `tone440` capture **64000/64000 B**. |
-| **Agent Control Plane (v0.4.0)** | ✅ Unit-Test Verified | Loopback `127.0.0.1:8767` HTTP + SSE, `stream_epoch` Whisper Nudge, CLI/doctor, 13-tool MCP server, client configuration generation, and safe dialing. Current verification and environment limits: [project status](docs/PROJECT-STATUS.md). |
-| **macOS Native Desktop + AudioUse Virtual Audio** | ✅ Real-Device Verified | Zero-hardware, zero-echo WeChat 4.2 / Phone calls: macOS 14.2+ per-process capture (`catap`) + **AudioUse Virtual Sink → Virtual Mic**. No Multi-Output or default speaker/mic changes; other app/version combinations need validation. |
-| **Windows 11 Native Desktop Per-Process Capture (M3)** | 🧪 CI Verified (Live Call Pending) | Build 20348+, official Application Loopback COM / WASAPI + VB-CABLE; never silently falls back to system loopback. Mocked CI suites pass; live WeChat/meeting call tests pending. |
-| **HID Auto Hang-up** | ⚠️ Partial | Consumer Play/Pause (`0xCD`) + Telephony Drop (`0x26`) implemented; mainland WeChat lacks CallKit, iOS cellular HID hang-up still under verification. |
-| **Android USB-C / Lightning iPhone** | ⏳ Pending | Android USB routing pending device test; Lightning iPhones require an OTG/Camera Adapter. |
-
----
-
-## Quick Start
-
-### 1. Desktop AI Agent Quick Start (Zero Hardware — Manual Dialing + Audio Use)
-
-```bash
-git clone https://github.com/chenshaorong0118/audio-use.git
-cd audio-use
-python3 -m venv .venv
-source .venv/bin/activate   # Windows PowerShell: .\.venv\Scripts\Activate.ps1
-
-# macOS 14.2+ (Python 3.11+):
-pip install -e ".[macos]"
-# Windows 11 (build >= 20348):
-# pip install -e ".[windows]"
-
-cp gateway/.env.example gateway/.env   # Set OPENAI_API_KEY and/or GEMINI_API_KEY
-python gateway/server.py
-```
-
-Modular extras remain supported: macOS `pip install -e ".[gateway,mcp,desktop,macos-capture]"`; Windows `pip install -e ".[gateway,mcp,desktop,windows-capture]"`; Linux gateway/StickS3 `pip install -e ".[gateway,mcp]"`. In PowerShell, copy configuration with `Copy-Item gateway/.env.example gateway/.env`.
-
-For the verified macOS zero-hardware, zero-echo route, build and install [AudioUse Virtual Audio](drivers/macos-virtual-mic/) from the repository root (Xcode command line tools required):
-
-```bash
-cd drivers/macos-virtual-mic && ./build.sh && sudo ./install.sh
-```
-
-This builds the universal arm64+x86_64 CoreAudio HAL plugin **AudioUseVirtualAudio.driver**, bridging two independent USB-transport devices via a lock-free ring buffer: **AudioUse Virtual Mic** (input-only, 1ch / 48 kHz) and **AudioUse Virtual Sink** (output-only, 2ch / 48 kHz). End active calls first; installation restarts CoreAudio with SIP-compatible `sudo killall coreaudiod`. Reopen the call app afterward.
-
-Select **AudioUse Virtual Mic** inside WeChat 4.x / Phone / meeting apps and send AI playback to **AudioUse Virtual Sink**. WeChat 4.x and macOS Continuity Phone filter virtual/duplex devices such as BlackHole 2ch (Transport: Virtual) and Aggregate Devices (Transport: Unknown) from their mic picker, silently falling back to the built-in mic and causing echo. The AudioUse mic passes these filters. Per-process capture keeps caller audio separate; only AI voice enters the sink, eliminating the acoustic echo path while leaving the Mac's default speaker/mic untouched. The driver does not perform acoustic echo cancellation. **BlackHole 2ch** remains a legacy alternative for apps accepting virtual devices. Windows keeps **VB-CABLE + WASAPI**: playback to **CABLE Input**, app mic **CABLE Output**.
-
-In a second terminal at the repository root, run preflight diagnostics and control audio via CLI or MCP:
-
-```bash
-audio-use doctor --json
-audio-use desktop-targets --preset wechat --json
-audio-use desktop-start --pid <PID> --playback-device "AudioUse Virtual Sink" --json  # macOS
-audio-use mcp-config --client codex   # Also: claude, cursor, antigravity
-audio-use-mcp --transport stdio       # MCP clients launch this standalone server
-```
-
-Doctor detects the pair in `desktop.virtual_devices` as `driver: "audiouse"` with `input` / `output` directions and supplies the matching `routing_hint`; without a route it may still suggest BlackHole. MCP uses `audio_desktop_start` with `playback_device="AudioUse Virtual Sink"`; see [MCP-SETUP.md](docs/MCP-SETUP.md) for all 13 tools and client setup. The existing `audio-use mcp` command remains supported.
-
-**Desktop workflow boundary:** `audio_dial_prepare` (CLI: `audio-use dial`) previews by default; WeChat returns manual steps even with `launch=True`. Audio Use handles real-time capture, AI voice injection, live transcripts, and mid-call **Whisper Nudge** through CLI/MCP. For apps with anti-automation risk controls, especially WeChat, manually click dial/accept/hang up in the app UI; do not automate WeChat UI clicks. Desktop endpoints have no hardware call hook, and stopping the AI session does not hang up the app call.
-
-See [docs/QUICKSTART-DESKTOP-AGENT.md](docs/QUICKSTART-DESKTOP-AGENT.md) and [SKILL.md](SKILL.md) for the complete desktop WeChat / meeting test walkthrough. You can also open `http://127.0.0.1:8765` for the human Web Console & Browser Mic Test.
-
-### 2. Flash StickS3 Firmware (Prebuilt from CI — No ESP-IDF Needed)
-
-Download an artifact from [GitHub Actions](https://github.com/chenshaorong0118/audio-use/actions) (use **`audio-use-sticks3-bridge48k`** for iPhone Cellular / WeChat calls; `tone440` / `loopback48k` for offline USB tests). Hold StickS3's side PWR/Reset button ~2 s until the green LED blinks, then flash:
-
-```bash
-# Initial flash (full merged image at 0x0):
-python -m pip install esptool
-python -m esptool --chip esp32s3 --port <YOUR_PORT> write_flash 0x0 audio-use-sticks3-bridge48k-merged.bin
-
-# Later app-only updates (preserves NVS Wi-Fi & gateway settings):
-python -m esptool --chip esp32s3 --port <YOUR_PORT> write_flash 0x10000 esp32_uac_call_poc.bin
-```
-
-### 3. Provision Wi-Fi via SoftAP (No Rebuilding)
-
-Join the board's **`AudioUse-Setup`** Wi-Fi AP and open **`http://192.168.4.1`**. Enter your Wi-Fi credentials and `ws://<gateway-lan-ip>:8765/ws/device`, save to NVS, and reboot.
-
----
-
-## Documentation
-
-| Doc | Contents |
+| Document | Purpose |
 |---|---|
-| [docs/PROJECT-STATUS.md](docs/PROJECT-STATUS.md) | v0.4.0 progress, platform verification, installation/configuration, and engineering handoff |
-| [docs/MCP-SETUP.md](docs/MCP-SETUP.md) | 13 MCP tools, Codex / Claude / Cursor / Antigravity configuration, and safe dialing |
-| [docs/PROVIDER-INTERFACE.md](docs/PROVIDER-INTERFACE.md) | Unified engine registry, LiveProvider contract, and TTS / Web Voice Bridge extensions |
-| [docs/QUICKSTART-DESKTOP-AGENT.md](docs/QUICKSTART-DESKTOP-AGENT.md) | macOS / Windows 11 desktop calls: manual dialing + CLI/MCP audio control |
-| [docs/AGENT-API.md](docs/AGENT-API.md) | Local `127.0.0.1:8767` `/v1/*` HTTP + SSE contract, `audio-use` CLI & MCP setup |
-| [SKILL.md](SKILL.md) | Agent SOP source of truth for Claude Code, Codex, and Cursor |
-| [docs/ARCHITECTURE-v0.3.md](docs/ARCHITECTURE-v0.3.md) | Architecture baseline, invariants, and milestones |
-| [docs/SETUP-WINDOWS.md](docs/SETUP-WINDOWS.md) | Windows gateway setup, firewall rules, StickS3 flashing |
-| [docs/SETUP-MACOS.md](docs/SETUP-MACOS.md) | macOS Virtual Mic/Sink setup, gateway, CoreAudio debugging, StickS3 flashing |
-| [docs/DESKTOP-WECHAT.md](docs/DESKTOP-WECHAT.md) | Native desktop capture + Virtual Mic/Sink, physical StickS3, and legacy bridges |
-| [docs/PROTOCOL.md](docs/PROTOCOL.md) | UDP 8766 / WebSocket 8765 wire framing & device test matrix |
-| [docs/TUNING.md](docs/TUNING.md) | 48kHz DSP, pacer cushion, Answer Gate, Echo Guard & WAV debug options |
-
----
-
-## Privacy & Responsible Use
-
-- Local Agent API binds strictly to `127.0.0.1:8767` with an independent random Bearer token stored outside the repo, plus strict `Host`/`Origin` checks.
-- Windows 11 per-process capture returns `process_capture_unavailable` on failure and **never silently falls back to system-wide loopback** (explicit `--allow-system-loopback` opt-in required).
-- Local WAV recording (`AUDIO_DEBUG_WAV`) is **OFF by default** (`0`); enable `AUDIO_DEBUG_WAV=1` only when explicitly diagnosing call audio (saved to gitignored `gateway/logs/`).
-- `GATEWAY_TOKEN` protects `/ws/device` WebSocket only (not UDP or `/ws/ui`); run on a trusted local network.
-- Always comply with local call-recording and AI-disclosure laws, and test only on calls where all participants are informed and consenting.
+| [Product architecture v0.5](docs/ARCHITECTURE-v0.5.md) | Current runtime-first positioning and endpoint strategy |
+| [Project status](docs/PROJECT-STATUS.md) | Package version, platform evidence, configuration and remaining checks |
+| [Desktop Quick Start](docs/QUICKSTART-DESKTOP-AGENT.md) | macOS / Windows capture, injection and session walkthrough |
+| [macOS setup](docs/SETUP-MACOS.md) · [Windows setup](docs/SETUP-WINDOWS.md) | Platform installation, permissions and troubleshooting |
+| [Desktop routing](docs/DESKTOP-WECHAT.md) | Native routing, optional USB audio and legacy bridges |
+| [Agent API](docs/AGENT-API.md) · [MCP setup](docs/MCP-SETUP.md) · [Skill](SKILL.md) | HTTP/SSE, CLI, 13 MCP tools and agent workflow |
+| [Voice provider contract](docs/PROVIDER-INTERFACE.md) | Runnable engines and planned extension contracts |
+| [USB / Mobile Endpoint guide](docs/SETUP-USB-ENDPOINT.md) | Firmware downloads, flashing, SoftAP and host checks |
+| [Protocol](docs/PROTOCOL.md) · [Audio tuning](docs/TUNING.md) | Existing hardware framing, DSP and diagnostics |
+| [Engineering architecture v0.3](docs/ARCHITECTURE-v0.3.md) | Historical baseline and compatibility invariants |

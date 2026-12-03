@@ -1,7 +1,7 @@
 # Audio Use Product Architecture v0.5
 
-> **Status:** Product/architecture direction, 2026-12-03  
-> **Repository baseline reviewed:** `main` at `418b342956b8505b2b2c339d61f45a62bfeb93b6`  
+> **Status:** Product/architecture direction, 2026-12-03<br>
+> **Repository baseline reviewed:** `main` at `c388b6b0d7ab2116a69f13df2be50b9f5e837fc7` (documentation refactor baseline)<br>
 > **Purpose:** Re-center Audio Use around the cross-platform audio runtime and endpoint ecosystem. This document supersedes the product-positioning emphasis of the earlier v0.3 architecture note; it does not invalidate the v0.3 runtime invariants or wire-protocol compatibility rules.
 
 ---
@@ -24,10 +24,12 @@ Audio Use is the **audio execution layer**, not a voice-agent framework, telepho
 
 The product should be understood as:
 
-1. **Audio Runtime** — capture, playback, routing, resampling, pacing, echo protection, lifecycle and provider adapters.
-2. **Endpoint Ecosystem** — native desktop process capture, virtual audio devices, USB audio devices, and future transports.
-3. **Agent Control Plane** — local HTTP/SSE API, CLI, MCP tools, diagnostics and Skills.
-4. **Voice Engine Providers** — Gemini Live, OpenAI Realtime and future compatible engines.
+1. **Audio Runtime** — capture, routing, processing, pacing, echo protection and lifecycle.
+2. **Agent Control Plane** — CLI / MCP / HTTP / SSE / Skill.
+3. **Desktop Native Endpoints** — macOS process taps and Windows Application Loopback.
+4. **Virtual Audio** — virtual microphone/sink routing and application audio injection.
+5. **Voice Engine Providers** — Gemini Live, OpenAI Realtime and future compatible engines.
+6. **Mobile Compatibility** — Android USB routing (pending verification), USB Audio and optional StickS3.
 
 The runtime and endpoint abstractions are the product. A particular board, driver or model is an implementation choice.
 
@@ -68,40 +70,33 @@ The ESP32-S3/StickS3 should appear in documentation as one endpoint implementati
 ## 3. Architecture
 
 ```text
-                   External AI Agents / Human Operators
-                 Claude Code · Codex · Cursor · custom apps
-                                  |
-                         Skill / CLI / MCP
-                                  |
-                    Local Agent Control Plane
-                         127.0.0.1:8767
-                         HTTP + SSE + Auth
-                                  |
-                     +------------------------+
-                     |   Audio Use Gateway    |
-                     |   long-lived runtime   |
-                     |                        |
-                     | SessionRegistry        |
-                     | UtteranceAssembler     |
-                     | CommandQueue           |
-                     | ProviderRegistry       |
-                     | Audio routing / DSP    |
-                     | Pacer / Echo Guard     |
-                     +------------------------+
-                         |                |
-               Voice Engine Providers   Endpoint Manager
-               Gemini Live              |
-               OpenAI Realtime           +-- macOS process capture
-               future engines            +-- macOS virtual mic/sink
-                                         +-- Windows process loopback
-                                         +-- Windows virtual mic
-                                         +-- USB Audio Class endpoint
-                                         +-- future endpoints
-
-             LAN device transport (existing compatibility boundary)
-                    TCP/WS :8765 + UDP :8766
-                    ESP32 USB headset endpoint
+External Agent
+    ↓
+CLI / MCP / Skill
+    ↓
+Local Agent Control Plane (127.0.0.1:8767, HTTP / SSE)
+    ↓
+Audio Use Gateway
+├── SessionRegistry
+├── UtteranceAssembler
+├── CommandQueue
+├── ProviderRegistry → Gemini Live / OpenAI Realtime
+├── Audio DSP / Pacer / Echo Guard
+└── Endpoint Manager (endpoint lifecycle and routing)
+    ├── macOS Process Capture (catap Process Tap)
+    ├── macOS Virtual Mic / Sink
+    ├── Windows WASAPI Application Loopback
+    ├── Windows Virtual Microphone (VB-CABLE)
+    ├── USB Audio Class Endpoint (optional ESP32-S3 / StickS3)
+    │   └── LAN Hardware Transport: TCP/WS 8765 + UDP 8766
+    └── Future Linux / Android Native Endpoints (planned)
 ```
+
+“Endpoint Manager” names the gateway’s endpoint lifecycle/routing responsibility;
+it does not imply a new standalone service or a module with that exact name.
+Linux/Android native endpoints are planned. Android USB UAC routing is a separate,
+implemented generic endpoint path with device/ROM verification pending.
+Native desktop endpoints do not require the LAN hardware transport.
 
 The gateway owns PCM, provider sockets, session state, endpoint lifecycles, pacing and transcript history. CLI/MCP are stateless clients. Disconnecting an Agent client must not terminate a running audio session.
 
@@ -193,7 +188,14 @@ Local time below is Asia/Taipei (UTC+8). The work moved the repository substanti
 | 10:03 | `3e9d8a7` | CI installs editable package before gateway tests so `httpx` is available for console API tests |
 | 10:59 | `418b342` | Custom Gemini/OpenAI realtime server URL support; loopback-only console API setup/probe and clearer credential setup guidance |
 
-The current `main` head reviewed is `418b342`. Its GitHub Actions push workflow run #34 completed successfully. This is CI evidence, not a substitute for physical Windows call testing or cross-device verification.
+The original implementation snapshot reviewed `418b342`; its GitHub Actions push workflow run #34 completed successfully. This is CI evidence, not a substitute for physical Windows call testing or cross-device verification.
+
+Later source additions on the documentation baseline:
+
+| Commit | Delivered | Evidence boundary |
+|---|---|---|
+| `9b5f432` | Python 3.12 one-line installers, project registration, install-agent, gateway CLI | Installer/unit/CI coverage; no new physical call verification implied |
+| `c388b6b` | This runtime-first product architecture | Documentation only; package remains 0.4.0 |
 
 ### 4.3 Capability and verification status
 
@@ -258,7 +260,7 @@ Prioritize only after the core desktop path and API contract are stable:
 
 ## 7. Documentation alignment checklist
 
-The following existing docs still carry historical emphasis or version labels and should be aligned in a later documentation-only pass:
+Documentation alignment rules for the v0.5 refactor:
 
 - `README.md` and `README.zh-CN.md`: lead with the Audio Runtime and native desktop endpoints; move the StickS3/iPhone demo into an optional mobile compatibility section rather than the product's opening identity.
 - `docs/ARCHITECTURE-v0.3.md`: keep as historical engineering baseline; link this v0.5 product architecture as the current positioning and roadmap.
