@@ -4,7 +4,7 @@
 
 **Cross-platform real-time audio runtime for AI agents — native desktop process capture, virtual microphone injection, live voice engines, and a unified CLI/MCP control plane.**
 
-[![CI](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml/badge.svg)](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml)
+[![CI](https://github.com/audio-use/audio-use/actions/workflows/build.yml/badge.svg)](https://github.com/audio-use/audio-use/actions/workflows/build.yml)
 ![Agent](https://img.shields.io/badge/Agent-CLI%20%7C%20MCP%20%7C%20Skill-purple)
 ![Voice Engines](https://img.shields.io/badge/Voice-Gemini%20Live%20%7C%20OpenAI%20Realtime-orange)
 
@@ -77,13 +77,13 @@ The gateway owns audio streams, model connections and session state. CLI/MCP cli
 **macOS**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/audio-use/audio-use/main/install.sh | bash
 ```
 
 **Windows 11 · PowerShell**
 
 ```powershell
-irm https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/audio-use/audio-use/main/install.ps1 | iex
 ```
 
 Already cloned the repo? Run `bash install.sh` or `.\install.ps1` from its root. The installer creates a Python 3.12 environment and registers detected project clients. On macOS it can build/install AudioUse Virtual Audio with Xcode command line tools; installation uses sudo and restarts CoreAudio, so end calls first. Windows requires a separate [VB-CABLE installation](https://vb-audio.com/Cable/).
@@ -186,13 +186,13 @@ Real-device results apply to the tested setup. Implementation and CI results do 
 
 <div align="center">
 
-<a href="https://github.com/chenshaorong0118/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo.mp4">
+<a href="https://github.com/audio-use/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo.mp4">
   <img src="docs/assets/demo-iphone-wechat-cover.jpg" width="320" alt="Real iPhone WeChat voice call via M5Stack StickS3 USB-C + Audio Use Gateway">
 </a>
 
 <br>
 
-**▶ [Watch Full Demo (720p · 91s · with audio)](https://github.com/chenshaorong0118/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo.mp4)** · [Compact Version (8.3 MB)](https://github.com/chenshaorong0118/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo-web.mp4)
+**▶ [Watch Full Demo (720p · 91s · with audio)](https://github.com/audio-use/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo.mp4)** · [Compact Version (8.3 MB)](https://github.com/audio-use/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo-web.mp4)
 
 <sub>Unedited real-world WeChat voice call on a stock USB-C iPhone + M5Stack StickS3 (<code>bridge48k</code>) + Audio Use Gateway + live transcript console. Real-time full-duplex speech &amp; instant barge-in; avatars/names masked.</sub>
 
@@ -208,7 +208,7 @@ Real-device results apply to the tested setup. Implementation and CI results do 
 
 The 165 s result is one run, not a measurement of every combination or proof of zero UDP loss. USB tone results do not verify native Windows calls. Android/Lightning routing and iOS cellular/mainland WeChat HID hang-up still need device verification; Consumer Play/Pause (`0xCD`) and Telephony Drop (`0x26`) being implemented does not establish their effect.
 
-**[USB / Mobile Endpoint guide →](docs/SETUP-USB-ENDPOINT.md)** covers [CI firmware downloads](https://github.com/chenshaorong0118/audio-use/actions), all five variants (`bridge48k`, `bridge`, `tone440`, `loopback`, `loopback48k`), initial/app-only flashing and SoftAP provisioning. Hardware framing and DSP details remain in the [protocol](docs/PROTOCOL.md) and [tuning guide](docs/TUNING.md).
+**[USB / Mobile Endpoint guide →](docs/SETUP-USB-ENDPOINT.md)** covers [CI firmware downloads](https://github.com/audio-use/audio-use/actions), all five variants (`bridge48k`, `bridge`, `tone440`, `loopback`, `loopback48k`), initial/app-only flashing and SoftAP provisioning. Hardware framing and DSP details remain in the [protocol](docs/PROTOCOL.md) and [tuning guide](docs/TUNING.md).
 
 ## Security & Privacy
 

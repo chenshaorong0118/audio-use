@@ -19,7 +19,7 @@ Mac 按提示允许 Python 的局域网入站连接。网关 LAN 监听必须可
 
 ## 2. 选择 CI 固件
 
-从成功的 [GitHub Actions 构建](https://github.com/chenshaorong0118/audio-use/actions) 下载并解压 `audio-use-sticks3-<variant>`：
+从成功的 [GitHub Actions 构建](https://github.com/audio-use/audio-use/actions) 下载并解压 `audio-use-sticks3-<variant>`：
 
 | 变体 | USB | 用途 |
 |---|---|---|

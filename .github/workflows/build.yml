@@ -1,4 +1,4 @@
-name: Build StickS3 Firmware & Test Gateway
+name: Build & Test Audio Use
 
 on:
   push:
@@ -35,6 +35,7 @@ jobs:
 
       - name: Verify the CLI and run agent unit tests
         run: |
+          bash -n install.sh
           audio-use --help
           python -m unittest discover -s agent/tests -v
 
@@ -104,3 +105,21 @@ jobs:
             build/bootloader/bootloader.bin
             build/partition_table/partition-table.bin
             build/flash_args
+
+  build-macos-driver:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build, test, and codesign macOS virtual audio driver
+        run: |
+          ./drivers/macos-virtual-mic/build.sh
+          tar -czf drivers/macos-virtual-mic/build/AudioUseVirtualAudio.driver.tar.gz \
+            -C drivers/macos-virtual-mic/build AudioUseVirtualAudio.driver
+
+      - name: Upload macOS virtual audio driver artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: audio-use-macos-virtual-audio-driver
+          path: drivers/macos-virtual-mic/build/AudioUseVirtualAudio.driver.tar.gz

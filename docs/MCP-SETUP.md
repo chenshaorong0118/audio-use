@@ -9,8 +9,8 @@ not change the package version or tool behavior.
 
 ## Quick install and client registration
 
-- **macOS / Linux** `curl -fsSL https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.sh | bash`
-- **Windows 11 PowerShell** `irm https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.ps1 | iex`
+- **macOS / Linux** `curl -fsSL https://raw.githubusercontent.com/audio-use/audio-use/main/install.sh | bash`
+- **Windows 11 PowerShell** `irm https://raw.githubusercontent.com/audio-use/audio-use/main/install.ps1 | iex`
 
 From a checkout, use `bash install.sh` or `.\install.ps1`. The scripts use `uv` with Python 3.12 when available and register the detected project clients. Use `bash install.sh --skip-agent` or `.\install.ps1 -SkipAgent` to skip registration, and `bash install.sh --skip-driver` to skip the macOS virtual driver.
 
