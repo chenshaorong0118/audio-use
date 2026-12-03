@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from command_queue import IdempotencyConflictError
 from desktop_control import (
     desktop_operation, enrich_desktop_targets, process_capture_error,
-    start_desktop_endpoint, validate_desktop_start,
+    start_desktop_endpoint, system_input_manager, validate_desktop_start,
 )
 from endpoints import AudioEndpoint
 from endpoints.native_desktop import (
@@ -188,10 +188,12 @@ def _request_id(body: dict[str, Any], fields: set[str]) -> str:
 
 
 def _validated_command(kind: str, body: dict[str, Any]) -> None:
+    command = {**body, "cmd": kind}
     try:
-        validate_command({**body, "cmd": kind})
+        validate_command(command)
     except ValueError:
         raise HTTPException(422, "Invalid command parameters") from None
+    body.update({key: value for key, value in command.items() if key != "cmd"})
 
 
 def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port: int = 8767) -> FastAPI:
@@ -275,6 +277,17 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
             return {"targets": await asyncio.to_thread(enrich_desktop_targets, items)}
 
         return await desktop_operation(enumerate_targets())
+
+    @app.get("/v1/desktop/system-input")
+    async def desktop_system_input_status() -> dict[str, Any]:
+        return await asyncio.to_thread(system_input_manager.status)
+
+    @app.post("/v1/desktop/system-input")
+    async def desktop_system_input(body: dict[str, Any]) -> dict[str, Any]:
+        mode = body.get("mode")
+        if set(body) != {"mode"} or not isinstance(mode, str) or mode not in ("voice_mic", "restore"):
+            raise HTTPException(422, "Expected mode 'voice_mic' or 'restore'")
+        return await asyncio.to_thread(system_input_manager.set_mode, mode)
 
     async def desktop_request(
         request_id: str, fingerprint: tuple, operation: Callable[[], Awaitable[dict[str, Any]]],

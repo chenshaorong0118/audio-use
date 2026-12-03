@@ -28,6 +28,18 @@ class ProviderRegistryTests(unittest.IsolatedAsyncioTestCase):
         self.registry = builtin_registry()
         self.callbacks = LiveCallbacks(*(AsyncMock() for _ in range(6)))
 
+    def test_protocol_normalizes_bcp47_language_tags_case_insensitively(self):
+        for tag, expected in (("zh-CN", "zh"), ("zh-Hans", "zh"), ("zh-TW", "zh"),
+                              ("ZH-hAnT-tW", "zh"), ("en-US", "en"), ("EN-gb", "en"),
+                              ("ZH", "zh"), ("EN", "en"), ("AUTO", "auto")):
+            with self.subTest(tag=tag):
+                command = {"cmd": "start", "provider": "openai", "model": "fake", "language": tag}
+                protocol.validate_command(command)
+                self.assertEqual(command["language"], expected)
+        for tag in ("fr-FR", "es", "zh-", "en--US", "en_US", "en-US!", "zh-中文", "auto-US", " en-US", "english"):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                protocol.validate_command({"cmd": "start", "provider": "openai", "model": "fake", "language": tag})
+
     def test_builtin_catalog_defaults_and_capabilities(self):
         self.assertEqual(self.registry.runnable_provider_ids(), ("gemini", "openai", "desktop_voice"))
         self.assertEqual(len(self.registry.list_providers()), 6)

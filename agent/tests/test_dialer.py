@@ -1,12 +1,68 @@
 import subprocess
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from agent.client import AgentError
-from agent.dialer import prepare_dial
+from agent.dialer import prepare_dial, reset_launch_cooldown
 
 
 class DialerTests(unittest.TestCase):
+    def setUp(self):
+        reset_launch_cooldown()
+        self.addCleanup(reset_launch_cooldown)
+
+    def test_duplicate_launch_cooldown_expiry_keys_and_preview(self):
+        for system in ("Darwin", "Windows", "Linux"):
+            reset_launch_cooldown()
+            with self.subTest(system=system), patch("agent.dialer.time.monotonic", return_value=100) as clock, patch(
+                "agent.dialer.subprocess.run",
+            ) as run, patch("agent.dialer.os.startfile", create=True) as startfile:
+                prepare_dial("phone", "112", platform_name=system)
+                self.assertTrue(prepare_dial("phone", "112", launch=True, platform_name=system)["launched"])
+                clock.return_value = 159.99
+                duplicate = prepare_dial("phone", "1 (12)", launch=True, platform_name=system)
+                self.assertIs(duplicate["launched"], False)
+                self.assertIs(duplicate["already_launched"], True)
+                self.assertIs(duplicate["duplicate_launch_suppressed"], True)
+                self.assertIn("Confirm the existing", duplicate["human_action_required"])
+                handler = startfile if system == "Windows" else run
+                self.assertEqual(handler.call_count, 1)
+                # Different URI/channel launches remain independent.
+                prepare_dial("phone", "113", launch=True, platform_name=system)
+                prepare_dial("facetime", "112", launch=True, platform_name=system)
+                clock.return_value = 160
+                self.assertTrue(prepare_dial("phone", "112", launch=True, platform_name=system)["launched"])
+                self.assertEqual(handler.call_count, 4)
+                reset_launch_cooldown()
+                self.assertTrue(prepare_dial("phone", "112", launch=True, platform_name=system)["launched"])
+
+    def test_concurrent_launches_open_only_one_prompt(self):
+        with patch("agent.dialer.subprocess.run") as run, ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _: prepare_dial("phone", "112", launch=True, platform_name="Darwin"), range(24)))
+        run.assert_called_once_with(["open", "tel:112"], check=True)
+        self.assertEqual(sum(result["launched"] for result in results), 1)
+        self.assertEqual(sum(result.get("duplicate_launch_suppressed", False) for result in results), 23)
+
+    def test_failed_launch_can_be_retried(self):
+        with patch("agent.dialer.subprocess.run", side_effect=[OSError("failed"), None]) as run:
+            with self.assertRaises(AgentError):
+                prepare_dial("phone", "112", launch=True, platform_name="Darwin")
+            self.assertTrue(prepare_dial("phone", "112", launch=True, platform_name="Darwin")["launched"])
+            self.assertEqual(run.call_count, 2)
+
+    def test_macos_call_guidance_uses_single_dial_path(self):
+        with patch("agent.dialer.subprocess.run"):
+            for channel in ("phone", "facetime", "facetime_audio"):
+                for launch in (False, True, True):
+                    result = prepare_dial(channel, "112", launch=launch, platform_name="Darwin")
+                    for text in ("ONLY ONE", "system-level confirmation banner", "com.apple.mobilephone",
+                                 "accessibility tree", "launch=True", "launch=False", "Never do both", "gate_state=='open'"):
+                        self.assertIn(text, result["human_action_required"])
+                    for text in ("ONLY ONE", "system-level banner", "com.apple.mobilephone", "accessibility tree",
+                                 "launch=True", "launch=False", "Never both"):
+                        self.assertIn(text, result["dial_guidance"])
+
     def test_safe_uris_and_platform_recommendations(self):
         cases = [
             ("phone", "+1 (415) 555-0123", "tel:+14155550123", "phone"),
@@ -70,6 +126,7 @@ class DialerTests(unittest.TestCase):
 
     def test_native_launch_uses_argument_vectors(self):
         for platform, command in (("Darwin", "open"), ("Linux", "xdg-open")):
+            reset_launch_cooldown()
             with self.subTest(platform=platform), patch("agent.dialer.subprocess.run") as run:
                 result = prepare_dial("phone", "+1 (415) 555-0123", launch=True, platform_name=platform)
                 run.assert_called_once_with([command, "tel:+14155550123"], check=True)

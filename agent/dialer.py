@@ -6,12 +6,50 @@ import os
 import platform
 import re
 import subprocess
+import threading
+import time
 import unicodedata
 from typing import get_args
 from urllib.parse import urlparse
 
 from .client import AgentError
 from .schemas import DialChannel, JsonObject
+
+LAUNCH_COOLDOWN_SECONDS = 60.0
+_launch_lock = threading.Lock()
+_launch_times: dict[tuple[str, str], float] = {}
+
+
+def reset_launch_cooldown() -> None:
+    """Clear this process's native-handler launch history (primarily for tests)."""
+    with _launch_lock:
+        _launch_times.clear()
+
+
+def _launch_uri(channel: DialChannel, uri: str, system: str) -> bool:
+    # Hold the lock through launch so concurrent callers cannot open two prompts.
+    with _launch_lock:
+        now = time.monotonic()
+        expired = [key for key, launched_at in _launch_times.items()
+                   if now - launched_at >= LAUNCH_COOLDOWN_SECONDS]
+        for key in expired:
+            del _launch_times[key]
+        key = (channel, uri)
+        if key in _launch_times:
+            return False
+        try:
+            if system == "Darwin":
+                subprocess.run(["open", uri], check=True)
+            elif system == "Windows":
+                os.startfile(uri)
+            elif system == "Linux":
+                subprocess.run(["xdg-open", uri], check=True)
+            else:
+                raise AgentError("dial", "No native URL handler is supported on this platform")
+        except (OSError, subprocess.SubprocessError, AttributeError) as exc:
+            raise AgentError("dial", f"Could not open the native URL handler: {exc}") from None
+        _launch_times[key] = time.monotonic()
+        return True
 
 
 def _clean_target(target: str, limit: int) -> str:
@@ -96,18 +134,32 @@ def prepare_dial(
             "confirm the call/join button once in the native app."
         ),
     })
+    if system == "Darwin" and channel in ("phone", "facetime", "facetime_audio"):
+        guidance = (
+            "Pick ONLY ONE dial path: launch=True spawns a system-level confirmation banner outside "
+            "the Phone.app (com.apple.mobilephone) accessibility tree; confirm that system banner. "
+            "OR use launch=False and click Call in the native app UI. Never do both. "
+            "Do not re-dial once audio_read shows gate_state=='open' or live audio."
+        )
+        result.update({
+            "human_action_required": guidance,
+            "dial_guidance": (
+                "ONLY ONE path: launch=True confirms a system-level banner outside Phone.app "
+                "(com.apple.mobilephone)'s accessibility tree; OR launch=False clicks Call in the native app UI. Never both."
+            ),
+        })
     if launch:
-        try:
-            if system == "Darwin":
-                subprocess.run(["open", uri], check=True)
-            elif system == "Windows":
-                os.startfile(uri)
-            elif system == "Linux":
-                subprocess.run(["xdg-open", uri], check=True)
-            else:
-                raise AgentError("dial", "No native URL handler is supported on this platform")
-        except (OSError, subprocess.SubprocessError, AttributeError) as exc:
-            raise AgentError("dial", f"Could not open the native URL handler: {exc}") from None
+        if not _launch_uri(channel, uri, system):
+            result.update({
+                "already_launched": True, "duplicate_launch_suppressed": True,
+                "human_action_required": (
+                    "Duplicate launch suppressed during the cooldown. Confirm the existing system banner/native "
+                    "handler prompt or inspect the current call; do not dial again or switch dial paths. "
+                    + str(result["human_action_required"])
+                ),
+            })
+            return result
         result["launched"] = True
-        result["human_action_required"] = "Confirm the call/join button once in the native app; handler launch does not verify call state."
+        if "dial_guidance" not in result:
+            result["human_action_required"] = "Confirm the call/join button once in the native app; handler launch does not verify call state."
     return result

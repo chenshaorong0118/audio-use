@@ -102,6 +102,9 @@ class CLITests(unittest.TestCase):
 
     def test_desktop_commands_and_bound_session(self):
         cases = [
+            (["desktop-system-input"], "desktop_system_input", {"mode": "status"}),
+            *[(["desktop-system-input", "--mode", mode], "desktop_system_input", {"mode": mode})
+              for mode in ("status", "voice_mic", "restore")],
             (["desktop-targets", "--preset", "phone"], "desktop_targets", {"preset": "phone"}),
             (["desktop-start", "--pid", "9", "--playback-device", "BlackHole 2ch", "--request-id", "r"],
              "desktop_start", {"pid": 9, "target": None, "preset": None,
@@ -122,6 +125,9 @@ class CLITests(unittest.TestCase):
             self.assertEqual(client.return_value.start.await_args.kwargs["endpoint_id"], "native-1")
         for argv in ([], ["--pid", "9", "--preset", "phone"]):
             self.assertEqual(self.invoke("desktop-start", *argv, "--json")[0], 2)
+        with patch("agent.cli.AgentClient") as client:
+            self.assertEqual(self.invoke("desktop-system-input", "--mode", "bogus", "--json")[0], 2)
+            client.assert_not_called()
 
     def test_windows_system_loopback_flag_is_explicit(self):
         with patch("agent.cli.AgentClient") as client:

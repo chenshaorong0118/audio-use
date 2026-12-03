@@ -179,10 +179,10 @@ class NudgeEpochTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(receipt.status, "flush_sent")
         self.assertEqual(self.trace[0], "response.cancel")
         self.assertCountEqual(self.trace[1:4], ["udp_flush", "udp_flush", "ws_flush"])
-        self.assertEqual(self.trace[4:], ["conversation.item.truncate", "response.create"])
+        self.assertEqual(self.trace[4:], ["conversation.item.truncate", "conversation.item.create", "response.create"])
         first, repeat = self.hub.udp_transport.flush_times
         self.assertGreaterEqual(repeat - first, 0.0045)
-        truncate = self.socket.sent[-2]
+        truncate = self.socket.sent[-3]
         self.assertEqual(truncate["item_id"], "old-item")
         self.assertIn(truncate["audio_end_ms"], range(101))
         create = self.socket.sent[-1]["response"]

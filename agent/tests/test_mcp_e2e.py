@@ -9,7 +9,7 @@ import unittest
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent.client import AgentClient
 from agent.mcp_server import _load_mcp_server_class, register_tools
@@ -81,6 +81,7 @@ class MCPClosedLoopTests(unittest.IsolatedAsyncioTestCase):
         client._options["transport"] = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
         mcp = _load_mcp_server_class()("audio-use-closed-loop")
         register_tools(mcp, client)
+        self.assertEqual(len(await mcp.list_tools()), 14)
 
         async def call(name, **arguments):
             result = await mcp.call_tool(name, arguments)
@@ -112,6 +113,16 @@ class MCPClosedLoopTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(by_pid[42]["active_virtual_mic"], "call")
                 self.assertEqual(by_pid[43]["active_virtual_mic"], "voice")
                 self.assertNotIn("active_virtual_mic", by_pid[41])
+
+                input_manager = Mock()
+                input_manager.status.return_value = {"borrowed": False, "supported": True}
+                input_manager.set_mode.side_effect = lambda mode: {"borrowed": mode == "voice_mic", "supported": True}
+                with patch.object(agent_api, "system_input_manager", input_manager):
+                    self.assertFalse((await call("audio_desktop_system_input"))["borrowed"])
+                    self.assertTrue((await call("audio_desktop_system_input", mode="voice_mic"))["borrowed"])
+                    self.assertFalse((await call("audio_desktop_system_input", mode="restore"))["borrowed"])
+                    input_manager.status.assert_called_once_with()
+                    self.assertEqual([call.args for call in input_manager.set_mode.call_args_list], [("voice_mic",), ("restore",)])
 
                 async with app.router.lifespan_context(app):
                     endpoint = await call("audio_desktop_start", preset="phone",

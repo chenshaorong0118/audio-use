@@ -7,7 +7,7 @@ import json
 import os
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -190,8 +190,9 @@ class AgentClient:
     async def _request(
         self, method: str, path: str, *, params: dict[str, int | str] | None = None,
         body: JsonObject | None = None, request_id: str | None = None,
+        include_request_id: bool = True,
     ) -> JsonObject:
-        if body is not None:
+        if body is not None and include_request_id:
             request_id = str(uuid4()) if request_id is None else request_id
             body = {**body, "request_id": request_id}
         try:
@@ -221,6 +222,17 @@ class AgentClient:
     async def desktop_targets(self, *, preset: DesktopPreset | None = None) -> JsonObject:
         params = {"preset": preset} if preset is not None else None
         return await self._request("GET", "/v1/desktop/targets", params=params)
+
+    async def desktop_system_input(
+        self, mode: Literal["status", "voice_mic", "restore"] = "status",
+    ) -> JsonObject:
+        if mode == "status":
+            return await self._request("GET", "/v1/desktop/system-input")
+        if mode not in ("voice_mic", "restore"):
+            raise AgentError("configuration", "mode must be status, voice_mic, or restore")
+        return await self._request(
+            "POST", "/v1/desktop/system-input", body={"mode": mode}, include_request_id=False,
+        )
 
     async def desktop_start(
         self, *, pid: int | None = None, target: str | None = None, preset: DesktopPreset | None = None,

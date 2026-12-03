@@ -377,16 +377,32 @@ class OpenAIRealtimeProvider(LiveProvider):
         if not self._ready:
             return False
         response: Dict[str, Any] = {"metadata": {"audio_use_epoch": str(self.stream_epoch)}}
+        item_id = None
         if nudge.scope == "next_turn":
             response["instructions"] = f"{self.cfg.system_prompt}\n\n{nudge.instruction}"
+            item_id = f"item_{uuid4().hex}"
+            self._next_context.append(item_id)
         elif not await self._insert_nudge(nudge.instruction):
             return False
-        self._expected_nudge_epoch = self.stream_epoch
-        self.end_output_cut()
-        sent = await self._create_response(response)
-        if not sent:
-            self._expected_nudge_epoch = None
-        return sent
+        sent = False
+        try:
+            if item_id is not None and not await self._insert_nudge(
+                f"For the next reply only: {nudge.instruction}", item_id=item_id,
+            ):
+                return False
+            self._expected_nudge_epoch = self.stream_epoch
+            self.end_output_cut()
+            sent = await self._create_response(response)
+            return sent
+        finally:
+            if not sent:
+                self._expected_nudge_epoch = None
+                self._waiting_for_response = False
+                if item_id is not None:
+                    for context in (self._next_context, self._response_context):
+                        if item_id in context:
+                            context.remove(item_id)
+                    await self._send_json({"type": "conversation.item.delete", "item_id": item_id})
 
     def _nudge_safe(self) -> bool:
         return (super()._nudge_safe() and not self._response_active

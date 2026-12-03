@@ -5,6 +5,7 @@ import socket
 import stat
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import AsyncExitStack, ExitStack
 from functools import partial
@@ -90,6 +91,64 @@ class AgentApiTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.hub = server.CallHub()
         self.app = agent_api.create_agent_app(self.hub, token=TOKEN)
+
+    async def test_system_input_routes_strict_validation_security_and_worker_thread(self):
+        from fastapi import HTTPException
+
+        path = "/v1/desktop/system-input"
+        loop_thread = threading.get_ident()
+
+        def status():
+            self.assertNotEqual(threading.get_ident(), loop_thread)
+            return {"supported": True, "borrowed": False}
+
+        def set_mode(mode):
+            self.assertNotEqual(threading.get_ident(), loop_thread)
+            return {"supported": True, "borrowed": mode == "voice_mic"}
+
+        with patch.object(agent_api, "system_input_manager") as manager:
+            manager.status.side_effect = status
+            manager.set_mode.side_effect = set_mode
+            for body in (None, {"mode": "voice_mic"}):
+                self.assertEqual((await asgi_request(self.app, path, body=body, token=None))[0], 401)
+                self.assertEqual((await asgi_request(self.app, path, body=body, host="evil:8767"))[0], 400)
+                self.assertEqual((await asgi_request(self.app, path, body=body,
+                                  headers=[(b"origin", b"http://evil:8767")]))[0], 403)
+            manager.status.assert_not_called()
+            manager.set_mode.assert_not_called()
+            self.assertEqual(await asgi_request(self.app, path), (200, {"supported": True, "borrowed": False}))
+            for mode in ("voice_mic", "restore"):
+                self.assertEqual(await asgi_request(self.app, path, body={"mode": mode}),
+                                 (200, {"supported": True, "borrowed": mode == "voice_mic"}))
+            self.assertEqual(manager.set_mode.call_count, 2)
+            for body in ({}, {"mode": "status"}, {"mode": "bogus"}, {"mode": None}, {"mode": 1},
+                         {"mode": []}, {"mode": {}}, {"mode": "voice_mic", "request_id": "r"}, [], True):
+                self.assertEqual((await asgi_request(self.app, path, body=body))[0], 422, body)
+            self.assertEqual(manager.set_mode.call_count, 2)
+            for code in (422, 404, 503):
+                manager.set_mode.side_effect = HTTPException(code, "unavailable")
+                self.assertEqual(await asgi_request(self.app, path, body={"mode": "voice_mic"}),
+                                 (code, {"detail": "unavailable"}))
+
+    async def test_start_accepts_and_propagates_normalized_language_tags(self):
+        gate = asyncio.Event()
+        gate.set()
+        self.addAsyncCleanup(self.hub.stop_session)
+        self.hub._ensure_pacer = Mock()
+        with patch.object(server, "GeminiLiveProvider", return_value=Provider(gate)) as factory:
+            async with self.app.router.lifespan_context(self.app):
+                for tag, expected in (("zh-CN", "zh"), ("ZH-hAnS", "zh"), ("zh-TW", "zh"),
+                                      ("en-US", "en"), ("EN-gb", "en")):
+                    body = {"request_id": tag, "provider": "gemini", "model": "fake", "language": tag}
+                    code, started = await asgi_request(self.app, "/v1/sessions", body=body)
+                    self.assertEqual(code, 202)
+                    await wait_until(lambda: self.hub.registry.get(started["session_id"]).state == "ready")
+                    self.assertEqual(factory.call_args.args[1].language, expected)
+                    self.assertEqual(self.hub.active_cfg.language, expected)
+                    # Equivalent tags have the same idempotency fingerprint.
+                    replay = await asgi_request(self.app, "/v1/sessions", body={**body, "language": expected})
+                    self.assertEqual(replay, (code, started))
+                    await self.hub.stop_session()
 
     async def test_desktop_targets_and_idempotent_start_stop(self):
         backend = FakeBackend()

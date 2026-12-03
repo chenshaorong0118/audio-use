@@ -95,6 +95,11 @@ def _parser() -> argparse.ArgumentParser:
     desktop_targets = commands.add_parser("desktop-targets", parents=[connection], help="List audio processes.")
     desktop_targets.add_argument("--preset", choices=get_args(DesktopPreset))
 
+    system_input = commands.add_parser(
+        "desktop-system-input", parents=[connection], help="Inspect, borrow, or restore the macOS default microphone.",
+    )
+    system_input.add_argument("--mode", choices=("status", "voice_mic", "restore"), default="status")
+
     inspect = commands.add_parser("desktop-inspect", parents=[connection], help="Inspect local process audio without a gateway.")
     selector = inspect.add_mutually_exclusive_group(required=True)
     selector.add_argument("--target", type=_nonempty)

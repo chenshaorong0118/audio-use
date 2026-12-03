@@ -82,6 +82,28 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             transport=transport, **options,
         ))
 
+    async def test_desktop_system_input_strict_requests_and_invalid_modes(self):
+        calls = []
+
+        def respond(request):
+            self.assertEqual(request.headers["authorization"], "Bearer test")
+            calls.append((request.method, request.url.path, json.loads(request.content) if request.content else None))
+            return httpx.Response(200, json={"borrowed": request.method == "POST"})
+
+        with self.transport(respond):
+            client = AgentClient(token="test")
+            for args in ((), ("status",), ("voice_mic",), ("restore",)):
+                result = await client.desktop_system_input(*args)
+                self.assertNotIn("request_id", result)
+            for mode in ("bogus", "", None, True, [], {}):
+                with self.subTest(mode=mode), self.assertRaises(AgentError):
+                    await client.desktop_system_input(mode)
+        self.assertEqual(calls, [
+            ("GET", "/v1/desktop/system-input", None), ("GET", "/v1/desktop/system-input", None),
+            ("POST", "/v1/desktop/system-input", {"mode": "voice_mic"}),
+            ("POST", "/v1/desktop/system-input", {"mode": "restore"}),
+        ])
+
     async def test_provider_discovery_custom_engines_and_options(self):
         calls = []
         discovery = {"providers": [{"id": "custom_voice", "option_schema": {"type": "object"}}]}

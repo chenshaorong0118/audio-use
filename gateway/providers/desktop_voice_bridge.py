@@ -27,6 +27,8 @@ class DesktopVoiceBridgeProvider(LiveProvider):
             "mute_capture": {"type": "boolean", "default": False, "description": "macOS CATapMuted only."},
             "allow_system_loopback": {"type": "boolean", "default": False, "description": "Windows only; explicitly permit system-wide capture fallback."},
             "uplink_agc": {"type": "boolean", "default": False, "description": "Enable gateway AGC instead of PCM passthrough."},
+            "wait_for_target_s": {"type": "number", "minimum": 0, "maximum": 15, "default": 0,
+                                  "description": "Wait for an audio process to become active in the selected application tree."},
         },
         "required": ["playback_device"],
         "oneOf": [{"required": ["target"]}, {"required": ["pid"]}],
@@ -50,6 +52,9 @@ class DesktopVoiceBridgeProvider(LiveProvider):
         for key in ("mute_capture", "allow_system_loopback", "uplink_agc"):
             if key in options and type(options[key]) is not bool:
                 raise ValueError(f"{key} must be boolean")
+        wait = options.get("wait_for_target_s", 0)
+        if type(wait) not in (int, float) or not 0 <= wait <= 15:
+            raise ValueError("wait_for_target_s must be a number from 0 to 15")
         self._system = platform.system()
         if options.get("mute_capture", False) and self._system != "Darwin":
             raise ValueError("mute_capture=True requires macOS; on Windows route app output to a separate virtual output device")
@@ -119,16 +124,25 @@ class DesktopVoiceBridgeProvider(LiveProvider):
             try:
                 # Enumeration may block; shield construction so a late result is
                 # still owned and closed if the start request is cancelled.
-                task = asyncio.create_task(asyncio.to_thread(
-                    self._endpoint_factory, options.get("target", options.get("pid")), **kwargs,
-                ))
-                try:
-                    endpoint = await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    result, = await asyncio.gather(task, return_exceptions=True)
-                    if not isinstance(result, BaseException):
-                        endpoint = result
-                    raise
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + options.get("wait_for_target_s", 0)
+                while True:
+                    task = asyncio.create_task(asyncio.to_thread(
+                        self._endpoint_factory, options.get("target", options.get("pid")), **kwargs,
+                    ))
+                    try:
+                        endpoint = await asyncio.shield(task)
+                        break
+                    except asyncio.CancelledError:
+                        result, = await asyncio.gather(task, return_exceptions=True)
+                        if not isinstance(result, BaseException):
+                            endpoint = result
+                        raise
+                    except ValueError as exc:
+                        remaining = deadline - loop.time()
+                        if str(exc) != "No macOS audio process in the selected application tree" or remaining <= 0:
+                            raise
+                        await asyncio.sleep(min(0.25, remaining))
                 self._endpoint = endpoint
                 await endpoint.start()
                 self._running = started = True
@@ -172,5 +186,14 @@ class DesktopVoiceBridgeProvider(LiveProvider):
                 with suppress(asyncio.CancelledError):
                     await monitor
             endpoint, self._endpoint = self._endpoint, None
-            if endpoint is not None:
-                await endpoint.stop()
+            try:
+                if endpoint is not None:
+                    await endpoint.stop()
+            finally:
+                # Optional in provider-only installs and safe on non-macOS hosts.
+                with suppress(Exception):
+                    if __package__ == "gateway.providers":
+                        from ..desktop_control import system_input_manager
+                    else:
+                        from desktop_control import system_input_manager
+                    await asyncio.to_thread(system_input_manager.restore_if_borrowed)

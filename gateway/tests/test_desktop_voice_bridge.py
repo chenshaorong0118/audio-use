@@ -35,6 +35,9 @@ async def wait_until(predicate):
 
 class BridgeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        restore_patch = patch("desktop_control.system_input_manager.restore_if_borrowed")
+        self.restore = restore_patch.start()
+        self.addCleanup(restore_patch.stop)
         self.cbs = LiveCallbacks(*(AsyncMock() for _ in range(6)))
         self.endpoint = SimpleNamespace(start=AsyncMock(), stop=AsyncMock(),
                                         enqueue_playback=Mock(), capture_failed=False)
@@ -59,9 +62,12 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         item = next(item for item in registry.list_public_providers() if item["id"] == "desktop_voice")
         self.assertEqual((item["configured"], item["available"], item["transport"]), (True, True, "desktop_audio"))
         self.assertEqual(set(item["option_schema"]["properties"]),
-                         {"target", "pid", "playback_device", "mute_capture", "allow_system_loopback", "uplink_agc"})
+                         {"target", "pid", "playback_device", "mute_capture", "allow_system_loopback", "uplink_agc", "wait_for_target_s"})
+        wait_schema = item["option_schema"]["properties"]["wait_for_target_s"]
+        self.assertEqual({key: wait_schema[key] for key in ("type", "minimum", "maximum", "default")},
+                         {"type": "number", "minimum": 0, "maximum": 15, "default": 0})
         item["option_schema"]["properties"].clear()
-        self.assertEqual(len(spec.option_schema["properties"]), 6)
+        self.assertEqual(len(spec.option_schema["properties"]), 7)
 
     def test_strict_options_and_platform_restrictions(self):
         invalid = [None, [], {}, {"target": "x"}, {"playback_device": 0},
@@ -71,6 +77,8 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         invalid += [config(playback_device=device).options for device in (None, "", " ", -1, False, 0.5, [])]
         invalid += [config(**{key: 1}).options for key in ("mute_capture", "allow_system_loopback", "uplink_agc")]
         invalid += [config(unknown=True).options, config(capture_only=True).options]
+        invalid += [config(wait_for_target_s=value).options
+                    for value in (-1, 15.01, True, None, "8", [], float("nan"), float("inf"))]
         for options in invalid:
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.bridge(replace(config(), options=options))
@@ -81,6 +89,77 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.bridge(replace(config(), options={"pid": 123, "playback_device": 0}))
         self.bridge(config(mute_capture=True), system="Darwin")
         self.bridge(config(allow_system_loopback=True))
+        for wait in (0, 0.5, 8, 15):
+            self.bridge(config(wait_for_target_s=wait))
+
+    async def test_wait_for_audio_process_retries_until_available(self):
+        missing = ValueError("No macOS audio process in the selected application tree")
+        self.factory.side_effect = [missing, missing, self.endpoint]
+        provider = self.bridge(config(wait_for_target_s=8), system="Darwin")
+        with patch("providers.desktop_voice_bridge.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            await provider.start()
+            self.assertEqual([call.args for call in sleep.await_args_list], [(0.25,), (0.25,)])
+        self.assertEqual(self.factory.call_count, 3)
+        self.endpoint.start.assert_awaited_once()
+        await provider.stop()
+
+    async def test_target_wait_timeout_default_and_unrelated_errors(self):
+        for wait, error in ((0, "No macOS audio process in the selected application tree"),
+                            (0.02, "No macOS audio process in the selected application tree"),
+                            (8, "Expected one matching application process tree"),
+                            (8, "Invalid playback device")):
+            with self.subTest(wait=wait, error=error):
+                self.factory.reset_mock()
+                self.factory.side_effect = ValueError(error)
+                provider = self.bridge(config(wait_for_target_s=wait), system="Darwin")
+                before = asyncio.get_running_loop().time()
+                with self.assertRaisesRegex(ValueError, error):
+                    await provider.start()
+                if wait == 0.02:
+                    self.assertGreaterEqual(asyncio.get_running_loop().time() - before, wait)
+                    self.assertIn(self.factory.call_count, (1, 2))
+                else:
+                    self.assertEqual(self.factory.call_count, 1)
+                self.assertIsNone(provider._endpoint)
+                self.assertFalse(provider._running)
+        self.endpoint.start.assert_not_awaited()
+        self.endpoint.stop.assert_not_awaited()
+
+    async def test_cancel_during_target_poll_and_endpoint_start_error(self):
+        self.factory.side_effect = ValueError("No macOS audio process in the selected application tree")
+        provider = self.bridge(config(wait_for_target_s=8), system="Darwin")
+        task = asyncio.create_task(provider.start())
+        await wait_until(lambda: self.factory.call_count == 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertIsNone(provider._endpoint)
+        self.factory.side_effect = None
+        self.factory.reset_mock()
+        self.endpoint.start.side_effect = ValueError("No macOS audio process in the selected application tree")
+        with self.assertRaises(ValueError):
+            await provider.start()
+        self.factory.assert_called_once()
+        self.endpoint.stop.assert_awaited_once()
+
+    async def test_stop_restores_input_even_when_endpoint_stop_fails(self):
+        provider = self.bridge()
+        await provider.start()
+        self.endpoint.stop.side_effect = OSError("stop failed")
+        with self.assertRaises(OSError):
+            await provider.stop()
+        self.restore.assert_called_once_with()
+        self.restore.side_effect = RuntimeError("CoreAudio unavailable")
+        await provider.stop()
+        self.assertEqual(self.restore.call_count, 2)
+
+    async def test_stop_without_desktop_control_import(self):
+        provider = self.bridge()
+        await provider.start()
+        with patch.dict(sys.modules, {"desktop_control": None}):
+            await provider.stop()
+        self.endpoint.stop.assert_awaited_once()
+        self.restore.assert_not_called()
 
     async def test_bidirectional_pcm_and_stream_epoch(self):
         for streaming in (False, True):
@@ -201,6 +280,9 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(importlib.util.find_spec("fastapi"), "fastapi is not installed in .venv")
 class BridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        restore_patch = patch("desktop_control.system_input_manager.restore_if_borrowed")
+        restore_patch.start()
+        self.addCleanup(restore_patch.stop)
         import server
         self.server = server
         with patch.object(server, "CallTelemetry"):

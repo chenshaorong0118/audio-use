@@ -24,6 +24,20 @@ class ToolRegistry:
 
 
 class MCPTests(unittest.IsolatedAsyncioTestCase):
+    async def test_system_input_default_and_modes(self):
+        client = Mock(desktop_system_input=AsyncMock(return_value={"borrowed": True}))
+        registry = ToolRegistry()
+        register_tools(registry, client)
+        tool, description = registry.tools["audio_desktop_system_input"]
+        for args, mode in (({}, "status"), ({"mode": "voice_mic"}, "voice_mic"), ({"mode": "restore"}, "restore")):
+            self.assertEqual(await tool(**args), {"borrowed": True})
+            client.desktop_system_input.assert_awaited_with(mode=mode)
+        for text in ("AudioUse Voice Mic", "ChatGPT/Codex Voice", "Doubao", "restore"):
+            self.assertIn(text, description)
+        dial_description = registry.tools["audio_dial_prepare"][1]
+        for text in ("ONLY ONE", "system-level banner", "com.apple.mobilephone", "never both", "gate_state=='open'", "live audio"):
+            self.assertIn(text, dial_description)
+
     async def test_all_tools_forward_to_client_with_no_sdk(self):
         registry = ToolRegistry()
         client = Mock()
@@ -32,6 +46,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             ("providers", {}, (), {}),
             ("doctor", {}, (), {"host": "127.0.0.1", "port": 8767}),
             ("desktop_targets", {"preset": "wechat"}, (), {"preset": "wechat"}),
+            ("desktop_system_input", {"mode": "voice_mic"}, (), {"mode": "voice_mic"}),
             ("desktop_start", {
                 "pid": 55, "target": "WeChat", "preset": "wechat", "playback_device": "BlackHole 2ch",
                 "request_id": "desktop-start",
@@ -61,7 +76,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules, {"mcp.server.mcpserver": None, "mcp.server.fastmcp": None}):
             register_tools(registry, client)
         self.assertEqual(set(registry.tools), {f"audio_{method}" for method, *_ in cases} | {"audio_dial_prepare"})
-        self.assertEqual(len(registry.tools), 13)
+        self.assertEqual(len(registry.tools), 14)
         for method, options, args, kwargs in cases:
             with self.subTest(method=method):
                 result = {"method": method}
@@ -143,6 +158,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         register_tools(registry, client)
         cases = [
             ("devices", {}), ("providers", {}), ("doctor", {}), ("desktop_targets", {}), ("desktop_start", {"pid": 55}),
+            ("desktop_system_input", {}),
             ("desktop_stop", {"endpoint_id": "e", "request_id": "r"}),
             ("start", {"provider": "openai", "endpoint_id": "e"}), ("read", {"session_id": "s"}),
             ("nudge", {"session_id": "s", "text": "test"}), ("dtmf", {"session_id": "s", "digits": "9"}),
@@ -199,7 +215,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         }), patch("agent.mcp_server.AgentClient"):
             self.assertIs(_load_mcp_server_class(), fastmcp)
             run_mcp()
-        self.assertEqual(len(registry.tools), 13)
+        self.assertEqual(len(registry.tools), 14)
         registry.run.assert_called_once_with(transport="stdio")
 
     def test_annotations_with_compatible_sdk(self):
@@ -213,7 +229,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         registry = AnnotatedRegistry()
         with patch.dict(sys.modules, {"mcp.types": SimpleNamespace(ToolAnnotations=SimpleNamespace)}):
             register_tools(registry, Mock())
-        self.assertEqual(len(registry.tools), 13)
+        self.assertEqual(len(registry.tools), 14)
         for name in ("audio_devices", "audio_doctor", "audio_providers", "audio_desktop_targets", "audio_read"):
             self.assertIs(registry.tools[name][2].readOnlyHint, True)
         annotations = registry.tools["audio_dial_prepare"][2]
@@ -232,7 +248,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(tools), {
             "audio_devices", "audio_doctor", "audio_desktop_targets", "audio_desktop_start", "audio_desktop_stop",
             "audio_start", "audio_read", "audio_nudge", "audio_dtmf", "audio_stop", "audio_call_control",
-            "audio_providers", "audio_dial_prepare",
+            "audio_providers", "audio_dial_prepare", "audio_desktop_system_input",
         })
         annotations = {name: tool.annotations.model_dump(by_alias=True) for name, tool in tools.items()}
         for name in ("audio_doctor", "audio_devices", "audio_providers", "audio_desktop_targets", "audio_read"):
@@ -242,7 +258,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(annotations[name]["openWorldHint"], False)
         for name in (
             "audio_desktop_start", "audio_desktop_stop", "audio_start", "audio_nudge", "audio_dtmf", "audio_stop",
-            "audio_dial_prepare",
+            "audio_dial_prepare", "audio_desktop_system_input",
         ):
             with self.subTest(tool=name):
                 self.assertIs(annotations[name]["readOnlyHint"], False)
@@ -267,6 +283,10 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         desktop_schema = (getattr(tools["audio_desktop_start"], "input_schema", None)
                           or tools["audio_desktop_start"].inputSchema)
         self.assertIs(desktop_schema["properties"]["allow_system_loopback"]["default"], False)
+        input_schema = (getattr(tools["audio_desktop_system_input"], "input_schema", None)
+                        or tools["audio_desktop_system_input"].inputSchema)
+        self.assertEqual(input_schema["properties"]["mode"]["enum"], ["status", "voice_mic", "restore"])
+        self.assertEqual(input_schema["properties"]["mode"]["default"], "status")
         result = await server.call_tool("audio_read", {"session_id": "s", "after_seq": 2})
         self.assertIn("next_cursor", str(result))
         client.read.assert_awaited_once_with("s", after_seq=2, limit=50, byte_budget=32768)

@@ -101,8 +101,16 @@ def validate_command(data: Dict[str, Any]) -> None:
         desktop = registry.get_provider(data["provider"]).kind == "desktop_bridge"
         if (not desktop and not data.get("model", "").strip()) or len(data.get("model", "")) > 256:
             raise ValueError("Expected a model name of at most 256 characters")
-        if data.get("language", "zh") not in ("zh", "en", "auto"):
+        language = data.get("language", "zh").lower()
+        # Accept common BCP-47 region/script tags while preserving our language locks.
+        if language.startswith(("zh-", "en-")):
+            parts = language.split("-")
+            if all(part.isascii() and part.isalnum() and 1 <= len(part) <= 8 for part in parts[1:]):
+                language = parts[0]
+        if language not in ("zh", "en", "auto"):
             raise ValueError("Unsupported language")
+        if "language" in data:
+            data["language"] = language
         if data.get("gate_mode", "auto_smart") not in VALID_GATE_MODES:
             raise ValueError("Unsupported gate mode")
     if cmd == "start" and "options" in data:

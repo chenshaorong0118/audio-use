@@ -60,7 +60,11 @@ def register_tools(server: Any, client: AgentClient) -> None:
 
     @server.tool(description=(
         "Prepare a call: launch=False previews safe URI/steps; launch=True opens the OS URL handler "
-        "for tel:/facetime:/facetime-audio:/https:. WeChat always stays human-in-the-loop due to "
+        "for tel:/facetime:/facetime-audio:/https:. On macOS pick ONLY ONE dial path: launch=True "
+        "and confirm the system-level banner outside Phone.app (com.apple.mobilephone)'s accessibility tree, "
+        "OR launch=False and click Call in the native app UI; never both. "
+        "Do not re-dial once audio_read shows gate_state=='open' or live audio. "
+        "WeChat always stays human-in-the-loop due to "
         "anti-automation risk controls; its UI is never automated."
     ), **annotations(read_only=False, destructive=False))
     async def audio_dial_prepare(channel: DialChannel, target: str, launch: bool = False) -> JsonObject:
@@ -78,6 +82,16 @@ def register_tools(server: Any, client: AgentClient) -> None:
                  **annotations(read_only=True))
     async def audio_desktop_targets(preset: DesktopPreset | None = None) -> JsonObject:
         return await forward(client.desktop_targets, preset=preset)
+
+    @server.tool(description=(
+        "Inspect the macOS system default input (status), borrow it as AudioUse Voice Mic (voice_mic) "
+        "for desktop voice apps without a mic picker such as ChatGPT/Codex Voice or Doubao, "
+        "or restore the physical microphone (restore). Desktop Voice Bridge stop also restores a borrowed input."
+    ), **annotations())
+    async def audio_desktop_system_input(
+        mode: Literal["status", "voice_mic", "restore"] = "status",
+    ) -> JsonObject:
+        return await forward(client.desktop_system_input, mode=mode)
 
     @server.tool(description=(
         "Start desktop process capture and optionally route AI playback to an output device. "

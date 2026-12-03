@@ -53,6 +53,83 @@ def gemini_output(pcm, text, **boundary):
 
 
 class ProviderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_openai_immediate_next_turn_nudge_context_deleted_after_matching_response(self):
+        p = provider(OpenAIRealtimeProvider)
+        p._ws = Socket()
+        p._running = p._ready = True
+        p.stream_epoch = 4
+        nudge = Nudge("now", "Ask for a booking", "next_turn", asyncio.get_running_loop().time() + 10)
+        self.assertTrue(await p.apply_nudge(nudge))
+        sent = [json.loads(call.args[0]) for call in p._ws.send.await_args_list]
+        self.assertEqual([msg["type"] for msg in sent], ["conversation.item.create", "response.create"])
+        item = sent[0]["item"]
+        self.assertEqual(item["role"], "user")
+        self.assertEqual(item["content"], [{"type": "input_text", "text": f"For the next reply only: {nudge.instruction}"}])
+        self.assertEqual(p._next_context, [item["id"]])
+        self.assertEqual(sent[1]["response"]["instructions"], f"test\n\n{nudge.instruction}")
+        self.assertEqual(sent[1]["response"]["metadata"], {"audio_use_epoch": "4"})
+        self.assertEqual(p.cfg.system_prompt, "test")
+        p._ws.messages = iter([
+            {"type": "response.created", "response": {"id": "reply", "metadata": {"audio_use_epoch": "4"}}},
+            {"type": "response.done", "response": {"id": "older"}},
+            {"type": "response.done", "response": {"id": "reply"}},
+            {"type": "response.done", "response": {"id": "reply"}},
+            {"type": "response.created", "response": {"id": "later"}},
+            {"type": "response.done", "response": {"id": "later"}},
+        ])
+        await p._recv_loop()
+        sent = [json.loads(call.args[0]) for call in p._ws.send.await_args_list]
+        self.assertEqual(sent[2:], [{"type": "conversation.item.delete", "item_id": item["id"]}])
+        self.assertEqual(p._next_context, [])
+        self.assertEqual(p._response_context, [])
+        await p.stop()
+
+    async def test_openai_immediate_next_turn_nudge_send_failures_cleanup(self):
+        for failed_send in (1, 2):
+            for error in (OSError("send failed"), TimeoutError(), RuntimeError("unexpected"), asyncio.CancelledError()):
+                with self.subTest(failed_send=failed_send, error=type(error)):
+                    p = provider(OpenAIRealtimeProvider)
+                    p._ws = Socket()
+                    p._running = p._ready = True
+                    sent = []
+
+                    async def send(raw):
+                        sent.append(json.loads(raw))
+                        if len(sent) == failed_send:
+                            raise error
+
+                    p._ws.send.side_effect = send
+                    nudge = Nudge("now", "next only", "next_turn", asyncio.get_running_loop().time() + 10)
+                    if isinstance(error, (RuntimeError, asyncio.CancelledError)):
+                        with self.assertRaises(type(error)):
+                            await p.apply_nudge(nudge)
+                    else:
+                        self.assertFalse(await p.apply_nudge(nudge))
+                    self.assertEqual(p._next_context, [])
+                    self.assertEqual(p._response_context, [])
+                    self.assertIsNone(p._expected_nudge_epoch)
+                    self.assertFalse(p._waiting_for_response)
+                    self.assertEqual(sent[-1], {"type": "conversation.item.delete", "item_id": sent[0]["item"]["id"]})
+                    if failed_send == 1:
+                        self.assertNotIn("response.create", [msg["type"] for msg in sent])
+                    await p.stop()
+
+    async def test_openai_nudge_failure_after_context_transferred_to_response(self):
+        p = provider(OpenAIRealtimeProvider)
+        p._ws = Socket()
+        p._running = p._ready = True
+
+        async def create(response):
+            p._response_context, p._next_context = p._next_context, []
+            return False
+
+        with patch.object(p, "_create_response", side_effect=create):
+            self.assertFalse(await p.apply_nudge(Nudge("n", "next only", "next_turn", 1)))
+        self.assertEqual(p._next_context, [])
+        self.assertEqual(p._response_context, [])
+        self.assertEqual(json.loads(p._ws.send.await_args_list[-1].args[0])["type"], "conversation.item.delete")
+        await p.stop()
+
     @patch.dict("os.environ", {}, clear=True)
     def test_gemini_setup_uses_websocket_camelcase_vad_fields(self):
         setup = provider(GeminiLiveProvider)._build_setup_msg()["setup"]
