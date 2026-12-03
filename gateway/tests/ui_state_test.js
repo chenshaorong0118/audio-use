@@ -237,4 +237,23 @@ console.log('Dynamic engine, planned slot, restored metadata, meters, nudge timi
   assert.equal(elements.get('voice-settings-toggle').getAttribute('aria-expanded'),'true');
   assert.equal(elements.get('voice-settings-key').value,'');
   console.log('Voice settings local gate, guide state, save, probe, and password clearing passed.');
+
+  // Verify desktop_voice engine catalog, options payload, and active virtual-mic tagging.
+  const dvCatalog = [
+    ...catalog,
+    {id:'desktop_voice', name:'Desktop Voice Bridge', kind:'desktop_bridge', status:'ready', available:true,
+     configured:true, default_model:'', default_voice:'', models:[], voices:[], option_schema:{type:'object'},
+     capabilities:{duplex_audio:true,supports_barge_in:false,supports_speak_text:false,
+                   requires_api_key:false,supported_nudge_scopes:[]}},
+  ];
+  context.dvCatalog = dvCatalog;
+  context.sent.length = 0;
+  run('ws.readyState=WebSocket.OPEN; sessionActive=false; renderCatalog(dvCatalog); document.getElementById("provider").value="desktop_voice"; populateProviderOptions("desktop_voice")');
+  assert.equal(elements.get('desktop-voice-options').hidden, false);
+  assert.equal(elements.get('btn-start').disabled, false);
+  run('document.getElementById("dv-target").value = "Doubao"; document.getElementById("dv-playback").value = "AudioUse Voice Sink"; document.getElementById("dv-mute-capture").checked = true; startSession()');
+  assert.equal(context.sent.at(-1).provider, 'desktop_voice');
+  assert.deepEqual({...context.sent.at(-1).options}, {target:'Doubao', playback_device:'AudioUse Voice Sink', mute_capture:true});
+  assert.equal(context.sent.at(-1).wait_for_answer, false);
+  console.log('Desktop voice bridge console panel and start options passed.');
 })().catch(error => {console.error(error); process.exitCode=1;});

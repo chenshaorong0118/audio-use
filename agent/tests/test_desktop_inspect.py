@@ -441,6 +441,16 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
                 await inspect.desktop_inspect(target="Codex", no_capture=True, emit=events.append)
                 self.assertEqual(events[0]["selected_root_pid"], 20)
 
+    def test_doubao_alias_matches_doubao_browser_tree(self):
+        processes = [
+            inspect.Process(50, 1, "豆包浏览器", "/Applications/Doubao.app/Contents/MacOS/Doubao", "com.bot.pc.doubao.browser"),
+            inspect.Process(51, 50, "Doubao Browser Helper", "/Applications/Doubao.app/Contents/Frameworks/Helper", "com.bot.pc.doubao.browser.helper"),
+        ]
+        for query in ("Doubao", "豆包"):
+            trees = inspect.process_trees(processes, target=query, pid=None)
+            self.assertEqual([t["root_pid"] for t in trees], [50])
+            self.assertEqual([p["pid"] for p in trees[0]["processes"]], [50, 51])
+
 
 if __name__ == "__main__":
     unittest.main()

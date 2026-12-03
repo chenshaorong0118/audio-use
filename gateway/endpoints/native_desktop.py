@@ -124,6 +124,13 @@ def resolve_target(backend: DesktopBackend, selector: DesktopTarget | str | int)
         ]
     if not candidates:
         raise TargetNotFound("No matching audio process. Open the call app and list desktop targets.")
+    if len(candidates) > 1 and isinstance(selector, str) and selector.strip().casefold() == "phone":
+        avconf = [
+            target for target in candidates
+            if target.identity == "com.apple.avconferenced" or target.name.casefold() == "avconferenced"
+        ]
+        if len(avconf) == 1:
+            return avconf[0]
     if len(candidates) != 1:
         raise AmbiguousTarget("Multiple audio processes match. List desktop targets and specify a PID.")
     return candidates[0]
@@ -296,6 +303,7 @@ class NativeDesktopEndpoint:
         resampler = None
         previous = None
         zero_run = 0
+        had_audio = False
         while True:
             await self._capture_event.wait()
             with self._capture_lock:
@@ -326,9 +334,12 @@ class NativeDesktopEndpoint:
                 frame = bytes(pending[:BLOCK_BYTES])
                 del pending[:BLOCK_BYTES]
                 pending_at += BLOCK_SECONDS
-                zero_run = zero_run + 1 if not any(frame) else 0
+                has_signal = any(frame)
+                if has_signal:
+                    had_audio = True
+                zero_run = 0 if has_signal else zero_run + 1
                 warning = zero_run >= self.SILENCE_FRAMES
-                if warning and not self.silence_warning:
+                if warning and not self.silence_warning and not had_audio:
                     logger.warning(self.SILENCE_MESSAGE)
                 self.silence_warning = warning
                 try:

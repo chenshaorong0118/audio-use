@@ -87,7 +87,10 @@ class DesktopVoiceBridgeProvider(LiveProvider):
             if len(trees) != 1:
                 raise ValueError("Expected one matching application process tree; specify an unambiguous target or root pid")
             return windows_capture.WindowsCaptureEndpoint(trees[0]["root_pid"], **kwargs)
-        all_targets = macos_capture.list_targets()
+        all_targets = [
+            item for item in macos_capture.list_targets()
+            if not (item.bundle_id or "").casefold().endswith("-settings.extension")
+        ]
         if len(trees) > 1:
             audio_pids = {item.pid for item in all_targets}
             narrowed = [tree for tree in trees if audio_pids & {process["pid"] for process in tree["processes"]}]

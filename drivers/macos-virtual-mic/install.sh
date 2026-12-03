@@ -17,4 +17,4 @@ sudo ditto "$bundle" "$destination"
 sudo chown -R root:wheel "$destination"
 sudo chmod -R 755 "$destination"
 sudo killall coreaudiod
-echo "Installed AudioUse Virtual Mic and AudioUse Virtual Sink. Reopen call apps."
+echo "Installed AudioUse Virtual Mic/Sink and AudioUse Voice Mic/Sink (4 devices). Reopen call/voice apps."

@@ -39,7 +39,8 @@ from audio_dsp import CallAnswerDetector, UplinkAGC, generate_dtmf, pcm16_rms
 from call_gate import CallGateMixin
 from command_queue import CommandQueue
 from desktop_control import (
-    desktop_doctor, desktop_operation, process_capture_error, start_desktop_endpoint, validate_desktop_start,
+    desktop_doctor, desktop_operation, enrich_desktop_targets, process_capture_error,
+    start_desktop_endpoint, system_input_manager, validate_desktop_start,
 )
 from endpoints import AudioEndpoint, EndpointConnAdapter
 from endpoints.base import FlushStatus
@@ -146,6 +147,7 @@ async def lifespan(app: FastAPI):
                 await hub.stop_session()
             finally:
                 await hub.stop_native_endpoints()
+                system_input_manager.restore_if_borrowed()
         finally:
             tasks = [protocol._consumer]
             for task in (hub._pacer_task, hub._metrics_task, hub._ui_telemetry_task, *hub._ui_audio_tasks.values()):
@@ -1110,9 +1112,18 @@ async def desktop_targets(preset: str | None = None) -> Dict[str, Any]:
             targets = await asyncio.to_thread(platform_targets, preset)
         except ValueError:
             raise HTTPException(422, "Unknown desktop target preset") from None
-        return {"targets": [target.snapshot() for target in targets], "presets": list(DESKTOP_PRESETS)}
+        enriched = await asyncio.to_thread(enrich_desktop_targets, targets)
+        return {"targets": enriched, "presets": list(DESKTOP_PRESETS)}
 
     return await desktop_operation(enumerate_targets())
+
+
+@app.post("/api/desktop/system-input")
+async def desktop_system_input(body: dict[str, Any]) -> Dict[str, Any]:
+    mode = body.get("mode")
+    if set(body) != {"mode"} or not isinstance(mode, str):
+        raise HTTPException(422, "Expected mode 'voice_mic' or 'restore'")
+    return await asyncio.to_thread(system_input_manager.set_mode, mode)
 
 
 @app.post("/api/desktop/start")

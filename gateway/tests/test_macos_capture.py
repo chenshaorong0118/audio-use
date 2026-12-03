@@ -561,3 +561,25 @@ class CatapCleanupTests(unittest.IsolatedAsyncioTestCase):
             await endpoint.start()
         session.close.assert_called_once_with()
         session.stop.assert_not_called()
+
+    async def test_phone_preset_prefers_avconferenced_and_silence_log_stops_after_audio(self):
+        backend = FakeBackend()
+        backend.targets = [
+            DesktopTarget(1118, "avconferenced", "com.apple.avconferenced", 101),
+            DesktopTarget(42491, "callservicesd", "com.apple.TelephonyUtilities", 102),
+            DesktopTarget(1430, "电话", "com.apple.mobilephone", 103),
+        ]
+        on_pcm = AsyncMock()
+        endpoint = MacOSCaptureEndpoint("phone", on_pcm=on_pcm, backend=backend, playback=None)
+        endpoint.POLL_SECONDS = 0.015
+        endpoint.SILENCE_FRAMES = 3
+        self.addAsyncCleanup(endpoint.stop)
+        await endpoint.start()
+        self.assertEqual(endpoint.target.pid, 1118)
+        with patch("endpoints.native_desktop.logger.warning") as warn:
+            backend.captures[0].emit(0.25, frames=960, rate=48000)
+            await wait_until(lambda: on_pcm.await_count >= 1)
+            for _ in range(5):
+                backend.captures[0].emit(0.0, frames=960, rate=48000)
+            await wait_until(lambda: endpoint.silence_warning)
+            warn.assert_not_called()

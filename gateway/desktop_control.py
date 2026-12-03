@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes as C
 import logging
+import platform
+import sys
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
@@ -21,6 +25,189 @@ if TYPE_CHECKING:
     from server import CallHub
 
 logger = logging.getLogger("audiouse.desktop")
+
+_CALL_MIC_UID = "AudioUseVirtualMic_UID"
+_VOICE_MIC_UID = "AudioUseVoiceMic_UID"
+_IGNORED_SETTINGS_BUNDLES = frozenset({
+    "com.apple.sound-settings.extension",
+    "com.apple.accessibility-settings.extension",
+    "com.apple.siri-settings.extension",
+    "com.apple.systempreferences",
+    "com.apple.controlcenter",
+})
+
+
+class _AudioProp(C.Structure):
+    _fields_ = [("selector", C.c_uint32), ("scope", C.c_uint32), ("element", C.c_uint32)]
+
+
+def _ca_prop(selector: bytes, scope: bytes = b"glob") -> _AudioProp:
+    return _AudioProp(int.from_bytes(selector, "big"), int.from_bytes(scope, "big"), 0)
+
+
+class _MacSystemInput:
+    """Safe, loopback-only macOS default input borrow & automatic restore."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._saved_uid: str | None = None
+        self._saved_name: str | None = None
+        self._borrowed = False
+
+    @staticmethod
+    def _hal():
+        if sys.platform != "darwin":
+            return None, None
+        ca = C.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+        cf = C.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        args = [C.c_uint32, C.POINTER(_AudioProp), C.c_uint32, C.c_void_p, C.POINTER(C.c_uint32)]
+        ca.AudioObjectGetPropertyDataSize.argtypes = args
+        ca.AudioObjectGetPropertyData.argtypes = [*args, C.c_void_p]
+        ca.AudioObjectSetPropertyData.argtypes = [
+            C.c_uint32, C.POINTER(_AudioProp), C.c_uint32, C.c_void_p, C.c_uint32, C.c_void_p,
+        ]
+        ca.AudioObjectSetPropertyData.restype = C.c_int32
+        cf.CFStringGetLength.argtypes, cf.CFStringGetLength.restype = [C.c_void_p], C.c_long
+        cf.CFStringGetCString.argtypes, cf.CFStringGetCString.restype = [C.c_void_p, C.c_void_p, C.c_long, C.c_uint32], C.c_bool
+        cf.CFRelease.argtypes, cf.CFRelease.restype = [C.c_void_p], None
+        return ca, cf
+
+    @classmethod
+    def _read_u32_list(cls, ca, obj: int, sel: bytes, scope: bytes = b"glob") -> list[int]:
+        prop = _ca_prop(sel, scope)
+        size = C.c_uint32()
+        if ca.AudioObjectGetPropertyDataSize(obj, C.byref(prop), 0, None, C.byref(size)) or size.value < 4:
+            return []
+        buf = (C.c_uint32 * (size.value // 4))()
+        if ca.AudioObjectGetPropertyData(obj, C.byref(prop), 0, None, C.byref(size), C.byref(buf)):
+            return []
+        return list(buf)[:size.value // 4]
+
+    @classmethod
+    def _read_str(cls, ca, cf, obj: int, sel: bytes) -> str:
+        prop = _ca_prop(sel)
+        val = C.c_void_p()
+        size = C.c_uint32(C.sizeof(val))
+        if ca.AudioObjectGetPropertyData(obj, C.byref(prop), 0, None, C.byref(size), C.byref(val)) or not val:
+            return ""
+        try:
+            buf = C.create_string_buffer(max(cf.CFStringGetLength(val) * 4 + 1, 16))
+            return buf.value.decode("utf-8", "replace") if cf.CFStringGetCString(val, buf, len(buf), 0x08000100) else ""
+        finally:
+            cf.CFRelease(val)
+
+    def _current(self) -> tuple[int, str, str]:
+        ca, cf = self._hal()
+        if ca is None:
+            return 0, "", ""
+        ids = self._read_u32_list(ca, 1, b"dIn ")
+        if not ids:
+            return 0, "", ""
+        dev_id = ids[0]
+        return dev_id, self._read_str(ca, cf, dev_id, b"uid "), self._read_str(ca, cf, dev_id, b"lnam")
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            _, uid, name = self._current()
+            return {
+                "supported": sys.platform == "darwin",
+                "uid": uid,
+                "name": name,
+                "on_voice_mic": uid == _VOICE_MIC_UID,
+                "borrowed": self._borrowed,
+                "saved_name": self._saved_name,
+            }
+
+    def set_mode(self, mode: str) -> dict[str, Any]:
+        if sys.platform != "darwin":
+            raise HTTPException(422, "System input switching is only supported on macOS")
+        if mode not in ("voice_mic", "restore"):
+            raise HTTPException(422, "Expected mode 'voice_mic' or 'restore'")
+        ca, cf = self._hal()
+        if ca is None:
+            raise HTTPException(503, "CoreAudio unavailable")
+        with self._lock:
+            _, cur_uid, cur_name = self._current()
+            devs = [
+                (dev_id, self._read_str(ca, cf, dev_id, b"uid "), self._read_str(ca, cf, dev_id, b"lnam"))
+                for dev_id in self._read_u32_list(ca, 1, b"dev#")
+                if self._read_u32_list(ca, dev_id, b"stm#", b"inpt")
+            ]
+            if mode == "voice_mic":
+                if cur_uid and cur_uid not in (_CALL_MIC_UID, _VOICE_MIC_UID):
+                    self._saved_uid, self._saved_name = cur_uid, cur_name
+                target = next((d for d in devs if d[1] == _VOICE_MIC_UID), None)
+                if target is None:
+                    raise HTTPException(404, "AudioUse Voice Mic not found; install the 4-device HAL driver first.")
+                prop = _ca_prop(b"dIn ")
+                val = C.c_uint32(target[0])
+                if ca.AudioObjectSetPropertyData(1, C.byref(prop), 0, None, C.sizeof(val), C.byref(val)) != 0:
+                    raise HTTPException(503, "Failed to switch macOS default input device")
+                self._borrowed = True
+            else:
+                target_uid = self._saved_uid
+                target = next((d for d in devs if d[1] == target_uid), None) if target_uid else None
+                if target is None:
+                    target = next((d for d in devs if d[1] not in (_CALL_MIC_UID, _VOICE_MIC_UID)), None)
+                if target is None:
+                    raise HTTPException(404, "No physical microphone available to restore")
+                prop = _ca_prop(b"dIn ")
+                val = C.c_uint32(target[0])
+                if ca.AudioObjectSetPropertyData(1, C.byref(prop), 0, None, C.sizeof(val), C.byref(val)) != 0:
+                    raise HTTPException(503, "Failed to restore macOS default input device")
+                self._borrowed = False
+            _, uid, name = self._current()
+            return {
+                "supported": True,
+                "uid": uid,
+                "name": name,
+                "on_voice_mic": uid == _VOICE_MIC_UID,
+                "borrowed": self._borrowed,
+                "saved_name": self._saved_name,
+            }
+
+    def restore_if_borrowed(self) -> None:
+        if self._borrowed:
+            try:
+                self.set_mode("restore")
+            except Exception:
+                logger.debug("Failed restoring borrowed macOS default input", exc_info=True)
+
+
+system_input_manager = _MacSystemInput()
+
+
+def enrich_desktop_targets(targets) -> list[dict[str, Any]]:
+    """Serialize desktop targets and attach macOS virtual-mic activity hints when available."""
+    snapshots = [target.snapshot() for target in targets]
+    if sys.platform != "darwin":
+        return snapshots
+    try:
+        ca, cf = _MacSystemInput._hal()
+        if ca is None:
+            return snapshots
+        uid_by_dev = {
+            dev_id: _MacSystemInput._read_str(ca, cf, dev_id, b"uid ")
+            for dev_id in _MacSystemInput._read_u32_list(ca, 1, b"dev#")
+        }
+        for target, snap in zip(targets, snapshots):
+            bundle = (target.bundle_id or "").casefold()
+            if bundle in _IGNORED_SETTINGS_BUNDLES or bundle.endswith("-settings.extension"):
+                continue
+            obj = getattr(target, "instance", None)
+            if not obj:
+                continue
+            is_in = bool(_MacSystemInput._read_u32_list(ca, obj, b"piri")[:1] == [1])
+            if not is_in:
+                continue
+            in_uids = {uid_by_dev.get(d, "") for d in _MacSystemInput._read_u32_list(ca, obj, b"pdv#", b"inpt")}
+            if _CALL_MIC_UID in in_uids:
+                snap["active_virtual_mic"] = "call"
+            elif _VOICE_MIC_UID in in_uids:
+                snap["active_virtual_mic"] = "voice"
+    except Exception:
+        logger.debug("CoreAudio virtual-mic target enrichment skipped", exc_info=True)
+    return snapshots
 
 
 def validate_desktop_start(body: dict[str, Any]) -> tuple[str, str | int, str | int | None, bool]:
@@ -129,13 +316,23 @@ def desktop_doctor() -> dict[str, Any]:
     virtual = desktop.get("virtual_devices", [])
     virtual = virtual if isinstance(virtual, list) else []
     pair = {device["direction"] for device in virtual if device["driver"] == "audiouse"} == {"input", "output"}
+    voice_pair = {
+        device["id"] for device in virtual if device["driver"] == "audiouse"
+    } >= {"AudioUseVoiceMic_UID", "AudioUseVoiceSink_UID"}
     recommended = next((device["id"] for match in (
         "audiouse virtual sink", "cable input", "blackhole"
     ) for device in playback if match in device["name"].casefold()), None)
+    recommended_voice = next((device["name"] for match in (
+        "audiouse voice sink", "cable-b input", "cable input"
+    ) for device in playback if match in device["name"].casefold()), None)
+    sys_input = system_input_manager.status() if system == "Darwin" else {"supported": False}
     return {
         "os": os_status, "desktop": desktop, "audiouse_pair_ready": pair,
+        "audiouse_voice_pair_ready": voice_pair,
         "fallback_drivers": sorted({device["driver"] for device in virtual if device["driver"] != "audiouse"}),
         "playback_devices": playback, "recommended_playback_device": recommended,
+        "recommended_voice_playback_device": recommended_voice,
+        "system_input": sys_input,
         "native_capture_ready": desktop.get("native_capture_dependency", {}).get("status") == "installed",
         "playback_ready": audio_ready,
         "install_hint": {

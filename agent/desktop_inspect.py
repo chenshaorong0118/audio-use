@@ -51,9 +51,16 @@ class Process:
         return rest.split("_", 1)[0]
 
 
+_TARGET_ALIASES: dict[str, tuple[str, ...]] = {
+    "doubao": ("doubao", "豆包", "豆包浏览器", "com.bot.pc.doubao.browser", "com.bot.pc.doubao.browser.helper"),
+    "豆包": ("doubao", "豆包", "豆包浏览器", "com.bot.pc.doubao.browser", "com.bot.pc.doubao.browser.helper"),
+}
+
+
 def process_trees(processes: list[Process], *, target: str | None, pid: int | None) -> list[dict]:
     by_pid = {p.pid: p for p in processes}
     query = (target or "").strip().casefold().replace("\\", "/").rstrip("/")
+    queries = set(_TARGET_ALIASES.get(query, (query,))) if query else set()
 
     def matches(p):
         path = p.image_path.replace("\\", "/")
@@ -64,7 +71,7 @@ def process_trees(processes: list[Process], *, target: str | None, pid: int | No
                  p.app_path, PurePosixPath(p.app_path).name if p.app_path else "",
                  PurePosixPath(p.app_path).stem if p.app_path else "",
                  pkg, pkg.rsplit(".", 1)[-1] if "." in pkg else "")
-        return query in {name.casefold() for name in names if name}
+        return bool(queries & {name.casefold() for name in names if name})
 
     matched = {p.pid for p in processes if p.pid == pid} if pid is not None else {
         p.pid for p in processes if matches(p)
@@ -373,7 +380,13 @@ def macos_audio_sessions(targets, pids: set[int], errors: list, audio=None) -> l
             {"audio_object_id": device, "endpoint_id": read(device, b"uid ", string=True),
              "device_name": read(device, b"lnam", string=True)} for device in ids
         ]
+        in_ids = read(obj, b"pdv#", scope=b"inpt")
+        input_devices = "unknown" if in_ids == "unknown" else [
+            {"audio_object_id": device, "endpoint_id": read(device, b"uid ", string=True),
+             "device_name": read(device, b"lnam", string=True)} for device in in_ids
+        ]
         result.append({"pid": target.pid, "audio_object_id": obj, **state, "devices": devices,
+                       "input_devices": input_devices,
                        "session_state": "active" if state["is_running_output"] is True else
                        "inactive" if state["is_running_output"] is False else "unknown"})
     return result

@@ -23,7 +23,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from command_queue import IdempotencyConflictError
-from desktop_control import desktop_operation, process_capture_error, start_desktop_endpoint, validate_desktop_start
+from desktop_control import (
+    desktop_operation, enrich_desktop_targets, process_capture_error,
+    start_desktop_endpoint, validate_desktop_start,
+)
 from endpoints import AudioEndpoint
 from endpoints.native_desktop import (
     create_windows_endpoint,
@@ -269,7 +272,7 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
                 items = await asyncio.to_thread(list_targets, preset)
             except ValueError:
                 raise HTTPException(422, "Unknown desktop target preset") from None
-            return {"targets": [target.snapshot() for target in items]}
+            return {"targets": await asyncio.to_thread(enrich_desktop_targets, items)}
 
         return await desktop_operation(enumerate_targets())
 

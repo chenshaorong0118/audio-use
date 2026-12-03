@@ -200,6 +200,24 @@
 
     <div id="engine-info" class="notice" role="status"></div>
     <pre id="engine-schema" hidden></pre>
+    <div id="desktop-voice-options" class="notice" hidden style="margin-top:10px">
+      <div class="grid">
+        <div>
+          <label for="dv-target">原生 Voice AI 目标（Codex / 豆包 / ChatGPT）</label>
+          <input id="dv-target" list="dv-target-presets" value="Codex" placeholder="Codex / Doubao / ChatGPT" />
+          <datalist id="dv-target-presets"><option value="Codex"></option><option value="Doubao"></option><option value="ChatGPT"></option></datalist>
+        </div>
+        <div>
+          <label for="dv-playback">Voice AI 注入 Sink（与通话侧隔离）</label>
+          <select id="dv-playback"><option value="AudioUse Voice Sink">AudioUse Voice Sink</option></select>
+        </div>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label><input type="checkbox" id="dv-mute-capture" checked />macOS CATapMuted 防外放静音（推荐）</label>
+        <button id="btn-dv-sys-input" class="small" type="button" hidden onclick="toggleDesktopSystemInput()"></button>
+      </div>
+      <div id="dv-sys-input-hint" class="subtitle" hidden style="margin-top:4px"></div>
+    </div>
     <div style="margin-top:10px">
       <label>本通电话任务 / 人设（System Prompt）</label>
       <div class="row" style="margin:0 0 6px 0">
@@ -549,6 +567,31 @@ function connectWs() {
 
 function startSession() {
   if (!selectedEngineReady() || sessionActive) return;
+  const engine = selectedEngine();
+  if (engine?.kind === "desktop_bridge") {
+    const targetRaw = document.getElementById("dv-target").value.trim();
+    const playbackRaw = document.getElementById("dv-playback").value.trim();
+    if (!targetRaw || !playbackRaw) { addLog("sys", "请填写原生 Voice AI 目标与注入 Sink"); return; }
+    const options = {
+      playback_device: playbackRaw,
+      mute_capture: Boolean(document.getElementById("dv-mute-capture").checked),
+    };
+    if (/^\d+$/.test(targetRaw)) options.pid = Number(targetRaw);
+    else options.target = targetRaw;
+    sendControl({
+      cmd: "start",
+      provider: engine.id,
+      model: "",
+      voice: "",
+      language: "auto",
+      system_prompt: "",
+      wait_for_answer: false,
+      ai_speak_first: false,
+      gate_mode: document.getElementById("gate-mode").value,
+      options,
+    });
+    return;
+  }
   sendControl({
     cmd: "start",
     provider: document.getElementById("provider").value,
@@ -670,10 +713,13 @@ function populateProviderOptions(provider, preferredModel, preferredVoice) {
   if (voice && !voices.includes(voice)) voices.push(voice);
   for (const value of voices) { const opt=document.createElement("option"); opt.value=value; opt.textContent=value; opt.selected=value===voice; vsel.appendChild(opt); }
   if (planned) { const opt=document.createElement("option"); opt.value=""; opt.textContent="预留接口 · 待接入"; opt.disabled=true; opt.selected=true; vsel.appendChild(opt); }
-  const tags=[caps.duplex_audio ? "双向音频" : "单向音频", caps.supports_barge_in ? "支持打断" : "", caps.supports_speak_text ? "Speak Text · 自定义音色" : "", !caps.requires_api_key ? "免 API 费（桥接本身）" : cat.configured ? "API Key ✓ 已配置" : "API Key 未配置", cat.kind === "web_bridge" ? "浏览器桥接" : "", planned ? "预留接口 · 尚未实现，暂不可启动" : ""].filter(Boolean);
+  const tags=[caps.duplex_audio ? "双向音频" : "单向音频", caps.supports_barge_in ? "支持打断" : "", caps.supports_speak_text ? "Speak Text · 自定义音色" : "", !caps.requires_api_key ? "免 API 费（桥接本身）" : cat.configured ? "API Key ✓ 已配置" : "API Key 未配置", cat.kind === "desktop_bridge" ? "原生桌面 Voice 桥接" : "", cat.kind === "web_bridge" ? "浏览器桥接" : "", planned ? "预留接口 · 尚未实现，暂不可启动" : ""].filter(Boolean);
   document.getElementById("engine-info").textContent=tags.join(" · ");
   const schema=document.getElementById("engine-schema"); schema.hidden=!planned; schema.textContent=planned ? "未来插件选项预览\n"+JSON.stringify(cat.option_schema,null,2) : "";
-  for (const id of ["model","voice","language","prompt"]) document.getElementById(id).disabled=planned;
+  const isDesktopBridge = cat.kind === "desktop_bridge";
+  const dvPanel = document.getElementById("desktop-voice-options");
+  if (dvPanel) dvPanel.hidden = !isDesktopBridge;
+  for (const id of ["model","voice","language","prompt"]) document.getElementById(id).disabled=planned || isDesktopBridge;
   const scope=document.getElementById("nudge-scope"); scope.replaceChildren();
   for (const value of caps.supported_nudge_scopes) { const opt=document.createElement("option"); opt.value=value; opt.textContent=value === "session" ? "本次会话" : "仅下一轮"; opt.selected=value === "session"; scope.appendChild(opt); }
   updateStartButton();
@@ -681,9 +727,11 @@ function populateProviderOptions(provider, preferredModel, preferredVoice) {
 function renderCatalog(items) {
   providerCatalog=items || [];
   const select=document.getElementById("provider"); const previous=select.value; select.replaceChildren();
-  for (const [kind,label] of [["realtime_api","Realtime API"],["tts_pipeline","TTS / 级联管线"],["web_bridge","网页实时语音穿透"]]) {
+  for (const [kind,label] of [["realtime_api","Realtime API"],["desktop_bridge","原生桌面 Voice 桥接（零 API 费）"],["tts_pipeline","TTS / 级联管线"],["web_bridge","网页实时语音穿透"]]) {
+    const entries = providerCatalog.filter(p => p.kind === kind);
+    if (!entries.length && kind === "desktop_bridge") continue;
     const group=document.createElement("optgroup"); group.label=label;
-    for (const p of providerCatalog.filter(p => p.kind === kind)) { const opt=document.createElement("option"); opt.value=p.id; opt.textContent=`${p.name} · ${p.status === "planned" ? "预留接口" : p.configured ? "Key ✓ / 就绪" : "Key 未配置"}`; group.appendChild(opt); }
+    for (const p of entries) { const opt=document.createElement("option"); opt.value=p.id; opt.textContent=`${p.name} · ${p.status === "planned" ? "预留接口" : !p.capabilities?.requires_api_key ? "免 Key / 就绪" : p.configured ? "Key ✓ / 就绪" : "Key 未配置"}`; group.appendChild(opt); }
     select.appendChild(group);
   }
   select.value=activeSessionMeta?.provider || (providerCatalog.some(p=>p.id===previous) ? previous : providerCatalog.find(p=>p.status==="ready")?.id || providerCatalog[0]?.id || "");
@@ -728,8 +776,44 @@ async function refreshDesktopTargets(preset=desktopPreset) {
     if(preset!==desktopPreset) return;
     const sel=document.getElementById("desktop-target"), previous=sel.value; sel.replaceChildren();
     const placeholder=document.createElement("option"); placeholder.value=""; placeholder.textContent=data.targets.length ? "请选择目标进程" : "没有匹配进程，请打开目标 App 后刷新"; sel.appendChild(placeholder);
-    for(const target of data.targets) { const opt=document.createElement("option"); opt.value=String(target.pid); opt.textContent=`${target.name} · PID ${target.pid}`; opt.selected=opt.value===previous; sel.appendChild(opt); }
+    const activeCall = data.targets.find(t => t.active_virtual_mic === "call");
+    for(const target of data.targets) {
+      const opt=document.createElement("option"); opt.value=String(target.pid);
+      const tag = target.active_virtual_mic === "call" ? " [Virtual Mic 活跃]" : target.active_virtual_mic === "voice" ? " [Voice Mic 活跃]" : "";
+      opt.textContent=`${target.name} · PID ${target.pid}${tag}`;
+      opt.selected = previous ? opt.value===previous : Boolean(activeCall && target.pid===activeCall.pid);
+      sel.appendChild(opt);
+    }
   } catch(error) { addLog("sys",error.message); }
+}
+let desktopSystemInput = {supported:false};
+function renderSystemInputState(sys) {
+  desktopSystemInput = sys || {supported:false};
+  const btn = document.getElementById("btn-dv-sys-input");
+  const hint = document.getElementById("dv-sys-input-hint");
+  if (!btn || !hint) return;
+  const show = Boolean(desktopAllowed && desktopSystemInput.supported);
+  btn.hidden = !show;
+  hint.hidden = !show;
+  if (!show) return;
+  if (desktopSystemInput.on_voice_mic) {
+    btn.textContent = "还原电脑原麦克风";
+    btn.className = "small danger";
+    hint.textContent = `当前系统默认输入：AudioUse Voice Mic${desktopSystemInput.saved_name ? `（原麦：${desktopSystemInput.saved_name}，关闭网关自动还原）` : ""}`;
+  } else {
+    btn.textContent = "无麦选择器 App（如豆包）：临时切系统输入 → Voice Mic";
+    btn.className = "small";
+    hint.textContent = `当前系统默认输入：${desktopSystemInput.name || "默认"}`;
+  }
+}
+async function toggleDesktopSystemInput() {
+  if (!desktopAllowed) return;
+  const mode = desktopSystemInput.on_voice_mic ? "restore" : "voice_mic";
+  try {
+    const updated = await desktopApi("system-input", {mode});
+    renderSystemInputState(updated);
+    addLog("sys", updated.on_voice_mic ? "已临时将系统默认输入切到 AudioUse Voice Mic（关闭网关自动还原）" : `已还原系统默认输入：${updated.name}`);
+  } catch (error) { addLog("sys", error.message); }
 }
 async function loadDesktopHealth() {
   if(!desktopAllowed) return;
@@ -755,6 +839,16 @@ async function loadDesktopHealth() {
     const opt=document.createElement("option"); opt.value=""; opt.textContent="仅捕获（不播放 AI）"; sel.appendChild(opt);
     for(const device of data.playback_devices) { const opt=document.createElement("option"); opt.value=String(device.id); opt.textContent=device.name; sel.appendChild(opt); }
     sel.value=previous || (data.recommended_playback_device != null ? String(data.recommended_playback_device) : "");
+    const dvSel=document.getElementById("dv-playback");
+    if (dvSel) {
+      const prevDv = dvSel.value; dvSel.replaceChildren();
+      for(const device of data.playback_devices) { const o=document.createElement("option"); o.value=device.name; o.textContent=device.name; dvSel.appendChild(o); }
+      if (!data.playback_devices.length) { const o=document.createElement("option"); o.value="AudioUse Voice Sink"; o.textContent="AudioUse Voice Sink"; dvSel.appendChild(o); }
+      dvSel.value = (prevDv && data.playback_devices.some(d=>d.name===prevDv)) ? prevDv : (data.recommended_voice_playback_device || "AudioUse Voice Sink");
+    }
+    const muteBox = document.getElementById("dv-mute-capture");
+    if (muteBox && data.os && data.os.platform !== "Darwin") muteBox.checked = false;
+    renderSystemInputState(data.system_input);
   } catch(error) { document.getElementById("desktop-notice").textContent=error.message; }
 }
 function renderDesktopEndpoints(endpoints,activeId) {
