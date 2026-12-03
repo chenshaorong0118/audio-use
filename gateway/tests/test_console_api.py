@@ -53,7 +53,7 @@ class ConsoleApiTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"GEMINI_API_KEY": "private-key-value"}):
             response = await self.client.get("/api/providers")
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(len(response.json()["providers"]), 5)
+            self.assertEqual(len(response.json()["providers"]), 6)
             self.assertNotIn("private-key-value", response.text)
             defaults = (await self.client.get("/api/defaults")).json()
             self.assertTrue(defaults["desktop_local_allowed"])

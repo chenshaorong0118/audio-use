@@ -11,6 +11,7 @@ from typing import Any, Callable, Literal
 from .base import LiveCallbacks, LiveProvider, ProviderCapabilities, ProviderKind, SessionConfig
 from .gemini_live import GeminiLiveProvider
 from .openai_realtime import OpenAIRealtimeProvider
+from .desktop_voice_bridge import DesktopVoiceBridgeProvider
 
 ProviderFactory = Callable[[str, SessionConfig, LiveCallbacks], LiveProvider]
 
@@ -59,7 +60,7 @@ class ProviderRegistry:
     def register_provider(self, spec: ProviderSpec, *, replace: bool = False) -> None:
         if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", spec.provider_id):
             raise ValueError("Invalid provider ID")
-        if spec.kind not in ("realtime_api", "tts_pipeline", "web_bridge"):
+        if spec.kind not in ("realtime_api", "tts_pipeline", "web_bridge", "desktop_bridge"):
             raise ValueError("Invalid provider kind")
         previous = self._specs.get(spec.provider_id)
         if previous is not None and previous.status != "planned" and not replace:
@@ -134,6 +135,11 @@ def builtin_registry() -> ProviderRegistry:
                 "dom_transcript_sync": {"type": "boolean"},
             }, "additionalProperties": False},
         ))
+    result.register_provider(ProviderSpec(
+        "desktop_voice", "Desktop Voice Bridge", kind="desktop_bridge",
+        factory=DesktopVoiceBridgeProvider, capabilities=DesktopVoiceBridgeProvider.CAPABILITIES,
+        option_schema=DesktopVoiceBridgeProvider.OPTION_SCHEMA,
+    ))
     return result
 
 

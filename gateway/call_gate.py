@@ -87,7 +87,7 @@ class CallGateMixin:
                 and generation in (self._call_generation, self._auto_answer_generation)
             ):
                 await self.provider.send_audio_16k(
-                    self.uplink_agc.process(pcm16, ai_playing=self.is_ai_playing())
+                    pcm16 if self.bypass_uplink_agc else self.uplink_agc.process(pcm16, ai_playing=self.is_ai_playing())
                 )
 
     async def handle_heartbeat(self: Any, ep_id: str, data: Dict[str, Any]) -> None:
@@ -196,11 +196,12 @@ class CallGateMixin:
             if self._call_generation != expected_generation + 1:
                 return False
             if preroll:
-                await self.provider.send_audio_16k(self.uplink_agc.process(preroll))
+                await self.provider.send_audio_16k(preroll if self.bypass_uplink_agc else self.uplink_agc.process(preroll))
             message = f"Call answered: AI audio live (trigger={trigger})"
             logger.info(message)
             await self.broadcast_ui({"type": "status", "message": message})
-            if self.ai_speak_first and trigger in ("auto_ring_stop", "manual", "mic_active"):
+            capabilities = getattr(self.provider, "CAPABILITIES", LiveProvider.CAPABILITIES)
+            if self.ai_speak_first and capabilities.supports_nudge and trigger in ("auto_ring_stop", "manual", "mic_active"):
                 await self.provider.send_text_nudge(
                     "电话刚刚接通，现在请立刻自然地开口说你的第一句开场白。"
                 )

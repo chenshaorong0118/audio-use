@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import shlex
 import shutil
@@ -27,6 +28,20 @@ def _nonempty(value: str) -> str:
     if not value.strip():
         raise AgentError("arguments", "Expected a non-empty string")
     return value
+
+
+def _positive_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("Expected a finite positive number")
+    return number
+
+
+def _positive_pid(value: str) -> int:
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("Expected a positive process ID")
+    return number
 
 
 def _options_json(value: str) -> JsonObject:
@@ -79,6 +94,15 @@ def _parser() -> argparse.ArgumentParser:
 
     desktop_targets = commands.add_parser("desktop-targets", parents=[connection], help="List audio processes.")
     desktop_targets.add_argument("--preset", choices=get_args(DesktopPreset))
+
+    inspect = commands.add_parser("desktop-inspect", parents=[connection], help="Inspect local process audio without a gateway.")
+    selector = inspect.add_mutually_exclusive_group(required=True)
+    selector.add_argument("--target", type=_nonempty)
+    selector.add_argument("--pid", type=_positive_pid)
+    inspect.add_argument("--seconds", type=_positive_float, default=10.0)
+    inspect.add_argument("--mute", action="store_true", default=argparse.SUPPRESS, help="Mute captured app output using macOS CATapMuted.")
+    inspect.add_argument("--interval", type=_positive_float, default=0.25)
+    inspect.add_argument("--no-capture", action="store_true")
 
     desktop_start = commands.add_parser("desktop-start", parents=[connection], help="Capture a desktop process.")
     target = desktop_start.add_mutually_exclusive_group(required=True)
@@ -202,6 +226,11 @@ def _mcp_config(*, client: str, mcp_command: str | None, transport: str) -> Json
 
 
 async def _run(command: str, connection: dict, options: dict, *, compact: bool) -> None:
+    if command == "desktop-inspect":
+        from .desktop_inspect import desktop_inspect
+
+        await desktop_inspect(**options, emit=lambda event: _print_json(event, compact=compact))
+        return
     if command == "doctor":
         _print_json(await diagnose(**connection, **options), compact=compact)
         return

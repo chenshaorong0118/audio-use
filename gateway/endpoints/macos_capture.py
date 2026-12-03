@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import platform
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from importlib import import_module
 
 import numpy as np
@@ -83,7 +84,10 @@ class _CatapBackend:
             if process.pid > 0
         ]
 
-    def open_capture(self, target: DesktopTarget, on_buffer: CaptureCallback) -> _CatapStream:
+    def open_capture(
+        self, target: DesktopTarget, on_buffer: CaptureCallback, *,
+        mute: bool = False, extra_targets=None,
+    ) -> _CatapStream:
         def accept_buffer(buffer) -> None:
             stream_format = getattr(buffer, "format", None)
             rate = getattr(stream_format, "sample_rate", getattr(buffer, "sample_rate", None))
@@ -109,7 +113,25 @@ class _CatapBackend:
             # The shared callback takes a bounded copy of borrowed arrays.
             on_buffer(samples, rate)
 
-        session = self._catap().record_process(target.handle, on_buffer=accept_buffer, max_pending_buffers=64)
+        targets = [target, *(extra_targets or ())]
+        module = self._catap()
+        handles = target.handle
+        if len(targets) > 1:
+            record = getattr(module, "record_processes", None)
+            if not callable(record):
+                raise CaptureUnavailable("Multi-process capture requires catap.record_processes (catap 0.6.1).")
+            handles = [t.handle for t in targets]
+        else:
+            record = module.record_process
+        kwargs = {"on_buffer": accept_buffer, "max_pending_buffers": 64}
+        if mute:
+            kwargs["mute"] = True
+        try:
+            session = record(handles, **kwargs)
+        except TypeError as exc:
+            if mute:
+                raise CaptureUnavailable("catap cannot enable mute=True (CATapMuted); capture was not started.") from exc
+            raise
         return _CatapStream(session)
 
     @staticmethod
@@ -140,7 +162,43 @@ class MacOSCaptureEndpoint(NativeDesktopEndpoint):
     def __init__(
         self, target: DesktopTarget | str | int, *, on_pcm: Callable[[bytes], Awaitable[None]],
         playback: str | int | None = None, backend: DesktopBackend | None = None,
+        mute: bool = False, targets: Sequence[DesktopTarget] | None = None,
     ) -> None:
+        if targets is not None and not targets:
+            raise ValueError("targets must contain at least one audio process")
+        self._mute = mute
+        self._targets = tuple(targets) if targets is not None else ()
         super().__init__(
-            target, on_pcm=on_pcm, playback=playback, backend=_CatapBackend() if backend is None else backend,
+            self._targets[0] if self._targets else target,
+            on_pcm=on_pcm, playback=playback, backend=_CatapBackend() if backend is None else backend,
         )
+
+    async def _open_capture(self, target: DesktopTarget | None) -> None:
+        if not self._mute and len(self._targets) <= 1:
+            await super()._open_capture(target)
+            return
+        assert target is not None
+        await self._start_capture_stream(lambda on_buffer: self._backend.open_capture(
+            target, on_buffer, mute=self._mute, extra_targets=self._targets[1:],
+        ))
+        self.target = target
+
+    async def _recover_capture(self, woke: bool) -> None:
+        if len(self._targets) <= 1:
+            await super()._recover_capture(woke)
+            return
+        # A mixed tap must retain every selected process, including on wake.
+        # Never restart with an expired helper handle or silently narrow scope.
+        available = await asyncio.to_thread(self._backend.list_targets)
+        current = [next((item for item in available if item == old), None) for old in self._targets]
+        stream = self._capture_stream
+        if any(item is None for item in current):
+            self.capture_failed = True
+            await self._close_capture()
+            return
+        if woke or (stream is not None and await asyncio.to_thread(lambda: stream.capture_failed)):
+            self.capture_failed = True
+            await self._close_capture()
+        if self._capture_stream is None:
+            self._targets = tuple(current)
+            await self._open_capture(current[0])
