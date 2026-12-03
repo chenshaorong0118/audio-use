@@ -236,3 +236,8 @@ Use [project status](docs/PROJECT-STATUS.md) for setup details, verification com
 | [Protocol](docs/PROTOCOL.md) · [Audio tuning](docs/TUNING.md) | Transport framing, DSP and diagnostics |
 
 </details>
+
+
+## Community
+
+This project is shared with the [LINUX  DO](https://linux.do/) community. Ideas, discussion, and feedback are welcome.
