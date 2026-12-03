@@ -1,0 +1,178 @@
+"""Real MCP tool dispatch through HTTP/ASGI and CallHub; no devices or network."""
+
+import asyncio
+import importlib.util
+import json
+import os
+import sys
+import unittest
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from agent.client import AgentClient
+from agent.mcp_server import _load_mcp_server_class, register_tools
+
+
+@unittest.skipUnless(importlib.util.find_spec("mcp"), "optional MCP SDK is unavailable")
+class MCPClosedLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_phone_endpoint_transcript_whisper_nudge_and_cleanup(self):
+        # Match the gateway's source-checkout import layout, with telemetry disabled.
+        with patch.dict(os.environ, {"AUDIO_USE_DISABLE_LOGS": "1"}), patch.object(
+            sys, "path", [str(Path(__file__).resolve().parents[2] / "gateway"), *sys.path],
+        ):
+            await self.phone_closed_loop()
+
+    async def phone_closed_loop(self):
+        import httpx
+        import numpy as np
+
+        import agent_api
+        import desktop_control
+        import server
+        from endpoints.macos_capture import MacOSCaptureEndpoint, list_targets
+        from endpoints.native_desktop import DesktopTarget
+        from gateway.tests.test_macos_capture import FakeBackend, wait_until
+        from providers.base import LiveProvider
+
+        class FakeRealtimeProvider(LiveProvider):
+            async def start(self):
+                self.received_audio = []
+                self.nudges = []
+                self.stopped = False
+
+            async def send_audio_16k(self, pcm16):
+                self.received_audio.append(pcm16)
+                await self.cbs.on_transcript("caller", "When does the shop close?", True)
+                await self.cbs.on_transcript("assistant", "At six o'clock.", True)
+                await self.cbs.on_audio_16k(b"\x00\x10" * 320)
+
+            async def send_text_nudge(self, text):
+                raise AssertionError("Whisper Nudge must use the scoped nudge path")
+
+            async def apply_nudge(self, nudge):
+                self.nudges.append(nudge)
+                await self.cbs.on_transcript("assistant", "Would you like a booking?", True)
+                return True
+
+            async def stop(self):
+                self.stopped = True
+
+        backend = FakeBackend()
+        backend.targets = [
+            DesktopTarget(41, "Phone", "com.apple.mobilephone", 101),
+            DesktopTarget(42, "avconferenced", "com.apple.avconferenced", 102),
+            DesktopTarget(43, "Codex", "com.openai.codex", 103),
+        ]
+        # Fake the HAL metadata boundary, retaining real active-mic enrichment.
+        def coreaudio_u32(ca, obj, selector, scope=b"glob"):
+            return {
+                (1, b"dev#", b"glob"): [11, 12],
+                (102, b"piri", b"glob"): [1],
+                (103, b"piri", b"glob"): [1],
+                (102, b"pdv#", b"inpt"): [11],
+                (103, b"pdv#", b"inpt"): [12],
+            }.get((obj, selector, scope), [])
+
+        hub = server.CallHub()
+        app = agent_api.create_agent_app(hub, token="mcp-e2e-token")
+        client = AgentClient(token="mcp-e2e-token")
+        client._options["transport"] = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
+        mcp = _load_mcp_server_class()("audio-use-closed-loop")
+        register_tools(mcp, client)
+
+        async def call(name, **arguments):
+            result = await mcp.call_tool(name, arguments)
+            self.assertFalse(getattr(result, "isError", False) or getattr(result, "is_error", False))
+            # FastMCP v1 returns (content, structured); MCPServer v2 returns a model.
+            if isinstance(result, tuple):
+                payload = result[1]
+            else:
+                content = getattr(result, "content", result)
+                payload = json.loads(next(block.text for block in content if block.type == "text"))
+            self.assertNotIn("error", payload, payload)
+            return payload
+
+        try:
+            with (
+                patch.object(agent_api, "list_targets", partial(list_targets, backend=backend)),
+                patch.object(agent_api, "windows_capture_platform", return_value=False),
+                patch.object(server, "MacOSCaptureEndpoint", partial(MacOSCaptureEndpoint, backend=backend)),
+                patch.object(server, "OpenAIRealtimeProvider", FakeRealtimeProvider),
+                patch.object(desktop_control, "sys", SimpleNamespace(platform="darwin")),
+                patch.object(desktop_control._MacSystemInput, "_hal", return_value=(object(), object())),
+                patch.object(desktop_control._MacSystemInput, "_read_u32_list", side_effect=coreaudio_u32),
+                patch.object(desktop_control._MacSystemInput, "_read_str", side_effect=lambda ca, cf, obj, sel: {
+                    11: "AudioUseVirtualMic_UID", 12: "AudioUseVoiceMic_UID",
+                }[obj]),
+            ):
+                targets = (await call("audio_desktop_targets"))["targets"]
+                by_pid = {target["pid"]: target for target in targets}
+                self.assertEqual(by_pid[42]["active_virtual_mic"], "call")
+                self.assertEqual(by_pid[43]["active_virtual_mic"], "voice")
+                self.assertNotIn("active_virtual_mic", by_pid[41])
+
+                async with app.router.lifespan_context(app):
+                    endpoint = await call("audio_desktop_start", preset="phone",
+                                          playback_device="AudioUse Virtual Sink", request_id="desktop-start")
+                    endpoint_id = endpoint["endpoint_id"]
+                    self.assertEqual(endpoint["target"]["pid"], 42)
+                    self.assertEqual(endpoint["target"]["name"], "avconferenced")
+                    self.assertTrue(endpoint["capabilities"]["full_duplex"])
+                    self.assertFalse(endpoint["capabilities"]["hardware_hook"])
+
+                    started = await call("audio_start", provider="openai", model="fake-realtime",
+                                         endpoint_id=endpoint_id, wait_for_answer=False, request_id="session-start")
+                    session_id = started["session_id"]
+                    await wait_until(lambda: hub.registry.get(session_id).state == "ready")
+                    provider = hub.provider
+                    self.assertIsInstance(provider, FakeRealtimeProvider)
+                    self.assertEqual(hub.active_endpoint_id, endpoint_id)
+
+                    # Fake hardware PCM traverses the actual capture adapter and hub.
+                    backend.captures[0].emit(0.25)
+                    await wait_until(lambda: bool(provider.received_audio))
+                    out = np.zeros(960, dtype=np.float32)
+                    def has_playback():
+                        backend.playback.render(out)
+                        return bool(np.any(out))
+                    await wait_until(has_playback)
+                    transcript = await call("audio_read", session_id=session_id)
+                    self.assertEqual([(event["role"], event["text"]) for event in transcript["events"]], [
+                        ("caller", "When does the shop close?"), ("assistant", "At six o'clock."),
+                    ])
+                    cursor = transcript["next_cursor"]
+
+                    nudge = await call("audio_nudge", session_id=session_id, text="Offer a booking.",
+                                       timing="now", scope="session", request_id="whisper-nudge")
+                    self.assertEqual(nudge["status"], "flush_completed")
+                    self.assertEqual(provider.nudges[0].scope, "session")
+                    self.assertEqual(provider.nudges[0].instruction,
+                                     "[Whisper instruction from owner, speak naturally to the caller]: Offer a booking.")
+                    # Replaying a request must not inject a second owner instruction.
+                    self.assertEqual(await call("audio_nudge", session_id=session_id, text="Offer a booking.",
+                                                timing="now", scope="session", request_id="whisper-nudge"), nudge)
+                    self.assertEqual(len(provider.nudges), 1)
+                    after_nudge = await call("audio_read", session_id=session_id, after_seq=cursor)
+                    self.assertEqual([event["text"] for event in after_nudge["events"]], ["Would you like a booking?"])
+                    self.assertGreater(after_nudge["next_cursor"], cursor)
+
+                    stopped = await call("audio_stop", session_id=session_id, request_id="session-stop")
+                    self.assertEqual(stopped["status"], "flush_completed")
+                    self.assertTrue(provider.stopped)
+                    self.assertIsNone(hub.provider)
+                    self.assertEqual((await call("audio_read", session_id=session_id))["state"], "stopped")
+                    self.assertIn(endpoint_id, hub.audio_endpoints)
+                    released = await call("audio_desktop_stop", endpoint_id=endpoint_id, request_id="desktop-stop")
+                    self.assertEqual(released["status"], "stopped")
+                    self.assertNotIn(endpoint_id, hub.audio_endpoints)
+                    self.assertTrue(backend.captures[0].stopped)
+                    backend.playback.stop.assert_called_once()
+        finally:
+            await hub.stop_session()
+            await hub.stop_native_endpoints()
+            tasks = [task for task in (hub._pacer_task, hub._metrics_task) if task]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)

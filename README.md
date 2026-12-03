@@ -2,6 +2,8 @@
 
 # audio-use
 
+**v0.5.0** · Source baseline: `18d9f2a` on `main` (2026-12-03), plus the uncommitted release preparation.
+
 **Cross-platform real-time audio runtime for AI agents — native desktop process capture, virtual microphone injection, live voice engines, and a unified CLI/MCP control plane.**
 
 [![CI](https://github.com/audio-use/audio-use/actions/workflows/build.yml/badge.svg)](https://github.com/audio-use/audio-use/actions/workflows/build.yml)
@@ -26,7 +28,7 @@ It brings the execution-layer approach of **Browser Use / Computer Use** to audi
 | **Agent Control Plane** | One workflow across CLI, MCP, HTTP/SSE and Skill |
 | **Native Desktop Endpoints** | Selected-process audio capture on macOS and Windows |
 | **Virtual Audio** | AI speech delivered to an application's microphone input |
-| **Voice Engines** | Gemini Live and OpenAI Realtime adapters |
+| **Voice Engines** | Gemini Live, OpenAI Realtime, and native desktop Voice bridging |
 | **Mobile Compatibility** | Optional USB headset bridge; tested on the iPhone path below |
 
 ## Why Audio Use?
@@ -57,7 +59,7 @@ Use it on its own for audio tasks, or pair it with Computer Use, Browser Use or 
     └──┬───────────────────────────────────────────┘
        └─ Endpoint Manager
           ├─ macOS Process Capture (catap)
-          ├─ macOS Virtual Mic / Sink
+          ├─ macOS Virtual Mic / Sink + Voice Mic / Sink (two independent pairs)
           ├─ Windows WASAPI Application Loopback
           ├─ Windows Virtual Microphone (VB-CABLE)
           ├─ USB Audio Class Endpoint
@@ -103,7 +105,7 @@ Open **<http://127.0.0.1:8765>** to configure and test an OpenAI or Gemini key. 
 | **macOS 14.2+** | `catap` Process Tap | AudioUse Virtual Sink | AudioUse Virtual Mic |
 | **Windows 11 build 20348+** | WASAPI Application Loopback | CABLE Input | CABLE Output |
 
-Keep the app's speaker on its normal output. **No system default speaker or microphone changes are needed.** On macOS, grant the terminal/host the requested audio-capture permissions. On Windows, process capture fails explicitly rather than silently recording the whole system.
+Keep the app's speaker on its normal output. Apps with a microphone picker need no system default changes. For macOS Voice apps without a picker, the console can explicitly borrow the system input as **AudioUse Voice Mic**, then restore it manually or automatically on gateway shutdown. This control requires a same-origin loopback client. On macOS, grant the terminal/host the requested audio-capture permissions. On Windows, process capture fails explicitly rather than silently recording the whole system.
 
 ### 3. Connect an endpoint
 
@@ -156,7 +158,7 @@ Run `watch` in its own terminal. A Nudge can interrupt the current response and 
 
 ## Voice Engine Providers
 
-**Gemini Live** and **OpenAI Realtime** are the current runnable adapters. Discover configured engines and options with:
+**Gemini Live**, **OpenAI Realtime**, and **`desktop_voice`** are runnable adapters. Discover configured engines and options with:
 
 ```sh
 audio-use providers --json
@@ -164,13 +166,23 @@ audio-use providers --json
 
 Configure keys and test a connection in the local console, then select an engine for your session. TTS Pipeline, Web ChatGPT and Web Gemini remain **planned registry entries**, not runnable features. The console's browser microphone test is available separately.
 
+`desktop_voice` routes audio through a local app's native Voice mode without a model API key; start Voice manually in that app. It has no text Nudge or system-prompt support. **Whisper Nudge remains available with the realtime API providers.**
+
 [Provider contract and extension guide](docs/PROVIDER-INTERFACE.md)
+
+## v0.5.0 macOS milestones
+
+The [recorded macOS verification](docs/DESKTOP-VOICE-BRIDGE.md#当前验证边界) covers the installed **four-device HAL driver**: **AudioUse Virtual Mic/Sink** for the call app and **AudioUse Voice Mic/Sink** for the Voice app, with independent audio rings. It also records **CATapMuted** capture retaining PCM while suppressing the captured Voice app's speaker output, and restoring that output after capture stops. Enable it with `desktop_voice`'s `mute_capture: true`; the call-side start API does not expose mute.
+
+The same record reports real-device, multi-turn full-duplex **WeChat ↔ Codex native Voice** and **Apple Phone (`avconferenced`) ↔ Codex native Voice** calls. Those results apply to the tested macOS setup; they do not verify every Voice app or platform.
+
+Main also includes the **Visual Console v2 `desktop_voice` panel**, CoreAudio `active_virtual_mic` detection with **[Virtual Mic] / [Voice Mic]** activity hints, **`--preset phone` prioritizing `avconferenced`** when multiple Phone processes match, **Doubao / 豆包 aliases**, and the optional system-input borrow/restore control described above. Doubao alias support is implementation evidence, not a recorded Doubao live-call result. See [project status](docs/PROJECT-STATUS.md) for source/test evidence and remaining work.
 
 ## Platform Support Matrix
 
 | Platform | Audio path | Verification |
 |---|---|---|
-| **macOS 14.2+** | Process Tap + AudioUse Virtual Mic/Sink | ✅ Real-device verified on the tested WeChat 4.2 / Phone setup |
+| **macOS 14.2+** | Process Tap + two AudioUse Mic/Sink pairs; `desktop_voice` | ✅ Recorded WeChat / Apple Phone ↔ Codex native Voice verification on the tested setup |
 | **Windows 11 build 20348+** | WASAPI process capture + VB-CABLE | 🧪 Implemented and CI/unit-test verified; live call pending |
 | **Linux** | Gateway + CLI/MCP + USB endpoint transport | Implemented; physical USB call check pending; native capture planned |
 | **iOS USB-C** | Optional StickS3 USB headset bridge | ✅ Tested iPhone cellular / WeChat path verified |
@@ -219,7 +231,7 @@ The 165 s result is one run, not a measurement of every combination or proof of 
 
 ## Development / Contributing
 
-Use [project status](docs/PROJECT-STATUS.md) for setup details, verification commands and open work. The package remains **0.4.0**; v0.5 names the product architecture. Validate new endpoint/app combinations before expanding support claims.
+Use [project status](docs/PROJECT-STATUS.md) for v0.5.0 setup details, verification commands and open work. The package version is **0.5.0**, aligned with the v0.5 product architecture. Validate new endpoint/app combinations before expanding support claims.
 
 <details>
 <summary><strong>Documentation map</strong></summary>

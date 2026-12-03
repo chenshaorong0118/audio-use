@@ -1,12 +1,13 @@
-# Project status and multi-platform handoff — v0.4.0
+# Project status and multi-platform handoff — v0.5.0
 
-This is the engineering handoff for the current `0.4.0` package in
+This is the engineering handoff for the current `0.5.0` package in
 [pyproject.toml](../pyproject.toml). It records implemented behavior, reported
 live verification, setup, configuration, and remaining work. The
 [v0.5 product architecture](ARCHITECTURE-v0.5.md) is the current positioning
 baseline; [v0.3](ARCHITECTURE-v0.3.md) remains the historical engineering baseline
-and compatibility contract. This is a v0.5 documentation alignment, not a
-package release. Use this page for status and [MCP setup](MCP-SETUP.md) for client wiring.
+and compatibility contract. This working tree prepares v0.5.0; it does not
+establish a published release. Use this page for status and
+[MCP setup](MCP-SETUP.md) for client wiring.
 
 ## 1. Current release and platform verification
 
@@ -15,20 +16,26 @@ Priorities: Audio Runtime → Agent Control Plane → Desktop Native Endpoints �
 Virtual Audio → Voice Engine Providers → Mobile Compatibility. StickS3 is an
 optional USB Audio Class endpoint, primarily the tested iOS compatibility route.
 
-Current source baseline: `c388b6b` (2026-12-03). Package version remains `0.4.0`.
-Additions after the initial v0.4.0 handoff include local console key/server configuration and
-connection probes (`418b342`), then Python 3.12 installers, `install-agent` and
-`audio-use gateway` (`9b5f432`). These features do not establish new physical
-platform verification. The architecture document was added by `c388b6b`.
+Current source baseline: `18d9f2a` on `main` (2026-12-03), plus the uncommitted
+v0.5.0 preparation (package metadata, this documentation, the MCP closed-loop
+regression, and its CI collection). Package version is `0.5.0`. Prior milestones include local console
+key/server configuration and connection probes (`418b342`), Python 3.12 installers,
+`install-agent` and `audio-use gateway` (`9b5f432`), and the product architecture
+(`c388b6b`). The macOS milestones below are now on main.
 
-v0.4.0 brings **Gateway Visual Console v2** at
+v0.5.0 includes **Gateway Visual Console v2** at
 <http://127.0.0.1:8765/>, a **Unified Voice Engine Registry**, a turnkey
 **`audio-use-mcp` server with 13 tools**, client configuration generation, and
 safe dialing preparation. Console v2 includes desktop target/playback selection,
 driver diagnostics, engine/model/voice discovery, live transcripts, prompt
-presets, Whisper Nudge controls, audio levels, and transport telemetry.
+presets, Whisper Nudge controls, audio levels, transport telemetry, and a
+`desktop_voice` panel for the Voice app target, independent playback device,
+and macOS capture-mute option.
 
-Gemini Live and OpenAI Realtime are runnable engines. `tts_pipeline`,
+Gemini Live, OpenAI Realtime, and `desktop_voice` are runnable engines. The
+desktop bridge needs no model API key and relies on the user starting native
+Voice in the app; it does not support text Nudge, system prompts, `speak_text`,
+or DTMF tools. Whisper Nudge is supported by the realtime API providers. `tts_pipeline`,
 `web_chatgpt`, and `web_gemini` are reserved registry entries with discovery
 metadata and option schemas; they remain `available: false`, `status: planned`.
 They are extension contracts, not working TTS or browser voice adapters.
@@ -37,7 +44,7 @@ They are extension contracts, not working TTS or browser voice adapters.
 
 | Platform / path | Capability | Verification status | Evidence / remaining boundary |
 |---|---|---|---|
-| **macOS 14.2+** | catap Process Tap + AudioUse Virtual Mic/Sink; Python 3.11+ | **Real-device verified on tested setup** | Reported WeChat 4.2 / Phone zero-hardware calls. Universal arm64+x86_64 compilation does not verify every Intel/Apple Silicon host or app version. Signed/notarized distribution pending. Console v2, the 13-tool MCP workflow and Codex CLI integration were also reported on that tested setup. |
+| **macOS 14.2+** | catap Process Tap + dual-pair AudioUse Virtual Mic/Sink and Voice Mic/Sink; `desktop_voice`; Python 3.11+ | **Real-device verified on tested setup** | Recorded WeChat and Apple Phone (`avconferenced`) ↔ Codex native Voice calls, installed four-device driver, and CATapMuted speaker suppression. See the evidence below. Universal arm64+x86_64 compilation does not verify every host/app version; signed/notarized distribution pending. |
 | **Windows 11 build 20348+** | Microsoft WASAPI Application Loopback + VB-CABLE | **Implemented; CI/unit-test verified; live call pending** | Mocked process-capture/privacy tests; physical call audibility, echo, interruption, permission and recovery checks pending. No silent whole-system fallback. |
 | **Linux** | Gateway, CLI/MCP, browser microphone test, USB endpoint transport | **Implemented; physical USB call verification pending** | No native Linux process-capture backend; that capability is **planned**. Gateway may run here while a board plugs into another host. |
 | **iOS USB-C** | Optional StickS3 UAC headset bridge | **Real-device verified on tested iPhone path** | Cellular/WeChat with both live providers reported verified; not every device/app/network combination. |
@@ -48,6 +55,65 @@ They are extension contracts, not working TTS or browser voice adapters.
 “Implemented” states source availability; “CI/unit-test verified” states automated
 coverage; “real-device verified” requires a recorded physical result and stays
 limited to the tested setup. An implementation can remain physically unverified.
+
+### macOS milestones on main and their evidence
+
+The physical results below are retained repository reports, not new hardware
+verification performed during this release preparation:
+
+- **Dual-pair four-device HAL driver**: [the verification record](DESKTOP-VOICE-BRIDGE.md#当前验证边界)
+  reports a universal build, `test_ring` / `test_driver`, installation, and doctor
+  detecting **AudioUse Virtual Mic/Sink + AudioUse Voice Mic/Sink**. The
+  [driver](../drivers/macos-virtual-mic/README.md) uses independent rings for
+  call and Voice audio; shared clocking does not mix the two groups.
+- **CATapMuted speaker suppression** (`ef1c2de`): the same record reports Codex
+  capture with ordinary output (`500/497` total/nonzero frames, `-26.56 dBFS`)
+  and muted output (`499/499`, `-25.78 dBFS`), with captured PCM retained,
+  speaker playback suppressed during capture, and playback restored afterward.
+  `desktop_voice` exposes `mute_capture: true`; the call-side start API does
+  not expose capture mute, so this is not automatic muting of both apps.
+- **`desktop_voice` real-device bridge** (`9194b9e`): recorded multi-turn
+  **WeChat ↔ Codex native Voice** and **Apple Phone / `avconferenced` ↔ Codex
+  native Voice** calls, with both directions reported at `50.0 fps`, `fail=0`,
+  `flush=0`, and no observed crosstalk or echo on that setup. This does not
+  establish compatibility with every ChatGPT/Doubao version or prolonged
+  restart/hotplug stability. See [bridge routing and limits](DESKTOP-VOICE-BRIDGE.md).
+- **Console and routing polish** (`18d9f2a`): [Visual Console v2](../gateway/static/index.html)
+  includes the `desktop_voice` panel. CoreAudio enrichment in
+  [desktop_control.py](../gateway/desktop_control.py) attaches
+  `active_virtual_mic: "call" | "voice"` for running input clients, rendered as
+  **[Virtual Mic] / [Voice Mic]** activity hints. These are activity hints, not
+  proof of remote call connection or audio quality.
+- **Phone preset and Doubao aliases** (`18d9f2a`):
+  [target resolution](../gateway/endpoints/native_desktop.py) prioritizes the
+  unique `avconferenced` match for `--preset phone`; other ambiguities still
+  require a PID. [Desktop inspection](../agent/desktop_inspect.py) recognizes
+  Doubao / 豆包 and its browser/helper aliases. Coverage is in
+  [macOS capture tests](../gateway/tests/test_macos_capture.py) and
+  [inspection tests](../agent/tests/test_desktop_inspect.py); alias support
+  does not establish a Doubao live-call result.
+- **Optional macOS system-input borrow/auto-restore** (`18d9f2a`): the console's
+  `POST /api/desktop/system-input` accepts `voice_mic` / `restore` only from a
+  same-origin loopback client. It saves the prior physical input when available,
+  switches to **AudioUse Voice Mic** for apps without a mic picker, and restores
+  the saved input (or an available physical input) manually or on orderly
+  gateway shutdown. Restoration is best effort; abrupt process termination
+  cannot run shutdown cleanup. See [manager implementation](../gateway/desktop_control.py)
+  and [gateway security/lifecycle](../gateway/server.py). This is implemented
+  behavior, not a newly recorded physical acceptance test.
+
+[Provider tests](../gateway/tests/test_desktop_voice_bridge.py) exercise bridge
+configuration/lifecycle; [console JavaScript regression](../gateway/tests/ui_state_test.js)
+checks the desktop Voice catalog and options payload. The new
+[MCP closed-loop test](../agent/tests/test_mcp_e2e.py) dispatches the real
+FastMCP tools (MCPServer on SDK v2) through `AgentClient` and an authenticated
+in-process Agent API + `CallHub`: target listing with both active-mic hints,
+`phone` → `avconferenced`, endpoint/session start, fake capture/playback PCM,
+transcript reads with cursors, scoped Whisper Nudge with idempotent replay,
+session stop, and endpoint release. Hardware and the realtime provider are
+fake; this is automated control-plane evidence, not another live call.
+The optional MCP CI step now collects `test_mcp*.py` so it includes this test
+after installing the SDK; a new CI run was not triggered by this preparation.
 
 ### Retained USB endpoint evidence
 
@@ -441,6 +507,26 @@ raise SystemExit(not result.wasSuccessful())
 Report those exclusions explicitly and rerun the full suite on a host allowing
 socket binds before treating integration verification as complete. Local test
 passes do not replace a Windows physical call or installed-driver macOS checks.
+
+### v0.5.0 release verification — 2026-12-03
+
+Fresh local host results on `18d9f2a` plus this v0.5.0 release preparation, using the root
+`.venv` (Python 3.12) and the installed MCP SDK v2 compatibility path:
+
+| Exact command | Result |
+| --- | --- |
+| `.venv/bin/python -m unittest discover -s agent/tests -q` | **88 tests in 0.683 s; OK; exit 0**, including the real FastMCP closed-loop test (`agent/tests/test_mcp_e2e.py`). No skips. |
+| `.venv/bin/python -m unittest discover -s gateway/tests -q` | **262 tests in 9.727 s; OK; exit 0**, including both real-socket `DualServerTests`. |
+| `node gateway/tests/ui_state_test.js gateway/static/index.html` | **Passed; exit 0**. All five reported groups passed, including the `desktop_voice` panel/start options. |
+| `./drivers/macos-virtual-mic/build.sh` | **Passed; exit 0**. `test_ring` + `test_driver` (dual-pair isolation) + universal arm64/x86_64 bundle codesign passed. |
+
+`git diff --check` and all local documentation link checks passed.
+
+Doctor reads `importlib.metadata.version("audio-use")`; its missing-package
+fallback is `unknown`, not a source-version constant. The local checkout
+egg-info and `.venv` editable metadata were refreshed to **0.5.0** and report
+**0.5.0** from both the repository root and outside the checkout. The remaining
+`0.4.0` references are historical verification/commit records, not runtime constants.
 
 ### Historical v0.4.0 hygiene verification snapshot
 

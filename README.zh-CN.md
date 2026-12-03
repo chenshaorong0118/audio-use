@@ -2,6 +2,8 @@
 
 # audio-use
 
+**v0.5.0** · 源码基线：`main` 的 `18d9f2a`（2026-12-03），加本次尚未提交的发布准备修改。
+
 **面向 AI Agent 的跨平台实时音频运行时：原生桌面进程抓音、虚拟麦克风注入、实时语音引擎，以及统一 CLI/MCP 控制面。**
 
 [![CI](https://github.com/audio-use/audio-use/actions/workflows/build.yml/badge.svg)](https://github.com/audio-use/audio-use/actions/workflows/build.yml)
@@ -26,7 +28,7 @@
 | **Agent Control Plane** | 通过 CLI、MCP、HTTP/SSE 和 Skill 使用同一套流程 |
 | **原生桌面端点** | 抓取 macOS / Windows 指定进程的音频 |
 | **虚拟音频** | 将 AI 语音送入应用的麦克风输入 |
-| **语音引擎** | 接入 Gemini Live 和 OpenAI Realtime |
+| **语音引擎** | 接入 Gemini Live、OpenAI Realtime 与桌面原生 Voice 桥接 |
 | **移动兼容** | 使用可选 USB 耳麦桥；已测试的 iPhone 路径见下文 |
 
 ## 为什么需要 Audio Use？
@@ -57,7 +59,7 @@ Audio Use 由本地网关持续维护这条通道。Agent 可以读取字幕，�
     └──┬───────────────────────────────────────────┘
        └─ Endpoint Manager
           ├─ macOS Process Capture (catap)
-          ├─ macOS Virtual Mic / Sink
+          ├─ macOS Virtual Mic / Sink + Voice Mic / Sink（两组独立通道）
           ├─ Windows WASAPI Application Loopback
           ├─ Windows Virtual Microphone (VB-CABLE)
           ├─ USB Audio Class Endpoint
@@ -103,7 +105,7 @@ audio-use gateway
 | **macOS 14.2+** | `catap` Process Tap | AudioUse Virtual Sink | AudioUse Virtual Mic |
 | **Windows 11 build 20348+** | WASAPI Application Loopback | CABLE Input | CABLE Output |
 
-应用扬声器保持正常输出，**无需修改系统默认扬声器或麦克风**。macOS 按提示为终端/宿主授予音频捕获权限；Windows 进程抓音失败会明确报错，不会静默改为全系统录音。
+应用扬声器保持正常输出。App 有麦克风选择器时无需修改系统默认设备；macOS Voice App 没有选择器时，可在控制台显式将系统输入临时切到 **AudioUse Voice Mic**，再手动还原或在网关关闭时自动还原。此控制仅接受同源回环客户端。macOS 按提示为终端/宿主授予音频捕获权限；Windows 进程抓音失败会明确报错，不会静默改为全系统录音。
 
 ### 3. 接入端点
 
@@ -156,7 +158,7 @@ audio-use desktop-stop --endpoint ENDPOINT_ID --json
 
 ## 语音引擎
 
-目前可运行的适配器是 **Gemini Live** 和 **OpenAI Realtime**。查看已配置引擎与选项：
+目前可运行的适配器是 **Gemini Live**、**OpenAI Realtime** 和 **`desktop_voice`**。查看已配置引擎与选项：
 
 ```sh
 audio-use providers --json
@@ -164,13 +166,23 @@ audio-use providers --json
 
 在本地控制台配置 Key、测试连接，再为会话选择引擎。TTS Pipeline、Web ChatGPT、Web Gemini 仍是**规划中的 Registry 项**，尚不可运行。控制台另有可用的浏览器麦克风试聊功能。
 
+`desktop_voice` 通过本机 App 的原生 Voice 模式转接音频，无需模型 API Key；用户须在 App 内手动启动 Voice。它不支持文本 Nudge 或系统提示词。**Whisper Nudge 仍可用于实时 API provider。**
+
 [引擎契约与扩展指南](docs/PROVIDER-INTERFACE.md)
+
+## v0.5.0 macOS 里程碑
+
+[macOS 验证记录](docs/DESKTOP-VOICE-BRIDGE.md#当前验证边界)覆盖已安装的**四设备 HAL 驱动**：通话 App 使用 **AudioUse Virtual Mic/Sink**，Voice App 使用 **AudioUse Voice Mic/Sink**，两组 ring 独立。记录还覆盖 **CATapMuted**：保留 Voice App 捕获 PCM、抑制其扬声器外放，捕获结束后恢复外放。通过 `desktop_voice` 的 `mute_capture: true` 启用；通话侧启动 API 尚未暴露 mute。
+
+同一记录报告了真机多轮全双工 **微信 ↔ Codex 原生 Voice** 和 **Apple 电话（`avconferenced`）↔ Codex 原生 Voice**。结果仅适用于已测试的 macOS 配置，不代表所有 Voice App 或平台均已验证。
+
+主线还包含 **Visual Console v2 的 `desktop_voice` 面板**、CoreAudio `active_virtual_mic` 检测及 **[Virtual Mic] / [Voice Mic]** 活跃提示、多个 Phone 进程匹配时 **`--preset phone` 优先选择 `avconferenced`**、**Doubao / 豆包别名**，以及可选的系统输入临时借用/还原控制。豆包别名属于实现证据，并无豆包真实通话验证记录。源码/测试证据及待完成工作见[项目状态](docs/PROJECT-STATUS.md)。
 
 ## 平台支持矩阵
 
 | 平台 | 音频路径 | 验证状态 |
 |---|---|---|
-| **macOS 14.2+** | Process Tap + AudioUse Virtual Mic/Sink | ✅ 测试配置中的微信 4.2 / Phone 已真机验证 |
+| **macOS 14.2+** | Process Tap + 两组 AudioUse Mic/Sink；`desktop_voice` | ✅ 已记录测试配置中微信 / Apple 电话 ↔ Codex 原生 Voice 真机验证 |
 | **Windows 11 build 20348+** | WASAPI 进程抓音 + VB-CABLE | 🧪 已实现、CI/单测通过；真实通话待测 |
 | **Linux** | 网关 + CLI/MCP + USB 端点传输 | 已实现；USB 真实通话待验证；原生抓音规划中 |
 | **iOS USB-C** | 可选 StickS3 USB 耳麦桥 | ✅ 已测试 iPhone 的蜂窝 / 微信路径通过 |
@@ -219,7 +231,7 @@ audio-use providers --json
 
 ## 开发与贡献
 
-[项目状态](docs/PROJECT-STATUS.md)包含详细配置、验证命令与待完成工作。包版本仍为 **0.4.0**；v0.5 是产品架构版本。扩展支持范围前，应逐项验证新增端点和应用组合。
+[项目状态](docs/PROJECT-STATUS.md)包含 v0.5.0 详细配置、验证命令与待完成工作。包版本现为 **0.5.0**，与 v0.5 产品架构对齐。扩展支持范围前，应逐项验证新增端点和应用组合。
 
 <details>
 <summary><strong>文档导航</strong></summary>
