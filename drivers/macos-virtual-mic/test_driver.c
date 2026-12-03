@@ -436,15 +436,17 @@ static void test_pair_io_and_clock(AudioObjectID mic, AudioObjectID sink) {
     for (int i = 0; i < 2; ++i) assert(gInterface.RemoveDeviceClient(DRIVER, mic, &clients[i]) == 0);
 }
 static void pair_write(AudioObjectID sink, Float32 sample) {
+    const AudioServerPlugInIOCycleInfo cycle = {0};
     Float32 stereo[128];
     for (size_t i = 0; i < sizeof(stereo) / sizeof(stereo[0]); ++i) stereo[i] = sample;
     assert(gInterface.DoIOOperation(DRIVER, sink, sink + 1, 10,
-        kAudioServerPlugInIOOperationWriteMix, 64, NULL, stereo, NULL) == 0);
+        kAudioServerPlugInIOOperationWriteMix, 64, &cycle, stereo, NULL) == 0);
 }
 static void assert_pair_read(AudioObjectID mic, Float32 expected) {
+    const AudioServerPlugInIOCycleInfo cycle = {0};
     Float32 mono[64];
     assert(gInterface.DoIOOperation(DRIVER, mic, mic + 1, 10,
-        kAudioServerPlugInIOOperationReadInput, 64, NULL, mono, NULL) == 0);
+        kAudioServerPlugInIOOperationReadInput, 64, &cycle, mono, NULL) == 0);
     for (size_t i = 0; i < sizeof(mono) / sizeof(mono[0]); ++i) assert(mono[i] == expected);
 }
 static void test_dual_pair_isolation(void) {
