@@ -150,6 +150,52 @@ class DoctorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("Install BlackHole" in action["message"] for action in report["next_actions"]))
         self.assertTrue(any("Select the virtual microphone" in action["message"] for action in report["next_actions"]))
 
+    async def test_audiouse_dual_pairs_and_voice_name_or_uid(self):
+        self.use_platform("Darwin", "26.3.0", "27.3")
+        self.fake_http()
+        original = [
+            doctor._AudioDevice("AudioUse Virtual Mic", "AudioUseVirtualMic_UID", "recording"),
+            doctor._AudioDevice("AudioUse Virtual Sink", "AudioUseVirtualSink_UID", "playback"),
+        ]
+        for mic_name, mic_uid, sink_name, sink_uid in (
+            ("AudioUse Voice Mic", "AudioUseVoiceMic_UID", "AudioUse Voice Sink", "AudioUseVoiceSink_UID"),
+            ("AUDIOUSE VOICE MIC", "other-mic", "AUDIOUSE VOICE SINK", "other-sink"),
+            ("renamed mic", "AudioUseVoiceMic_UID", "renamed sink", "AudioUseVoiceSink_UID"),
+        ):
+            voice = [doctor._AudioDevice(mic_name, mic_uid, "recording"),
+                     doctor._AudioDevice(sink_name, sink_uid, "playback")]
+            for devices in (voice, original + voice):
+                with self.subTest(devices=devices), patch.object(doctor, "_mac_devices", return_value=devices):
+                    report = await doctor.diagnose()
+                desktop = report["desktop"]
+                self.assertIs(desktop["virtual_microphone"], True)
+                self.assertEqual([(d["id"], d["driver"], d["direction"]) for d in desktop["virtual_devices"]],
+                                 [(d.id, "audiouse", "input" if d.direction == "recording" else "output")
+                                  for d in devices])
+                self.assertIn("AudioUse Voice Mic", desktop["routing_hint"])
+                self.assertIn("AudioUse Voice Sink", desktop["routing_hint"])
+                self.assertEqual("AudioUse Virtual Mic" in desktop["routing_hint"], len(devices) == 4)
+                self.assertFalse(any("Install BlackHole" in a["message"] for a in report["next_actions"]))
+
+    async def test_audiouse_voice_partial_wrong_direction_and_mixed_pairs(self):
+        self.use_platform("Darwin", "26.3.0", "27.3")
+        self.fake_http()
+        for devices, microphone, directions in (
+            ([doctor._AudioDevice("AudioUse Voice Mic", "AudioUseVoiceMic_UID", "recording")], True, ["input"]),
+            ([doctor._AudioDevice("AudioUse Voice Sink", "AudioUseVoiceSink_UID", "playback")], False, ["output"]),
+            ([doctor._AudioDevice("AudioUse Voice Mic", "AudioUseVoiceMic_UID", "duplex"),
+              doctor._AudioDevice("AudioUse Voice Sink", "AudioUseVoiceSink_UID", "recording"),
+              doctor._AudioDevice("AudioUse Voice Mic Preview", "other", "recording")], False, []),
+            ([doctor._AudioDevice("AudioUse Virtual Mic", "AudioUseVirtualMic_UID", "recording"),
+              doctor._AudioDevice("AudioUse Voice Sink", "AudioUseVoiceSink_UID", "playback")], True, ["input", "output"]),
+        ):
+            with self.subTest(devices=devices), patch.object(doctor, "_mac_devices", return_value=devices):
+                report = await doctor.diagnose()
+            desktop = report["desktop"]
+            self.assertIs(desktop["virtual_microphone"], microphone)
+            self.assertEqual([d["direction"] for d in desktop["virtual_devices"]], directions)
+            self.assertNotIn("AudioUse", desktop["routing_hint"])
+
     async def test_windows_vb_cable_route_uses_render_then_capture(self):
         self.use_platform("Windows", "11", "10.0.20348")
         self.fake_http()

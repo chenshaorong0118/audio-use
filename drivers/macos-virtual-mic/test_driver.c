@@ -79,7 +79,7 @@ static void assert_unknown_address(AudioObjectID object, const AudioObjectProper
     assert(gInterface.SetPropertyData(DRIVER, object, 0, a, 0, NULL, sizeof(value), &value) == kAudioHardwareUnknownPropertyError);
 }
 static void assert_format(AudioObjectID object, const AudioStreamBasicDescription *format) {
-    UInt32 channels = object == Mic || object == MicStream ? 1 : 2;
+    UInt32 channels = (object == Mic || object == MicStream || object == VoiceMic || object == VoiceMicStream) ? 1 : 2;
     assert(format->mSampleRate == 48000.0 && format->mFormatID == kAudioFormatLinearPCM);
     assert(format->mFormatFlags == (kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked));
     assert(format->mBitsPerChannel == 32 && format->mChannelsPerFrame == channels);
@@ -87,13 +87,24 @@ static void assert_format(AudioObjectID object, const AudioStreamBasicDescriptio
     assert(format->mBytesPerFrame == channels * sizeof(Float32));
 }
 static void test_metadata(void) {
-    AudioObjectID ids[3];
+    AudioObjectID ids[4];
     assert(read_property(1, kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal,
-                          sizeof(ids), ids) == 2 * sizeof(AudioObjectID));
-    assert(ids[0] == Mic && ids[1] == Sink);
-    for (AudioObjectID device = Mic; device <= Sink; device += Sink - Mic) {
+                          sizeof(ids), ids) == 4 * sizeof(AudioObjectID));
+    assert(ids[0] == Mic && ids[1] == Sink && ids[2] == VoiceMic && ids[3] == VoiceSink);
+    assert(read_property(1, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal,
+                         sizeof(ids), ids) == sizeof(ids));
+    assert(ids[0] == Mic && ids[1] == Sink && ids[2] == VoiceMic && ids[3] == VoiceSink);
+    AudioObjectPropertyAddress owned = {kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, 0};
+    AudioClassID deviceClass = kAudioDeviceClassID;
+    UInt32 listSize, listUsed;
+    assert(gInterface.GetPropertyDataSize(DRIVER, 1, 0, &owned, sizeof(deviceClass), &deviceClass, &listSize) == 0);
+    assert(listSize == sizeof(ids));
+    assert(gInterface.GetPropertyData(DRIVER, 1, 0, &owned, sizeof(deviceClass), &deviceClass,
+                                     sizeof(ids), &listUsed, ids) == 0 && listUsed == sizeof(ids));
+    assert(ids[0] == Mic && ids[1] == Sink && ids[2] == VoiceMic && ids[3] == VoiceSink);
+    for (AudioObjectID device = Mic; device <= VoiceSink; device += 4) {
         AudioObjectPropertyScope active = scope_for(device);
-        AudioObjectPropertyScope opposite = device == Mic ? kAudioObjectPropertyScopeOutput : kAudioObjectPropertyScopeInput;
+        AudioObjectPropertyScope opposite = is_mic(device) ? kAudioObjectPropertyScopeOutput : kAudioObjectPropertyScopeInput;
         assert(read_property(device, kAudioDevicePropertyStreams, active, sizeof(ids), ids) == sizeof(AudioObjectID));
         assert(ids[0] == device + 1);
         assert(read_property(device, kAudioDevicePropertyStreams, opposite, sizeof(ids), ids) == 0);
@@ -127,7 +138,7 @@ static void test_metadata(void) {
         assert(stereo[0] == 1 && stereo[1] == channels_for(device));
         AudioChannelLayout layout;
         read_property(device, kAudioDevicePropertyPreferredChannelLayout, active, sizeof(layout), &layout);
-        assert(layout.mChannelLayoutTag == (device == Mic ? kAudioChannelLayoutTag_Mono : kAudioChannelLayoutTag_Stereo));
+        assert(layout.mChannelLayoutTag == (is_mic(device) ? kAudioChannelLayoutTag_Mono : kAudioChannelLayoutTag_Stereo));
         AudioStreamBasicDescription format;
         read_property(device + 1, kAudioStreamPropertyPhysicalFormat, kAudioObjectPropertyScopeGlobal, sizeof(format), &format);
         assert(format.mSampleRate == 48000 && format.mChannelsPerFrame == channels_for(device));
@@ -138,11 +149,11 @@ static void test_metadata(void) {
         assert(gInterface.SetPropertyData(DRIVER, device + 1, 0, &a, 0, NULL, sizeof(format), &format) == kAudioDeviceUnsupportedFormatError);
         Boolean willDo, inPlace;
         assert(gInterface.WillDoIOOperation(DRIVER, device, 0, kAudioServerPlugInIOOperationReadInput, &willDo, &inPlace) == 0);
-        assert(willDo == (device == Mic) && inPlace);
+        assert(willDo == (is_mic(device)) && inPlace);
         assert(gInterface.WillDoIOOperation(DRIVER, device, 0, kAudioServerPlugInIOOperationWriteMix, &willDo, &inPlace) == 0);
-        assert(willDo == (device == Sink) && inPlace);
+        assert(willDo == (is_sink(device)) && inPlace);
     }
-    for (AudioObjectID object = 1; object <= SinkMute; ++object) {
+    for (AudioObjectID object = 1; object <= VoiceSinkMute; ++object) {
         CFStringRef name;
         read_property(object, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, sizeof(name), &name);
         assert(CFGetTypeID(name) == CFStringGetTypeID());
@@ -150,12 +161,36 @@ static void test_metadata(void) {
         read_property(object, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, sizeof(ids), ids);
         assert(read_uint(object, kAudioObjectPropertyClass, kAudioObjectPropertyScopeGlobal) == class_for(object));
         assert(read_uint(object, kAudioObjectPropertyBaseClass, kAudioObjectPropertyScopeGlobal) == base_class_for(object));
+        assert(read_uint(object, kAudioObjectPropertyOwner, kAudioObjectPropertyScopeGlobal) ==
+               (object == 1 ? kAudioObjectUnknown : is_device(object) ? 1 : device_for(object)));
     }
     AudioObjectPropertyAddress a = {kAudioPlugInPropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, 0};
-    CFStringRef uid = CFSTR("AudioUseVirtualMic_UID");
     UInt32 used;
     AudioObjectID translated;
-    assert(gInterface.GetPropertyData(DRIVER, 1, 0, &a, sizeof(uid), &uid, sizeof(translated), &used, &translated) == 0 && translated == Mic);
+    const struct { AudioObjectID device; CFStringRef name, uid, model; } expected[] = {
+        {Mic, CFSTR("AudioUse Virtual Mic"), CFSTR("AudioUseVirtualMic_UID"), CFSTR("AudioUseVirtualMic_ModelUID")},
+        {Sink, CFSTR("AudioUse Virtual Sink"), CFSTR("AudioUseVirtualSink_UID"), CFSTR("AudioUseVirtualSink_ModelUID")},
+        {VoiceMic, CFSTR("AudioUse Voice Mic"), CFSTR("AudioUseVoiceMic_UID"), CFSTR("AudioUseVoiceMic_ModelUID")},
+        {VoiceSink, CFSTR("AudioUse Voice Sink"), CFSTR("AudioUseVoiceSink_UID"), CFSTR("AudioUseVoiceSink_ModelUID")}
+    };
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
+        assert(gInterface.GetPropertyData(DRIVER, 1, 0, &a, sizeof(CFStringRef), &expected[i].uid,
+                                         sizeof(translated), &used, &translated) == 0);
+        assert(translated == expected[i].device && used == sizeof(translated));
+        const AudioObjectPropertySelector selectors[] = {
+            kAudioObjectPropertyName, kAudioDevicePropertyDeviceUID, kAudioDevicePropertyModelUID
+        };
+        const CFStringRef strings[] = {expected[i].name, expected[i].uid, expected[i].model};
+        for (size_t j = 0; j < sizeof(selectors) / sizeof(selectors[0]); ++j) {
+            CFStringRef value;
+            read_property(expected[i].device, selectors[j], kAudioObjectPropertyScopeGlobal, sizeof(value), &value);
+            assert(CFEqual(value, strings[j]));
+            CFRelease(value);
+        }
+    }
+    CFStringRef unknown = CFSTR("unknown");
+    assert(gInterface.GetPropertyData(DRIVER, 1, 0, &a, sizeof(unknown), &unknown,
+                                     sizeof(translated), &used, &translated) == 0 && translated == kAudioObjectUnknown);
     a.mSelector = 'nope';
     assert(!gInterface.HasProperty(DRIVER, Mic, 0, &a));
     assert(gInterface.GetPropertyDataSize(DRIVER, Mic, 0, &a, 0, NULL, &used) == kAudioHardwareUnknownPropertyError);
@@ -164,15 +199,19 @@ static void test_metadata(void) {
     assert(gInterface.GetPropertyData(DRIVER, Mic, 0, &a, 0, NULL, 1, &used, &translated) == kAudioHardwareBadPropertySizeError);
 }
 static void test_configuration(void) {
-    UInt32 frames = 1024;
-    write_property(Mic, kAudioDevicePropertyBufferFrameSize, sizeof(frames), &frames);
-    assert(requested_device == Mic && requested_action == frames);
-    assert(read_uint(Mic, kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal) == 512);
-    assert(gInterface.AbortDeviceConfigurationChange(DRIVER, Mic, requested_action, NULL) == 0);
-    assert(read_uint(Mic, kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal) == 512);
-    assert(gInterface.PerformDeviceConfigurationChange(DRIVER, Mic, requested_action, NULL) == 0);
-    assert(read_uint(Mic, kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal) == 1024);
-    assert(read_uint(Sink, kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal) == 512);
+    for (AudioObjectID device = Mic; device <= VoiceSink; device += 4) {
+        UInt32 frames = 1024;
+        write_property(device, kAudioDevicePropertyBufferFrameSize, sizeof(frames), &frames);
+        assert(requested_device == device && requested_action == frames);
+        assert(read_uint(device, kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal) == 512);
+        assert(gInterface.AbortDeviceConfigurationChange(DRIVER, device, requested_action, NULL) == 0);
+        assert(read_uint(device, kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal) == 512);
+        assert(gInterface.PerformDeviceConfigurationChange(DRIVER, device, requested_action, NULL) == 0);
+        for (AudioObjectID other = Mic; other <= VoiceSink; other += 4)
+            assert(read_uint(other, kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal) ==
+                   (other == device ? frames : 512));
+        assert(gInterface.PerformDeviceConfigurationChange(DRIVER, device, 512, NULL) == 0);
+    }
 }
 static void test_device_scopes(void) {
     const AudioObjectPropertyScope scopes[] = {
@@ -180,11 +219,11 @@ static void test_device_scopes(void) {
         kAudioObjectPropertyScopeOutput, kAudioObjectPropertyScopeWildcard
     };
     const AudioObjectPropertyElement elements[] = {kAudioObjectPropertyElementMain, kAudioObjectPropertyElementWildcard};
-    for (AudioObjectID device = Mic; device <= Sink; device += Sink - Mic) {
+    for (AudioObjectID device = Mic; device <= VoiceSink; device += 4) {
         for (size_t s = 0; s < sizeof(scopes) / sizeof(scopes[0]); ++s) {
             for (size_t e = 0; e < sizeof(elements) / sizeof(elements[0]); ++e) {
                 AudioObjectPropertyAddress a = {kAudioDevicePropertyBufferFrameSize, scopes[s], elements[e]};
-                Boolean active = scopes[s] != (device == Mic ? kAudioObjectPropertyScopeOutput : kAudioObjectPropertyScopeInput);
+                Boolean active = scopes[s] != (is_mic(device) ? kAudioObjectPropertyScopeOutput : kAudioObjectPropertyScopeInput);
                 UInt32 original, frames = 256 + (UInt32)(s * 128 + e * 64);
                 read_address(device, &a, sizeof(original), &original);
                 /* The host must approve the change before any scope sees it. */
@@ -242,7 +281,7 @@ static void test_device_scopes(void) {
                     a.mSelector = strings[i];
                     read_only_address(device, &a, sizeof(value), &value);
                     CFStringRef expected = i == 0 ? uid_for(device) :
-                        device == Mic ? CFSTR("AudioUseVirtualMic_ModelUID") : CFSTR("AudioUseVirtualSink_ModelUID");
+                        model_uid_for(device);
                     assert(CFEqual(value, expected));
                     CFRelease(value);
                 }
@@ -259,7 +298,7 @@ static void test_device_scopes(void) {
                     kAudioDevicePropertyStreams, kAudioObjectPropertyControlList, kAudioObjectPropertyOwnedObjects
                 };
                 for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); ++i) {
-                    AudioObjectID ids[3];
+                    AudioObjectID ids[4];
                     a.mSelector = lists[i];
                     UInt32 count = read_only_address(device, &a, sizeof(ids), ids) / sizeof(AudioObjectID);
                     assert(count == (active ? i + 1 : 0));
@@ -272,7 +311,7 @@ static void test_device_scopes(void) {
 }
 static void test_stream_scopes(void) {
     const AudioObjectPropertyElement elements[] = {kAudioObjectPropertyElementMain, kAudioObjectPropertyElementWildcard};
-    for (AudioObjectID device = Mic; device <= Sink; device += Sink - Mic) {
+    for (AudioObjectID device = Mic; device <= VoiceSink; device += 4) {
         AudioObjectID stream = device + 1;
         const AudioObjectPropertyScope scopes[] = {
             kAudioObjectPropertyScopeGlobal, scope_for(device), kAudioObjectPropertyScopeWildcard
@@ -310,9 +349,9 @@ static void test_stream_scopes(void) {
                     assert(format.mSampleRateRange.mMinimum == 48000.0 && format.mSampleRateRange.mMaximum == 48000.0);
                 }
                 const struct { AudioObjectPropertySelector selector; UInt32 value; } values[] = {
-                    {kAudioStreamPropertyDirection, device == Mic}, {kAudioStreamPropertyLatency, 0},
+                    {kAudioStreamPropertyDirection, is_mic(device)}, {kAudioStreamPropertyLatency, 0},
                     {kAudioStreamPropertyIsActive, 1}, {kAudioStreamPropertyStartingChannel, 1},
-                    {kAudioStreamPropertyTerminalType, device == Mic ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker}
+                    {kAudioStreamPropertyTerminalType, is_mic(device) ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker}
                 };
                 for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
                     a.mSelector = values[i].selector;
@@ -329,7 +368,7 @@ static void test_stream_scopes(void) {
             };
             for (size_t i = 0; i < sizeof(selectors) / sizeof(selectors[0]); ++i) {
                 AudioObjectID object = i == 9 ? device : stream;
-                AudioObjectPropertyAddress a = {selectors[i], device == Mic ? kAudioObjectPropertyScopeOutput : kAudioObjectPropertyScopeInput, elements[e]};
+                AudioObjectPropertyAddress a = {selectors[i], is_mic(device) ? kAudioObjectPropertyScopeOutput : kAudioObjectPropertyScopeInput, elements[e]};
                 assert_unknown_address(object, &a);
                 a.mScope = 'nope';
                 assert_unknown_address(object, &a);
@@ -340,61 +379,147 @@ static void test_stream_scopes(void) {
         }
     }
 }
-static void test_io_and_clock(void) {
+static void test_pair_io_and_clock(AudioObjectID mic, AudioObjectID sink) {
     AudioServerPlugInClientInfo clients[2] = {{.mClientID = 10}, {.mClientID = 11}};
     for (int i = 0; i < 2; ++i) {
-        assert(gInterface.AddDeviceClient(DRIVER, Mic, &clients[i]) == 0);
-        assert(gInterface.StartIO(DRIVER, Mic, clients[i].mClientID) == 0);
-        assert(gInterface.StartIO(DRIVER, Sink, clients[i].mClientID) == 0);
+        assert(gInterface.AddDeviceClient(DRIVER, mic, &clients[i]) == 0);
+        assert(gInterface.StartIO(DRIVER, mic, clients[i].mClientID) == 0);
+        assert(gInterface.StartIO(DRIVER, sink, clients[i].mClientID) == 0);
     }
-    assert(atomic_load(&gRunning[0]) == 2 && atomic_load(&gRunning[1]) == 2);
+    assert(atomic_load(&gRunning[device_index(mic)]) == 2 && atomic_load(&gRunning[device_index(sink)]) == 2);
     Float64 sample1, sample2;
     UInt64 host1, host2, seed1, seed2;
-    assert(gInterface.GetZeroTimeStamp(DRIVER, Mic, 10, &sample1, &host1, &seed1) == 0);
+    assert(gInterface.GetZeroTimeStamp(DRIVER, mic, 10, &sample1, &host1, &seed1) == 0);
     usleep(360000); /* Cross a real 16384-frame / 48kHz clock period. */
-    assert(gInterface.GetZeroTimeStamp(DRIVER, Sink, 11, &sample2, &host2, &seed2) == 0);
+    assert(gInterface.GetZeroTimeStamp(DRIVER, sink, 11, &sample2, &host2, &seed2) == 0);
     assert(sample2 > sample1 && host2 > host1 && seed1 == seed2);
     assert(fabs((double)(host2 - host1) / (sample2 - sample1) - gTicksPerFrame) < 1.0);
     const AudioServerPlugInIOCycleInfo cycle = {0};
     Float32 output[128], input[64];
     for (int i = 0; i < 64; ++i) { output[2 * i] = 0.25f; output[2 * i + 1] = 0.75f; }
     Float32 gain = 0.5f;
-    write_property(SinkVolume, kAudioLevelControlPropertyScalarValue, sizeof(gain), &gain);
-    write_property(MicVolume, kAudioLevelControlPropertyScalarValue, sizeof(gain), &gain);
-    assert(gInterface.DoIOOperation(DRIVER, Sink, SinkStream, 10, kAudioServerPlugInIOOperationWriteMix, 64, &cycle, output, NULL) == 0);
-    assert(gInterface.DoIOOperation(DRIVER, Mic, MicStream, 10, kAudioServerPlugInIOOperationReadInput, 64, &cycle, input, NULL) == 0);
+    write_property(sink + 2, kAudioLevelControlPropertyScalarValue, sizeof(gain), &gain);
+    write_property(mic + 2, kAudioLevelControlPropertyScalarValue, sizeof(gain), &gain);
+    assert(gInterface.DoIOOperation(DRIVER, sink, sink + 1, 10, kAudioServerPlugInIOOperationWriteMix, 64, &cycle, output, NULL) == 0);
+    assert(gInterface.DoIOOperation(DRIVER, mic, mic + 1, 10, kAudioServerPlugInIOOperationReadInput, 64, &cycle, input, NULL) == 0);
     for (int i = 0; i < 64; ++i) assert(input[i] == 0.125f);
-    for (AudioObjectID mute = MicMute; mute <= SinkMute; mute += SinkMute - MicMute) {
+    for (AudioObjectID mute = mic + 3; mute <= sink + 3; mute += sink - mic) {
         UInt32 value = 1;
         write_property(mute, kAudioBooleanControlPropertyValue, sizeof(value), &value);
-        assert(gInterface.DoIOOperation(DRIVER, Sink, SinkStream, 10, kAudioServerPlugInIOOperationWriteMix, 64, &cycle, output, NULL) == 0);
-        assert(gInterface.DoIOOperation(DRIVER, Mic, MicStream, 10, kAudioServerPlugInIOOperationReadInput, 64, &cycle, input, NULL) == 0);
+        assert(gInterface.DoIOOperation(DRIVER, sink, sink + 1, 10, kAudioServerPlugInIOOperationWriteMix, 64, &cycle, output, NULL) == 0);
+        assert(gInterface.DoIOOperation(DRIVER, mic, mic + 1, 10, kAudioServerPlugInIOOperationReadInput, 64, &cycle, input, NULL) == 0);
         for (int i = 0; i < 64; ++i) assert(input[i] == 0);
         value = 0;
         write_property(mute, kAudioBooleanControlPropertyValue, sizeof(value), &value);
     }
     Float32 db = -6.0f;
-    write_property(MicVolume, kAudioLevelControlPropertyDecibelValue, sizeof(db), &db);
+    write_property(mic + 2, kAudioLevelControlPropertyDecibelValue, sizeof(db), &db);
     Float32 returned;
-    read_property(MicVolume, kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, sizeof(returned), &returned);
+    read_property(mic + 2, kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, sizeof(returned), &returned);
     assert(fabsf(returned - db) < 0.0001f && notifications >= 8);
-    assert(gInterface.StopIO(DRIVER, Mic, 10) == 0);
-    assert(gInterface.StopIO(DRIVER, Sink, 10) == 0);
-    assert(read_uint(Mic, kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal) == 1);
-    assert(read_uint(Sink, kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal) == 1);
-    assert(gInterface.StopIO(DRIVER, Mic, 11) == 0);
-    assert(gInterface.StopIO(DRIVER, Sink, 11) == 0);
-    assert(gInterface.StopIO(DRIVER, Mic, 11) == kAudioHardwareIllegalOperationError);
-    assert(read_uint(Sink, kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal) == 0);
-    assert(gInterface.StartIO(DRIVER, Sink, 10) == 0);
-    assert(gInterface.DoIOOperation(DRIVER, Sink, SinkStream, 10, kAudioServerPlugInIOOperationWriteMix, 64, &cycle, output, NULL) == 0);
-    assert(gInterface.StartIO(DRIVER, Mic, 10) == 0); /* Discards pre-session audio. */
-    assert(gInterface.DoIOOperation(DRIVER, Mic, MicStream, 10, kAudioServerPlugInIOOperationReadInput, 64, &cycle, input, NULL) == 0);
+    assert(gInterface.StopIO(DRIVER, mic, 10) == 0);
+    assert(gInterface.StopIO(DRIVER, sink, 10) == 0);
+    assert(read_uint(mic, kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal) == 1);
+    assert(read_uint(sink, kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal) == 1);
+    assert(gInterface.StopIO(DRIVER, mic, 11) == 0);
+    assert(gInterface.StopIO(DRIVER, sink, 11) == 0);
+    assert(gInterface.StopIO(DRIVER, mic, 11) == kAudioHardwareIllegalOperationError);
+    assert(read_uint(sink, kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal) == 0);
+    assert(gInterface.StartIO(DRIVER, sink, 10) == 0);
+    assert(gInterface.DoIOOperation(DRIVER, sink, sink + 1, 10, kAudioServerPlugInIOOperationWriteMix, 64, &cycle, output, NULL) == 0);
+    assert(gInterface.StartIO(DRIVER, mic, 10) == 0); /* Discards pre-session audio. */
+    assert(gInterface.DoIOOperation(DRIVER, mic, mic + 1, 10, kAudioServerPlugInIOOperationReadInput, 64, &cycle, input, NULL) == 0);
     for (int i = 0; i < 64; ++i) assert(input[i] == 0);
-    assert(gInterface.GetZeroTimeStamp(DRIVER, Mic, 10, &sample2, &host2, &seed2) == 0 && seed2 != seed1);
+    assert(gInterface.GetZeroTimeStamp(DRIVER, mic, 10, &sample2, &host2, &seed2) == 0 && seed2 != seed1);
+    assert(gInterface.StopIO(DRIVER, mic, 10) == 0);
+    assert(gInterface.StopIO(DRIVER, sink, 10) == 0);
+    for (int i = 0; i < 2; ++i) assert(gInterface.RemoveDeviceClient(DRIVER, mic, &clients[i]) == 0);
+}
+static void pair_write(AudioObjectID sink, Float32 sample) {
+    Float32 stereo[128];
+    for (size_t i = 0; i < sizeof(stereo) / sizeof(stereo[0]); ++i) stereo[i] = sample;
+    assert(gInterface.DoIOOperation(DRIVER, sink, sink + 1, 10,
+        kAudioServerPlugInIOOperationWriteMix, 64, NULL, stereo, NULL) == 0);
+}
+static void assert_pair_read(AudioObjectID mic, Float32 expected) {
+    Float32 mono[64];
+    assert(gInterface.DoIOOperation(DRIVER, mic, mic + 1, 10,
+        kAudioServerPlugInIOOperationReadInput, 64, NULL, mono, NULL) == 0);
+    for (size_t i = 0; i < sizeof(mono) / sizeof(mono[0]); ++i) assert(mono[i] == expected);
+}
+static void test_dual_pair_isolation(void) {
+    /* Reset through HAL controls; earlier per-pair tests changed the gains. */
+    Float32 unity = 1.0f, half = 0.5f;
+    UInt32 unmuted = 0, muted = 1;
+    for (AudioObjectID device = Mic; device <= VoiceSink; device += 4) {
+        write_property(device + 2, kAudioLevelControlPropertyScalarValue, sizeof(unity), &unity);
+        write_property(device + 3, kAudioBooleanControlPropertyValue, sizeof(unmuted), &unmuted);
+    }
+    /* Starting group 0 while only group 1 is running must preserve the clock. */
+    assert(gInterface.StartIO(DRIVER, VoiceSink, 10) == 0);
+    UInt64 anchor = atomic_load(&gAnchor), seed = atomic_load(&gSeed);
+    assert(gInterface.StartIO(DRIVER, VoiceMic, 10) == 0);
+    assert(gInterface.StartIO(DRIVER, Mic, 10) == 0);
+    assert(gInterface.StartIO(DRIVER, Sink, 10) == 0);
+    assert(atomic_load(&gAnchor) == anchor && atomic_load(&gSeed) == seed);
+    for (AudioObjectID device = Mic; device <= VoiceSink; device += 4) {
+        Float64 sample;
+        UInt64 hostTime, deviceSeed;
+        assert(gInterface.GetZeroTimeStamp(DRIVER, device, 10, &sample, &hostTime, &deviceSeed) == 0);
+        assert(deviceSeed == seed && hostTime >= anchor && sample >= 0);
+    }
+    pair_write(Sink, 0.5f);
+    pair_write(VoiceSink, -0.25f);
+    assert_pair_read(Mic, 0.5f);
+    assert_pair_read(VoiceMic, -0.25f);
+    assert_pair_read(Mic, 0.0f);
+    assert_pair_read(VoiceMic, 0.0f);
+
+    pair_write(Sink, 0.5f);
+    assert(gInterface.StopIO(DRIVER, VoiceMic, 10) == 0);
+    pair_write(VoiceSink, -0.25f);
+    assert(gInterface.StartIO(DRIVER, VoiceMic, 10) == 0);
+    assert(au_ring_queued(&gRing[0]) == 64 && au_ring_queued(&gRing[1]) == 0);
+    assert_pair_read(Mic, 0.5f);
+    assert_pair_read(VoiceMic, 0.0f);
+    assert(atomic_load(&gAnchor) == anchor && atomic_load(&gSeed) == seed);
+
+    pair_write(VoiceSink, -0.25f);
     assert(gInterface.StopIO(DRIVER, Mic, 10) == 0);
-    assert(gInterface.StopIO(DRIVER, Sink, 10) == 0);
-    for (int i = 0; i < 2; ++i) assert(gInterface.RemoveDeviceClient(DRIVER, Mic, &clients[i]) == 0);
+    pair_write(Sink, 0.5f);
+    assert(gInterface.StartIO(DRIVER, Mic, 10) == 0);
+    assert_pair_read(Mic, 0.0f);
+    assert_pair_read(VoiceMic, -0.25f);
+
+    /* An additional mic client must not discard its group's unread samples. */
+    pair_write(VoiceSink, -0.25f);
+    assert(gInterface.StartIO(DRIVER, VoiceMic, 11) == 0);
+    assert_pair_read(VoiceMic, -0.25f);
+    assert(gInterface.StopIO(DRIVER, VoiceMic, 11) == 0);
+
+    for (AudioObjectID device = VoiceMic; device <= VoiceSink; device += 4) {
+        write_property(device + 2, kAudioLevelControlPropertyScalarValue, sizeof(half), &half);
+        pair_write(Sink, 0.5f);
+        pair_write(VoiceSink, -0.25f);
+        assert_pair_read(Mic, 0.5f);
+        assert_pair_read(VoiceMic, -0.125f);
+        write_property(device + 3, kAudioBooleanControlPropertyValue, sizeof(muted), &muted);
+        pair_write(Sink, 0.5f);
+        pair_write(VoiceSink, -0.25f);
+        assert_pair_read(Mic, 0.5f);
+        assert_pair_read(VoiceMic, 0.0f);
+        for (AudioObjectID original = Mic; original <= Sink; original += 4) {
+            Float32 gain;
+            read_property(original + 2, kAudioLevelControlPropertyScalarValue,
+                          kAudioObjectPropertyScopeGlobal, sizeof(gain), &gain);
+            assert(gain == unity);
+            assert(read_uint(original + 3, kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal) == 0);
+        }
+        write_property(device + 3, kAudioBooleanControlPropertyValue, sizeof(unmuted), &unmuted);
+        write_property(device + 2, kAudioLevelControlPropertyScalarValue, sizeof(unity), &unity);
+    }
+    for (AudioObjectID device = Mic; device <= VoiceSink; device += 4)
+        assert(gInterface.StopIO(DRIVER, device, 10) == 0);
 }
 int main(void) {
     assert(AudioUse_Create(NULL, kAudioServerPlugInTypeUUID) == DRIVER);
@@ -407,7 +532,9 @@ int main(void) {
     test_configuration();
     test_device_scopes();
     test_stream_scopes();
-    test_io_and_clock();
-    puts("test_driver: passed (HAL metadata, device/stream scopes and wildcards, configuration, controls, multi-client IO, shared advancing clock)");
+    test_pair_io_and_clock(Mic, Sink);
+    test_pair_io_and_clock(VoiceMic, VoiceSink);
+    test_dual_pair_isolation();
+    puts("test_driver: passed (HAL metadata, device/stream scopes and wildcards, configuration, controls, multi-client IO, shared advancing clock, dual-pair isolation)");
     return 0;
 }

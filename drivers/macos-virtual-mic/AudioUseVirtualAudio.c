@@ -16,41 +16,55 @@
 #include "ring_buffer.h"
 
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "32-bit atomics must be lock-free");
-enum { Mic = 2, MicStream, MicVolume, MicMute, Sink, SinkStream, SinkVolume, SinkMute };
+enum {
+    Mic = 2, MicStream, MicVolume, MicMute, Sink, SinkStream, SinkVolume, SinkMute,
+    VoiceMic, VoiceMicStream, VoiceMicVolume, VoiceMicMute,
+    VoiceSink, VoiceSinkStream, VoiceSinkVolume, VoiceSinkMute
+};
 enum { TimestampPeriod = 16384, MinFrames = 64, MaxFrames = 4096 };
 static const Float64 SampleRate = 48000.0;
 static AudioServerPlugInHostRef gHost;
 static pthread_mutex_t gState = PTHREAD_MUTEX_INITIALIZER;
 static UInt32 gReferences;
-static _Atomic UInt32 gRunning[2];
-static _Atomic UInt32 gBufferFrames[2] = {512, 512};
+static _Atomic UInt32 gRunning[4];
+static _Atomic UInt32 gBufferFrames[4] = {512, 512, 512, 512};
 /* Store float bits in explicitly lock-free integer atomics. */
-static _Atomic UInt32 gVolume[2] = {0x3f800000, 0x3f800000};
-static _Atomic UInt32 gMute[2];
+static _Atomic UInt32 gVolume[4] = {0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000};
+static _Atomic UInt32 gMute[4];
 static _Atomic unsigned long long gAnchor;
 static _Atomic unsigned long long gSeed = 1;
 static double gTicksPerFrame;
-static AURing gRing;
+static AURing gRing[2];
 static AudioServerPlugInDriverInterface gInterface;
 static AudioServerPlugInDriverInterface *gInterfacePointer = &gInterface;
 #define DRIVER (&gInterfacePointer)
 
-static int device_index(AudioObjectID object) { return object == Mic ? 0 : 1; }
-static Boolean is_device(AudioObjectID object) { return object == Mic || object == Sink; }
-static Boolean is_stream(AudioObjectID object) { return object == MicStream || object == SinkStream; }
-static Boolean is_volume(AudioObjectID object) { return object == MicVolume || object == SinkVolume; }
-static Boolean is_mute(AudioObjectID object) { return object == MicMute || object == SinkMute; }
-static Boolean valid_object(AudioObjectID object) { return object >= 1 && object <= SinkMute; }
-static AudioObjectID device_for(AudioObjectID object) { return object >= Sink ? Sink : Mic; }
+/* Called only with validated device/child IDs (the plug-in is index 0). */
+static int device_index(AudioObjectID object) { return object < Mic ? 0 : (int)((object - Mic) / 4); }
+static int pair_index(AudioObjectID object) { return device_index(object) / 2; }
+static AudioObjectID device_for(AudioObjectID object) { return Mic + 4 * device_index(object); }
+static Boolean is_mic(AudioObjectID object) { return object == Mic || object == VoiceMic; }
+static Boolean is_sink(AudioObjectID object) { return object == Sink || object == VoiceSink; }
+static Boolean is_device(AudioObjectID object) { return is_mic(object) || is_sink(object); }
+static Boolean is_stream(AudioObjectID object) {
+    return object == MicStream || object == SinkStream || object == VoiceMicStream || object == VoiceSinkStream;
+}
+static Boolean is_volume(AudioObjectID object) {
+    return object == MicVolume || object == SinkVolume || object == VoiceMicVolume || object == VoiceSinkVolume;
+}
+static Boolean is_mute(AudioObjectID object) {
+    return object == MicMute || object == SinkMute || object == VoiceMicMute || object == VoiceSinkMute;
+}
+static Boolean valid_object(AudioObjectID object) { return object >= 1 && object <= VoiceSinkMute; }
 static AudioObjectPropertyScope scope_for(AudioObjectID object) {
-    return device_for(object) == Mic ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput;
+    return is_mic(device_for(object)) ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput;
 }
 /* Global/wildcard IO queries describe this one-way device's active side. */
 static Boolean includes_io_scope(AudioObjectID object, AudioObjectPropertyScope scope) {
     return scope == kAudioObjectPropertyScopeGlobal || scope == kAudioObjectPropertyScopeWildcard ||
         scope == scope_for(object);
 }
-static UInt32 channels_for(AudioObjectID object) { return device_for(object) == Mic ? 1 : 2; }
+static UInt32 channels_for(AudioObjectID object) { return is_mic(device_for(object)) ? 1 : 2; }
 static Float32 load_volume(int index) {
     UInt32 bits = atomic_load_explicit(&gVolume[index], memory_order_relaxed);
     Float32 value;
@@ -89,17 +103,36 @@ static CFStringRef name_for(AudioObjectID object) {
     switch (object) {
         case Mic: return CFSTR("AudioUse Virtual Mic");
         case Sink: return CFSTR("AudioUse Virtual Sink");
+        case VoiceMic: return CFSTR("AudioUse Voice Mic");
+        case VoiceSink: return CFSTR("AudioUse Voice Sink");
         case MicStream: return CFSTR("AudioUse Mic Input");
         case SinkStream: return CFSTR("AudioUse Sink Output");
-        case MicVolume: return CFSTR("Input Volume");
-        case MicMute: return CFSTR("Input Mute");
-        case SinkVolume: return CFSTR("Output Volume");
-        case SinkMute: return CFSTR("Output Mute");
+        case VoiceMicStream: return CFSTR("AudioUse Voice Mic Input");
+        case VoiceSinkStream: return CFSTR("AudioUse Voice Sink Output");
+        case MicVolume: case VoiceMicVolume: return CFSTR("Input Volume");
+        case MicMute: case VoiceMicMute: return CFSTR("Input Mute");
+        case SinkVolume: case VoiceSinkVolume: return CFSTR("Output Volume");
+        case SinkMute: case VoiceSinkMute: return CFSTR("Output Mute");
         default: return CFSTR("AudioUse Virtual Audio");
     }
 }
 static CFStringRef uid_for(AudioObjectID object) {
-    return object == Mic ? CFSTR("AudioUseVirtualMic_UID") : CFSTR("AudioUseVirtualSink_UID");
+    switch (device_for(object)) {
+        case Mic: return CFSTR("AudioUseVirtualMic_UID");
+        case Sink: return CFSTR("AudioUseVirtualSink_UID");
+        case VoiceMic: return CFSTR("AudioUseVoiceMic_UID");
+        case VoiceSink: return CFSTR("AudioUseVoiceSink_UID");
+        default: return NULL;
+    }
+}
+static CFStringRef model_uid_for(AudioObjectID object) {
+    switch (device_for(object)) {
+        case Mic: return CFSTR("AudioUseVirtualMic_ModelUID");
+        case Sink: return CFSTR("AudioUseVirtualSink_ModelUID");
+        case VoiceMic: return CFSTR("AudioUseVoiceMic_ModelUID");
+        case VoiceSink: return CFSTR("AudioUseVoiceSink_ModelUID");
+        default: return NULL;
+    }
 }
 static void notify(AudioObjectID object, UInt32 count, const AudioObjectPropertyAddress *addresses) {
     if (gHost) gHost->PropertiesChanged(gHost, object, count, addresses);
@@ -147,7 +180,7 @@ static OSStatus initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
     if (mach_timebase_info(&timebase) != KERN_SUCCESS || !timebase.numer || !timebase.denom)
         return kAudioHardwareUnspecifiedError;
     gTicksPerFrame = (1.0e9 * timebase.denom) / (timebase.numer * SampleRate);
-    au_ring_init(&gRing);
+    for (size_t i = 0; i < 2; ++i) au_ring_init(&gRing[i]);
     atomic_store(&gAnchor, mach_absolute_time());
     gHost = host;
     return kAudioHardwareNoError;
@@ -186,12 +219,13 @@ static OSStatus abort_change(AudioServerPlugInDriverRef driver, AudioObjectID de
 /* Owned object queries can be scoped and qualified by one or more class IDs. */
 static UInt32 object_list(AudioObjectID object, const AudioObjectPropertyAddress *address,
                           UInt32 qualifierSize, const void *qualifier, AudioObjectID *list) {
-    AudioObjectID candidates[3];
+    AudioObjectID candidates[4];
     UInt32 count = 0, result = 0;
     if (object == kAudioObjectPlugInObject) {
         if (address->mSelector != kAudioPlugInPropertyBoxList &&
             address->mSelector != kAudioPlugInPropertyClockDeviceList) {
             candidates[count++] = Mic; candidates[count++] = Sink;
+            candidates[count++] = VoiceMic; candidates[count++] = VoiceSink;
         }
     } else if (is_device(object) && includes_io_scope(object, address->mScope)) {
         if (address->mSelector != kAudioObjectPropertyControlList) candidates[count++] = object + 1;
@@ -238,7 +272,7 @@ static OSStatus property_size(AudioObjectID object, const AudioObjectPropertyAdd
         (object == kAudioObjectPlugInObject && (a->mSelector == kAudioPlugInPropertyDeviceList ||
          a->mSelector == kAudioPlugInPropertyBoxList || a->mSelector == kAudioPlugInPropertyClockDeviceList)) ||
         (is_device(object) && (a->mSelector == kAudioDevicePropertyStreams || a->mSelector == kAudioObjectPropertyControlList))) {
-        AudioObjectID list[3];
+        AudioObjectID list[4];
         *size = object_list(object, a, qualifierSize, qualifier, list) * sizeof(AudioObjectID);
         return kAudioHardwareNoError;
     }
@@ -346,7 +380,7 @@ static OSStatus get_data(AudioServerPlugInDriverRef driver, AudioObjectID object
     UInt32 size;
     OSStatus status = property_size(object, a, qualifierSize, qualifier, &size);
     if (status) return status;
-    AudioObjectID list[3];
+    AudioObjectID list[4];
     if (a->mSelector == kAudioObjectPropertyOwnedObjects || a->mSelector == kAudioPlugInPropertyDeviceList ||
         a->mSelector == kAudioPlugInPropertyBoxList || a->mSelector == kAudioPlugInPropertyClockDeviceList ||
         a->mSelector == kAudioDevicePropertyStreams || a->mSelector == kAudioObjectPropertyControlList) {
@@ -371,11 +405,13 @@ static OSStatus get_data(AudioServerPlugInDriverRef driver, AudioObjectID object
             if (qualifierSize != sizeof(CFStringRef) || !qualifier) return kAudioHardwareBadPropertySizeError;
             CFStringRef uid = *(const CFStringRef *)qualifier;
             if (!uid || CFGetTypeID(uid) != CFStringGetTypeID()) return kAudioHardwareIllegalOperationError;
-            value = CFEqual(uid, uid_for(Mic)) ? Mic : CFEqual(uid, uid_for(Sink)) ? Sink : kAudioObjectUnknown;
+            value = kAudioObjectUnknown;
+            for (AudioObjectID device = Mic; device <= VoiceSink; device += 4)
+                if (CFEqual(uid, uid_for(device))) { value = device; break; }
             break;
         }
         case kAudioDevicePropertyDeviceUID: string = uid_for(object); break;
-        case kAudioDevicePropertyModelUID: string = object == Mic ? CFSTR("AudioUseVirtualMic_ModelUID") : CFSTR("AudioUseVirtualSink_ModelUID"); break;
+        case kAudioDevicePropertyModelUID: string = model_uid_for(object); break;
         case kAudioDevicePropertyTransportType: value = kAudioDeviceTransportTypeUSB; break;
         case kAudioDevicePropertyDeviceIsAlive: case kAudioDevicePropertyClockIsStable:
         case kAudioDevicePropertyClockDomain: value = 1; break;
@@ -410,12 +446,12 @@ static OSStatus get_data(AudioServerPlugInDriverRef driver, AudioObjectID object
         }
         case kAudioDevicePropertyPreferredChannelLayout: {
             memset(data, 0, size);
-            ((AudioChannelLayout *)data)->mChannelLayoutTag = object == Mic ? kAudioChannelLayoutTag_Mono : kAudioChannelLayoutTag_Stereo;
+            ((AudioChannelLayout *)data)->mChannelLayoutTag = is_mic(object) ? kAudioChannelLayoutTag_Mono : kAudioChannelLayoutTag_Stereo;
             goto done;
         }
         case kAudioStreamPropertyIsActive: case kAudioStreamPropertyStartingChannel: value = 1; break;
-        case kAudioStreamPropertyDirection: value = device_for(object) == Mic; break;
-        case kAudioStreamPropertyTerminalType: value = device_for(object) == Mic ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker; break;
+        case kAudioStreamPropertyDirection: value = is_mic(device_for(object)); break;
+        case kAudioStreamPropertyTerminalType: value = is_mic(device_for(object)) ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker; break;
         /* Device StreamFormat aliases stream VirtualFormat ('sfmt'). */
         case kAudioStreamPropertyVirtualFormat: case kAudioStreamPropertyPhysicalFormat: {
             AudioStreamBasicDescription format = format_for(object);
@@ -515,11 +551,12 @@ static OSStatus start_io(AudioServerPlugInDriverRef driver, AudioObjectID device
     pthread_mutex_lock(&gState);
     UInt32 running = atomic_load(&gRunning[index]);
     if (running == UINT32_MAX) { pthread_mutex_unlock(&gState); return kAudioHardwareIllegalOperationError; }
-    if (!atomic_load(&gRunning[0]) && !atomic_load(&gRunning[1])) {
+    if (!atomic_load(&gRunning[0]) && !atomic_load(&gRunning[1]) &&
+        !atomic_load(&gRunning[2]) && !atomic_load(&gRunning[3])) {
         atomic_store(&gAnchor, mach_absolute_time());
         atomic_fetch_add(&gSeed, 1);
     }
-    if (device == Mic && !running) au_ring_discard(&gRing);
+    if (is_mic(device) && !running) au_ring_discard(&gRing[pair_index(device)]);
     atomic_store(&gRunning[index], running + 1);
     pthread_mutex_unlock(&gState);
     return kAudioHardwareNoError;
@@ -553,8 +590,8 @@ static OSStatus will_do_io(AudioServerPlugInDriverRef driver, AudioObjectID devi
     (void)client;
     if (driver != DRIVER || !is_device(device)) return kAudioHardwareBadObjectError;
     if (!willDo || !inPlace) return kAudioHardwareIllegalOperationError;
-    *willDo = (device == Mic && operation == kAudioServerPlugInIOOperationReadInput) ||
-              (device == Sink && operation == kAudioServerPlugInIOOperationWriteMix);
+    *willDo = (is_mic(device) && operation == kAudioServerPlugInIOOperationReadInput) ||
+              (is_sink(device) && operation == kAudioServerPlugInIOOperationWriteMix);
     *inPlace = true;
     return kAudioHardwareNoError;
 }
@@ -571,10 +608,10 @@ static OSStatus do_io(AudioServerPlugInDriverRef driver, AudioObjectID device, A
     if (!mainBuffer && frames) return kAudioHardwareIllegalOperationError;
     int index = device_index(device);
     Float32 gain = atomic_load_explicit(&gMute[index], memory_order_relaxed) ? 0.0f : load_volume(index);
-    if (device == Sink && operation == kAudioServerPlugInIOOperationWriteMix)
-        au_ring_write_stereo(&gRing, mainBuffer, frames, gain);
-    else if (device == Mic && operation == kAudioServerPlugInIOOperationReadInput)
-        au_ring_read_mono(&gRing, mainBuffer, frames, gain);
+    if (is_sink(device) && operation == kAudioServerPlugInIOOperationWriteMix)
+        au_ring_write_stereo(&gRing[pair_index(device)], mainBuffer, frames, gain);
+    else if (is_mic(device) && operation == kAudioServerPlugInIOOperationReadInput)
+        au_ring_read_mono(&gRing[pair_index(device)], mainBuffer, frames, gain);
     else return kAudioHardwareUnsupportedOperationError;
     return kAudioHardwareNoError;
 }

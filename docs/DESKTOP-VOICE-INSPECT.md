@@ -24,7 +24,7 @@ python -m venv .venv
 
 ### macOS（需要 macOS 14.2+ 与 Python 3.11+）
 
-1. 确保已安装自研虚拟音频驱动（`AudioUse Virtual Mic` + `AudioUse Virtual Sink`），详见 `drivers/macos-virtual-mic/README.md`。
+1. 确保已安装自研虚拟音频驱动（`AudioUse Virtual Mic/Sink` 与 `AudioUse Voice Mic/Sink` 两组），详见 `drivers/macos-virtual-mic/README.md`。双桌面 App 路由见 [DESKTOP-VOICE-BRIDGE.md](DESKTOP-VOICE-BRIDGE.md)。
 2. 在仓库根目录安装最小依赖：
 
 ```sh
@@ -57,7 +57,7 @@ python3.12 -m venv .venv
 
 **验收要点**：
 - `audio_sessions` 中出现目标进程树内的音频会话与对应输出设备；
-- 有声期间 `levels` / `summary` 的 `audio_state` 为 `"active_audio"`，且 `rms` / `dbfs` 明显大于 0（无声时应为 `"all_zero"`）；
+- 有声期间 `levels` / `summary` 的 `audio_state` 为 `"active_audio"`，`rms` 非零，`dbfs` 高于静音底噪（通常仍为负值；无声时应为 `"all_zero"`）；
 - 命令结束或按 `Ctrl+C` 后系统音频恢复正常。
 
 ---
@@ -67,20 +67,28 @@ python3.12 -m venv .venv
 1. 打开 Codex / ChatGPT 的语音设置，确认是否存在独立**麦克风选择器**和**扬声器选择器**（建议截图）。
 2. 将麦克风选择为：
    - Windows：`CABLE Output (VB-Audio Virtual Cable)`
-   - macOS：`AudioUse Virtual Mic`
-   *(若 App 内没有独立麦克风选择器，记录下来，再临时切换系统默认输入测试。)*
+   - macOS：双 App 场景选 `AudioUse Voice Mic`，微信/Phone 保留 `AudioUse Virtual Mic`；单组旧路径仍可单独测试。
+   *(若 App 内没有独立麦克风选择器，记录为当前验收阻塞，不修改系统默认输入。)*
 3. **反证 A（未回退物理麦）**：开启 Voice，直接对着电脑物理麦克风说话，确认 AI **完全听不到**。
 4. **反证 B（虚拟麦真有输入）**：
    - Windows：在「设置 → 系统 → 声音 → 音量合成器」中把浏览器/播放器输出临时改为 `CABLE Input (VB-Audio Virtual Cable)`，播放一段清晰人声，确认 Voice 听懂并回复；
-   - macOS：往 `AudioUse Virtual Sink` 播放一段清晰人声（如 `afplay` 或播放器定向到该设备），确认 Voice 听懂并回复。
+   - macOS：用支持独立输出选择的播放器，往配对的 `AudioUse Voice Sink` 播放清晰人声，确认 Voice 听懂并回复（测试旧组时用 `AudioUse Virtual Sink`）。
    *(测完将浏览器/播放器输出改回默认扬声器。)*
 
 ---
 
 ### 测试 3：防外放验证
 
-- **Windows**：在 App 扬声器设置或 Windows 音量合成器中，将 Codex / ChatGPT 的输出设备单独定向到虚拟输出设备（如 `CABLE Input`），**不要点击静音按钮**。让 Voice 再次数数，同时运行 `desktop-inspect --target Codex --seconds 10`，确认电脑物理扬声器无外放且捕获仍为 `active_audio`。
-- **macOS**：当前 `desktop-inspect` 先验证常规捕获；后续接入 `catap 0.6.1` 的 `CATapMuted`（`mute=True`）后单独验收进程静音防外放。
+- **Windows**：在 App 扬声器设置或 Windows 音量合成器中，将 Codex / ChatGPT 输出定向到独立的隔离输出设备，**不要点击静音按钮**。该输出不得同时连接任一 App 的麦克风；可用耳机验收无扬声器外放。运行 `desktop-inspect --target Codex --seconds 10`，确认捕获仍为 `active_audio`。
+- **macOS**：已接入 `catap` 的 `CATapMuted`（`mute=True`）。让 Voice 持续数数，运行：
+
+  ```sh
+  .venv/bin/audio-use desktop-inspect --target Codex --seconds 10 --mute
+  # 独立 ChatGPT：
+  .venv/bin/audio-use desktop-inspect --target ChatGPT --seconds 10 --mute
+  ```
+
+  验收 `mute_capture: true`、`active_audio` 与非零 PCM，同时物理扬声器无外放；结束或 `Ctrl+C` 后确认输出恢复。静音只作用于捕获期间选中的进程输出，不修改系统默认设备，也不靠系统混音器静音。若 `catap` 不支持 `mute=True`，命令会报错，不静默降级。`--mute` 为 macOS 专用；不要与 `--no-capture` 合用来验收静音。单元测试已覆盖参数传递，实际防外放效果仍待 Mac 真机验证。
 
 ---
 

@@ -36,6 +36,10 @@ _AUDIOUSE_ROUTING = (
     "Send gateway playback to 'AudioUse Virtual Sink' and select 'AudioUse Virtual Mic' "
     "as the call app microphone. Use a separate device or capture path for the other party's audio."
 )
+_AUDIOUSE_VOICE_ROUTING = (
+    "Send gateway playback to 'AudioUse Voice Sink' and select 'AudioUse Voice Mic' "
+    "as the desktop Voice app microphone. Capture each app separately; keep the two sink routes independent."
+)
 
 
 @dataclass(frozen=True)
@@ -212,17 +216,20 @@ def _desktop_status(os_status: DoctorOS, secrets: tuple[str, ...]) -> DoctorDesk
     system = os_status["platform"]
     devices = _audio_devices(system)
     virtual: list[VirtualDevice] = []
+    audiouse_directions: dict[str, set[str]] = {"virtual": set(), "voice": set()}
     if devices != "unknown":
         for device in devices:
             name = device.name.casefold()
             direction: Literal["playback", "recording", "duplex", "input", "output"] = device.direction
             driver: Literal["audiouse", "blackhole", "vb_cable"]
             if system == "Darwin" and (
-                device.id.casefold() == "audiousevirtualmic_uid" or name == "audiouse virtual mic"
+                device.id.casefold() in ("audiousevirtualmic_uid", "audiousevoicemic_uid")
+                or name in ("audiouse virtual mic", "audiouse voice mic")
             ) and direction == "recording":
                 driver, direction = "audiouse", "input"
             elif system == "Darwin" and (
-                device.id.casefold() == "audiousevirtualsink_uid" or name == "audiouse virtual sink"
+                device.id.casefold() in ("audiousevirtualsink_uid", "audiousevoicesink_uid")
+                or name in ("audiouse virtual sink", "audiouse voice sink")
             ) and direction == "playback":
                 driver, direction = "audiouse", "output"
             elif system == "Darwin" and ("blackhole" in name or "blackhole" in device.id.casefold()):
@@ -233,13 +240,19 @@ def _desktop_status(os_status: DoctorOS, secrets: tuple[str, ...]) -> DoctorDesk
                 driver = "vb_cable"
             else:
                 continue
+            if driver == "audiouse":
+                pair = "voice" if device.id.casefold() in ("audiousevoicemic_uid", "audiousevoicesink_uid") or name in (
+                    "audiouse voice mic", "audiouse voice sink",
+                ) else "virtual"
+                audiouse_directions[pair].add(direction)
             virtual.append({
                 "name": _safe_text(device.name, secrets), "id": _safe_text(device.id, secrets),
                 "direction": direction, "driver": driver,
             })
-    audiouse_pair = {
-        device["direction"] for device in virtual if device["driver"] == "audiouse"
-    } == {"input", "output"}
+    complete_pairs = {pair for pair, directions in audiouse_directions.items() if directions == {"input", "output"}}
+    routing = " ".join(hint for pair, hint in (
+        ("virtual", _AUDIOUSE_ROUTING), ("voice", _AUDIOUSE_VOICE_ROUTING),
+    ) if pair in complete_pairs)
     return {
         "virtual_microphone": "unknown" if devices == "unknown" else any(
             device["direction"] in ("recording", "duplex", "input") for device in virtual
@@ -247,7 +260,7 @@ def _desktop_status(os_status: DoctorOS, secrets: tuple[str, ...]) -> DoctorDesk
         "virtual_devices": "unknown" if devices == "unknown" else virtual,
         "native_capture_dependency": _capture_dependency(system, os_status["native_process_capture_supported"]),
         "permission_status": "unknown",
-        "routing_hint": _AUDIOUSE_ROUTING if audiouse_pair else
+        "routing_hint": routing if complete_pairs else
             {"Darwin": _MAC_ROUTING, "Windows": _WIN_ROUTING}.get(system, "unknown"),
     }
 
