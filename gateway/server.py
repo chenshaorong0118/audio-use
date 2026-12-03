@@ -21,6 +21,7 @@ import os
 import re
 import signal
 import socket
+import subprocess
 import threading
 from contextlib import ExitStack, asynccontextmanager, nullcontext
 from contextvars import ContextVar
@@ -31,7 +32,6 @@ from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional, 
 from uuid import uuid4
 
 import uvicorn
-from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 
@@ -88,11 +88,13 @@ from providers import (
     registry,
 )
 from session_registry import SessionConflictError, SessionRegistry, SessionSnapshot
+from settings_store import key_status, load_gateway_env, public_settings, save_settings, test_connection, validate_input
 from telemetry import CallTelemetry
 from udp_transport import UdpAudioProtocol as _UdpAudioProtocol
 
 BASE_DIR = Path(__file__).resolve().parent
-load_dotenv(BASE_DIR / ".env")
+ENV_PATH = BASE_DIR / ".env"
+load_gateway_env(ENV_PATH)
 
 # Late-bound factories at the composition root preserve adapter injection for embedders.
 for provider_id, factory, model_env, voice_env in (
@@ -1041,7 +1043,48 @@ async def desktop_security(request: Request, call_next):
     # Check before body validation or native work, including unknown desktop routes.
     if request.scope["path"].startswith("/api/desktop/") and not desktop_local_allowed(request):
         return JSONResponse({"detail": "Desktop console requires a same-origin loopback client"}, status_code=403)
+    path = request.scope["path"].rstrip("/")
+    if path == "/api/console/settings" or path.startswith("/api/console/settings/"):
+        if not desktop_local_allowed(request):
+            return JSONResponse({"detail": "Voice settings require a same-origin loopback client"}, status_code=403)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
     return await call_next(request)
+
+
+async def _voice_settings_input(request: Request, *, probe: bool) -> dict:
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+        raise HTTPException(422, "Expected JSON voice settings")
+    try:
+        body = await request.json()
+    except (ValueError, UnicodeError):
+        raise HTTPException(422, "Invalid JSON voice settings") from None
+    try:
+        return validate_input(body, probe=probe)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@app.get("/api/console/settings")
+async def console_settings() -> Dict[str, Any]:
+    return public_settings()
+
+
+@app.post("/api/console/settings")
+async def write_console_settings(request: Request) -> Dict[str, Any]:
+    body = await _voice_settings_input(request, probe=False)
+    try:
+        return save_settings(ENV_PATH, body)
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        raise HTTPException(500, "Could not safely save voice settings") from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@app.post("/api/console/settings/test")
+async def probe_console_settings(request: Request) -> Dict[str, Any]:
+    return await test_connection(await _voice_settings_input(request, probe=True))
 
 
 @app.get("/api/providers")
@@ -1090,11 +1133,13 @@ async def desktop_stop(body: dict[str, Any]) -> Dict[str, Any]:
 
 @app.get("/api/defaults")
 async def defaults(request: Request = None) -> Dict[str, Any]:
+    configured = key_status()
     return {
         "providers": registry.list_public_providers(),
         "desktop_local_allowed": desktop_local_allowed(request),
-        "gemini_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
-        "openai_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
+        "gemini_configured": configured["gemini"],
+        "openai_configured": configured["openai"],
+        "any_voice_ready": any(configured.values()),
         "gemini_model": os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live"),
         "gemini_voice": os.getenv("GEMINI_VOICE", "Puck"),
         "openai_model": os.getenv("OPENAI_REALTIME_MODEL", "gpt-realtime-2.1"),
@@ -1330,6 +1375,7 @@ async def serve_gateway(*, shutdown_event: asyncio.Event | None = None) -> None:
     agent_app = create_agent_app(hub, token=resolve_agent_token(), host=agent_host, port=agent_port)
     lan = _GatewayServer(uvicorn.Config(
         app, host=host, port=port, lifespan="on",
+        proxy_headers=False,
         ws_ping_interval=None,
         ws_ping_timeout=None,
     ))

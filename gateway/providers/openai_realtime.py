@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 from typing import Any, Dict, Optional
 from uuid import uuid4
 
@@ -13,10 +14,16 @@ import websockets
 
 from audio_dsp import StreamingResampler
 from .base import ProviderCapabilities, AudioStream, LiveCallbacks, LiveProvider, Nudge, OutputAudio, SessionConfig, TranscriptUpdate
+from .realtime_url import CONNECT_OPTIONS, ProbeError, resolve_realtime_url, with_query_parameter
 
 logger = logging.getLogger("callstick.openai")
 
 OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
+
+
+def resolve_openai_realtime_url(override: str | None = None) -> str:
+    return resolve_realtime_url(override, "OPENAI_REALTIME_URL", "OPENAI_BASE_URL",
+                                OPENAI_REALTIME_URL, "/v1/realtime")
 
 
 class OpenAIRealtimeProvider(LiveProvider):
@@ -27,6 +34,8 @@ class OpenAIRealtimeProvider(LiveProvider):
 
     def __init__(self, api_key: str, cfg: SessionConfig, cbs: LiveCallbacks) -> None:
         super().__init__(api_key, cfg, cbs)
+        # Keep the endpoint paired with this session's key on dormant reconnects.
+        self._endpoint = os.getenv("OPENAI_REALTIME_URL") or os.getenv("OPENAI_BASE_URL") or ""
         self._ws: Optional[Any] = None
         self._rx_task: Optional[asyncio.Task[None]] = None
         self._running = False
@@ -110,19 +119,33 @@ class OpenAIRealtimeProvider(LiveProvider):
             await self.stop()
             raise
 
-    async def _connect_once(self) -> None:
-        url = f"{OPENAI_REALTIME_URL}?model={self.cfg.model}"
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-        }
-        await self.cbs.on_status(f"Connecting OpenAI Realtime ({self.cfg.model})...")
-        self._ws = await websockets.connect(
-            url,
-            additional_headers=headers,
+    def _connect(self, endpoint: str, timeout: float):
+        return websockets.connect(
+            with_query_parameter(endpoint, "model", self.cfg.model),
+            additional_headers={"Authorization": f"Bearer {self.api_key}"},
             max_size=8 * 1024 * 1024,
             ping_interval=None,
-            open_timeout=self.CONNECT_TIMEOUT, close_timeout=2.0,
+            open_timeout=timeout, close_timeout=2.0, **CONNECT_OPTIONS,
         )
+
+    async def probe_connection(self, timeout: float = 8.0, *, endpoint: str | None = None) -> None:
+        async def handshake():
+            ws = await self._connect(resolve_openai_realtime_url(self._endpoint if endpoint is None else endpoint), timeout)
+            try:
+                while True:
+                    msg = json.loads(await ws.recv())
+                    if msg.get("type") == "error":
+                        raise ProbeError(msg.get("error"))
+                    if msg.get("type") in ("session.created", "session.updated"):
+                        return
+            finally:
+                await ws.close()
+
+        await asyncio.wait_for(handshake(), timeout)
+
+    async def _connect_once(self) -> None:
+        await self.cbs.on_status(f"Connecting OpenAI Realtime ({self.cfg.model})...")
+        self._ws = await self._connect(resolve_openai_realtime_url(self._endpoint), self.CONNECT_TIMEOUT)
         self._response_active = False
         self._resampler_16_to_24.reset()
         self._resampler_24_to_16.reset()

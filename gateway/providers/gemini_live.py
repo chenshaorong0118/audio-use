@@ -14,12 +14,20 @@ import websockets
 from audio_dsp import StreamingResampler
 from .base import ProviderCapabilities, AudioStream, LiveCallbacks, LiveProvider, Nudge, NudgeScope, SessionConfig, TranscriptUpdate
 
+from .realtime_url import CONNECT_OPTIONS, ProbeError, resolve_realtime_url, with_query_parameter
+
 logger = logging.getLogger("callstick.gemini")
 
-GEMINI_WS_ENDPOINT = (
-    "wss://generativelanguage.googleapis.com/ws/"
+GEMINI_WS_PATH = (
+    "/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
+GEMINI_WS_ENDPOINT = f"wss://generativelanguage.googleapis.com{GEMINI_WS_PATH}"
+
+
+def resolve_gemini_live_url(override: str | None = None) -> str:
+    return resolve_realtime_url(override, "GEMINI_LIVE_URL", "GEMINI_BASE_URL",
+                                GEMINI_WS_ENDPOINT, GEMINI_WS_PATH)
 
 
 def _env_choice(name: str, default: str, allowed: set[str]) -> str:
@@ -44,6 +52,8 @@ class GeminiLiveProvider(LiveProvider):
 
     def __init__(self, api_key: str, cfg: SessionConfig, cbs: LiveCallbacks) -> None:
         super().__init__(api_key, cfg, cbs)
+        # Keep the endpoint paired with this session's key on dormant reconnects.
+        self._endpoint = os.getenv("GEMINI_LIVE_URL") or os.getenv("GEMINI_BASE_URL") or ""
         self._ws: Optional[Any] = None
         self._rx_task: Optional[asyncio.Task[None]] = None
         self._running = False
@@ -142,26 +152,47 @@ class GeminiLiveProvider(LiveProvider):
             await self.stop()
             raise
 
-    async def _connect_once(self) -> None:
-        url = f"{GEMINI_WS_ENDPOINT}?key={self.api_key}"
-        await self.cbs.on_status(f"Connecting Gemini Live ({self.cfg.model})...")
-        self._ws = await websockets.connect(
-            url, max_size=8 * 1024 * 1024, ping_interval=None,
-            open_timeout=self.CONNECT_TIMEOUT, close_timeout=2.0
+    def _connect(self, endpoint: str, timeout: float):
+        return websockets.connect(
+            with_query_parameter(endpoint, "key", self.api_key),
+            max_size=8 * 1024 * 1024, ping_interval=None,
+            open_timeout=timeout, close_timeout=2.0, **CONNECT_OPTIONS,
         )
+
+    async def _wait_for_setup(self, ws, *, probe: bool = False) -> None:
+        # Gemini rejects realtimeInput/clientContent before setupComplete.
+        while True:
+            msg = json.loads(await ws.recv())
+            if not isinstance(msg, dict):
+                if probe:
+                    raise ProbeError(None)
+                raise RuntimeError("Gemini setup returned an invalid message")
+            if "error" in msg:
+                if probe:
+                    raise ProbeError(msg["error"])
+                raise RuntimeError(f"Gemini setup error: {msg['error']}")
+            if "setupComplete" in msg:
+                return
+
+    async def probe_connection(self, timeout: float = 8.0, *, endpoint: str | None = None) -> None:
+        async def handshake():
+            ws = await self._connect(resolve_gemini_live_url(self._endpoint if endpoint is None else endpoint), timeout)
+            try:
+                await ws.send(json.dumps({"setup": {
+                    "model": self._model_resource(), "generationConfig": {"responseModalities": ["AUDIO"]},
+                }}))
+                await self._wait_for_setup(ws, probe=True)
+            finally:
+                await ws.close()
+
+        await asyncio.wait_for(handshake(), timeout)
+
+    async def _connect_once(self) -> None:
+        await self.cbs.on_status(f"Connecting Gemini Live ({self.cfg.model})...")
+        self._ws = await self._connect(resolve_gemini_live_url(self._endpoint), self.CONNECT_TIMEOUT)
         self._resampler_24_to_16.reset()
         await self._ws.send(json.dumps(self._build_setup_msg()))
-        # Gemini rejects realtimeInput/clientContent before setupComplete.
-        # Await the handshake here so activation can safely send its preroll.
-        async def wait_for_setup() -> None:
-            while True:
-                msg = json.loads(await self._ws.recv())
-                if "error" in msg:
-                    raise RuntimeError(f"Gemini setup error: {msg['error']}")
-                if "setupComplete" in msg:
-                    return
-
-        await wait_for_setup()
+        await self._wait_for_setup(self._ws)
         self._ready = True
         await self.cbs.on_status(f"Gemini Live ready ({self.cfg.model})")
         self._rx_task = asyncio.create_task(self._recv_loop())

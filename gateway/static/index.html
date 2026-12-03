@@ -97,8 +97,42 @@
       <span id="b-driver" class="badge">虚拟驱动: 检查中</span>
       <span id="b-sess" class="badge">AI 会话: 未启动</span>
       <span id="b-gate" class="badge" role="status">门控: 待机</span>
+      <span id="voice-readiness" class="badge" hidden></span>
     </div>
+    <div class="row"><button id="voice-settings-toggle" type="button" aria-controls="voice-settings"
+      aria-expanded="false" onclick="setVoiceSettingsOpen(document.getElementById('voice-settings').hidden)" hidden>语音引擎设置</button></div>
   </div>
+
+  <section id="voice-settings" class="card" aria-labelledby="voice-settings-title" hidden>
+    <h2 id="voice-settings-title">语音引擎配置</h2>
+    <p class="notice">只需配置 OpenAI 或 Gemini 任意一个实时语音引擎即可开始，支持自定义服务器地址。</p>
+    <p id="voice-settings-local" class="notice" hidden>请在网关电脑上访问 127.0.0.1 或 localhost 打开设置。</p>
+    <div id="voice-settings-fields" hidden>
+      <fieldset id="voice-settings-inputs">
+        <div class="grid">
+          <div>
+            <label for="voice-settings-provider">实时语音引擎</label>
+            <select id="voice-settings-provider" onchange="selectVoiceSettingsProvider()">
+              <option value="openai">OpenAI Realtime</option>
+              <option value="gemini">Gemini Live</option>
+            </select>
+          </div>
+          <div>
+            <label for="voice-settings-key">API Key</label>
+            <input id="voice-settings-key" type="password" autocomplete="new-password" spellcheck="false">
+          </div>
+        </div>
+        <label for="voice-settings-url">自定义服务器地址（留空使用官方地址）</label>
+        <input id="voice-settings-url" type="text" inputmode="url" autocomplete="off" spellcheck="false"
+          placeholder="https://your-proxy/v1 或 wss://…">
+        <div class="row">
+          <button type="button" class="primary" onclick="saveVoiceSettings(true)">保存并检测连通</button>
+          <button type="button" onclick="saveVoiceSettings(false)">仅保存</button>
+        </div>
+      </fieldset>
+      <p id="voice-settings-result" class="notice" role="status"></p>
+    </div>
+  </section>
 
   <section class="card" aria-labelledby="desktop-title">
     <h2 id="desktop-title">桌面无硬件接管 <span class="subtitle">Desktop Native Capture</span></h2>
@@ -746,9 +780,110 @@ async function stopDesktop() {
   catch(error) { addLog("sys",error.message); }
   finally { desktopBusy=false; document.getElementById("btn-desktop-stop").disabled=!activeDesktopId; }
 }
+const voiceSettingsPath = "/api/console/settings";
+const voiceSetting = id => document.getElementById("voice-settings-" + id);
+let voiceSettings = {};
+
+function setVoiceSettingsOpen(open) {
+  document.getElementById("voice-settings").hidden = !open;
+  voiceSetting("toggle").setAttribute("aria-expanded", open);
+  if (!open) voiceSetting("key").value = "";
+}
+function renderVoiceReadiness(ready) {
+  const badge = document.getElementById("voice-readiness");
+  badge.hidden = false;
+  badge.className = ready ? "badge ok" : "badge";
+  badge.textContent = ready ? "语音引擎已配置" : "语音引擎待配置";
+}
+function selectVoiceSettingsProvider() {
+  const provider = voiceSetting("provider").value;
+  const saved = voiceSettings[provider];
+  voiceSetting("key").value = "";
+  voiceSetting("key").placeholder = saved?.configured ? "已保存，留空保留当前密钥" : "输入 API Key";
+  voiceSetting("url").value = saved?.base_url || "";
+  voiceSetting("result").textContent = "";
+}
+async function voiceSettingsRequest(path, body) {
+  const response = await fetch(path, body === undefined ? {cache:"no-store"} : {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body), cache:"no-store",
+  });
+  if (!response.ok) throw new Error(String(response.status));
+  return await response.json();
+}
+async function initVoiceSettings(defaults) {
+  if (typeof defaults.any_voice_ready !== "boolean") return;
+  renderVoiceReadiness(defaults.any_voice_ready);
+  const local = defaults.desktop_local_allowed === true;
+  voiceSetting("local").hidden = local;
+  setVoiceSettingsOpen(!defaults.any_voice_ready);
+  if (!local) return;
+  try {
+    voiceSettings = await voiceSettingsRequest(voiceSettingsPath);
+    voiceSetting("provider").value = voiceSettings.openai.configured || !voiceSettings.gemini.configured
+      ? "openai" : "gemini";
+    renderVoiceReadiness(voiceSettings.any_voice_ready);
+    setVoiceSettingsOpen(!voiceSettings.any_voice_ready);
+    selectVoiceSettingsProvider();
+    voiceSetting("fields").hidden = false;
+    voiceSetting("toggle").hidden = false;
+  } catch (_) {
+    voiceSetting("result").textContent = "无法读取网关的语音引擎配置，请刷新页面重试。";
+    voiceSetting("fields").hidden = false;
+    voiceSetting("inputs").disabled = true;
+    voiceSetting("toggle").hidden = false;
+    setVoiceSettingsOpen(true);
+  }
+}
+async function saveVoiceSettings(probe) {
+  if (voiceSetting("inputs").disabled) return;
+  const provider = voiceSetting("provider").value;
+  const apiKey = voiceSetting("key").value;
+  const baseUrl = voiceSetting("url").value;
+  const body = {provider};
+  if (apiKey) body.api_key = apiKey;
+  if (!voiceSettings[provider]?.base_url || baseUrl !== voiceSettings[provider].base_url) body.base_url = baseUrl;
+  voiceSetting("key").value = "";
+  voiceSetting("inputs").disabled = true;
+  const result = voiceSetting("result");
+  result.textContent = "正在保存…";
+  let saved = false;
+  try {
+    const {any_voice_ready, ...updatedProvider} = await voiceSettingsRequest(voiceSettingsPath, body);
+    voiceSettings = {...voiceSettings, [provider]:updatedProvider, any_voice_ready};
+    saved = true;
+    selectVoiceSettingsProvider();
+    renderVoiceReadiness(voiceSettings.any_voice_ready);
+    for (const entry of providerCatalog) {
+      const updated = voiceSettings[entry.id];
+      if (!updated || !entry.available) continue;
+      Object.assign(entry, {configured:updated.configured, status:updated.configured ? "ready" : "unconfigured",
+        default_model:updated.model, default_voice:updated.voice});
+    }
+    if (!activeSessionMeta && !selectedEngineReady() && voiceSettings[provider].configured) {
+      document.getElementById("provider").value = provider;
+    }
+    renderCatalog(providerCatalog);
+    result.textContent = voiceSettings[provider].configured ? "设置已保存。" : "设置已保存。请填写 API Key 后再开始。";
+    if (!probe) return;
+    result.textContent = "设置已保存，正在检测连通…";
+    const check = await voiceSettingsRequest(voiceSettingsPath + "/test", {provider});
+    const messages = {
+      ready:"实时语音握手成功。", missing_key:"请填写 API Key。", invalid_url:"自定义服务器地址无效。",
+      auth_failed:"服务器拒绝认证，请检查 API Key。", unreachable:"无法连接实时语音服务器。",
+      timeout:"连接超时。", protocol_error:"服务器未完成实时语音握手，请检查地址和模型。",
+    };
+    result.textContent = "设置已保存。" + (messages[check.code] || "无法确认连通状态。");
+  } catch (error) {
+    result.textContent = saved ? "设置已保存，连通测试请求失败。" : error.message === "422"
+      ? "设置无效，请检查服务器地址和输入格式。" : "保存失败，请重试。";
+  } finally {
+    voiceSetting("inputs").disabled = false;
+  }
+}
 document.getElementById("provider").addEventListener("change",e=>populateProviderOptions(e.target.value));
 fetch("/api/defaults").then(r=>r.json()).then(d=>{
   desktopAllowed=d.desktop_local_allowed === true;
+  initVoiceSettings(d);
   document.getElementById("desktop-controls").disabled=!desktopAllowed;
   document.getElementById("desktop-notice").textContent=desktopAllowed ? "正在检查本地桌面环境…" : "仅限本机：请在网关电脑上用 localhost / 127.0.0.1 打开控制台。";
   if(!desktopAllowed) document.getElementById("b-driver").textContent="虚拟驱动: 仅本地可检查";

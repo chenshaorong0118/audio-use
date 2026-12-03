@@ -325,7 +325,8 @@ def _next_actions(
     elif connection_issue == "legacy":
         human("Use a gateway version that supports /v1/diagnostics to check provider configuration.")
     if all(model["key_configured"] is False for model in gateway["models"].values()):
-        human("Configure a provider API key privately in the gateway process and restart the gateway.")
+        human("Open http://127.0.0.1:8765 on the gateway computer and enter an OpenAI or Gemini API key. "
+              "The voice engine settings also support a custom realtime server URL.")
     if not _has_module("mcp"):
         run("Install the optional SDK if you want to use MCP.", 'pip install -e ".[mcp]"')
 

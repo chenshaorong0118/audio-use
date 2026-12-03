@@ -322,7 +322,7 @@ class AgentApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(code, 200)
             self.assertEqual(body, {"models": {
                 "openai": {"key_configured": True}, "gemini": {"key_configured": True},
-            }})
+            }, "any_voice_ready": True})
             self.assertFalse(any(secret in json.dumps(body) for secret in (*secrets.values(), TOKEN)))
             with patch.dict(os.environ, {"GEMINI_API_KEY": "  "}):
                 _, body = await asgi_request(self.app, path)

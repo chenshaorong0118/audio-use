@@ -34,6 +34,7 @@ from events import CommandKind, CommandReceipt, SessionEvent
 from protocol import validate_command
 from providers import SessionConfig, registry
 from providers.base import NudgeScopeError
+from settings_store import key_status
 from session_registry import SessionConflictError, SessionSnapshot
 
 if TYPE_CHECKING:
@@ -254,11 +255,12 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
         }
 
     @app.get("/v1/diagnostics")
-    async def diagnostics() -> dict[str, dict[str, dict[str, bool]]]:
-        return {"models": {
-            "openai": {"key_configured": bool(os.getenv("OPENAI_API_KEY", "").strip())},
-            "gemini": {"key_configured": bool(os.getenv("GEMINI_API_KEY", "").strip())},
-        }}
+    async def diagnostics() -> dict[str, Any]:
+        configured = key_status()
+        return {
+            "models": {provider: {"key_configured": ready} for provider, ready in configured.items()},
+            "any_voice_ready": any(configured.values()),
+        }
 
     @app.get("/v1/desktop/targets")
     async def desktop_targets(preset: str | None = None) -> dict[str, Any]:

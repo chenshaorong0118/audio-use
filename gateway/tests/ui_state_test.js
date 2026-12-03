@@ -190,4 +190,51 @@ console.log('Dynamic engine, planned slot, restored metadata, meters, nudge timi
   await run('loadDesktopHealth()');
   assert.equal(elements.get('desktop-install-details').open,true);
   console.log('Platform routing tips, concise installation details, driver readiness, and LAN guards passed.');
+
+  assert.match(html, /id="voice-settings-key" type="password"/);
+  const requestsLog = [];
+  const openai = {configured:false, base_url:'', model:'gpt-realtime', voice:'marin'};
+  const gemini = {configured:false, base_url:'', model:'gemini-live', voice:'Puck'};
+  let settings = {openai, gemini, any_voice_ready:false};
+  context.fetch = async (url, options) => {
+    const body = options?.body ? JSON.parse(options.body) : undefined;
+    requestsLog.push({url, body});
+    if (url.endsWith('/test')) return {ok:true, json:async () => ({code:'ready'})};
+    if (body) {
+      settings = {...settings, gemini:{...gemini, configured:true, base_url:'wss://proxy.example/realtime'},
+        any_voice_ready:true};
+      return {ok:true, json:async () => ({...settings.gemini, any_voice_ready:true})};
+    }
+    return {ok:true, json:async () => settings};
+  };
+  await run('initVoiceSettings({any_voice_ready:false, desktop_local_allowed:false})');
+  assert.equal(requestsLog.length,0);
+  assert.equal(elements.get('voice-settings').hidden,false);
+  assert.equal(elements.get('voice-settings-local').hidden,false);
+  await run('initVoiceSettings({any_voice_ready:false, desktop_local_allowed:true})');
+  assert.equal(elements.get('voice-settings').hidden,false);
+  assert.equal(elements.get('voice-settings-toggle').hidden,false);
+  assert.equal(elements.get('voice-settings-key').value,'');
+  elements.get('voice-settings-provider').value = 'gemini';
+  run('selectVoiceSettingsProvider()');
+  elements.get('voice-settings-key').value = 'sentinel-ui-key';
+  elements.get('voice-settings-url').value = 'wss://proxy.example/realtime';
+  await run('saveVoiceSettings(true)');
+  assert.deepEqual(requestsLog.slice(-2), [
+    {url:'/api/console/settings', body:{provider:'gemini', api_key:'sentinel-ui-key', base_url:'wss://proxy.example/realtime'}},
+    {url:'/api/console/settings/test', body:{provider:'gemini'}},
+  ]);
+  assert.equal(elements.get('voice-settings-key').value,'');
+  assert.match(elements.get('voice-readiness').className,/\bok\b/);
+  assert.match(elements.get('voice-settings-result').textContent,/握手成功/);
+  assert.doesNotMatch(elements.get('voice-settings-result').textContent,/sentinel-ui-key/);
+  await run('saveVoiceSettings(false)');
+  assert.deepEqual(requestsLog.at(-1), {url:'/api/console/settings',body:{provider:'gemini'}});
+  await run('initVoiceSettings({any_voice_ready:true, desktop_local_allowed:true})');
+  assert.equal(elements.get('voice-settings').hidden,true);
+  assert.equal(elements.get('voice-settings-provider').value,'gemini');
+  run('setVoiceSettingsOpen(true)');
+  assert.equal(elements.get('voice-settings-toggle').getAttribute('aria-expanded'),'true');
+  assert.equal(elements.get('voice-settings-key').value,'');
+  console.log('Voice settings local gate, guide state, save, probe, and password clearing passed.');
 })().catch(error => {console.error(error); process.exitCode=1;});

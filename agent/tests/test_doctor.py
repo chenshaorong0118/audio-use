@@ -224,6 +224,29 @@ class DoctorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["desktop"]["virtual_microphone"], "unknown")
         self.assert_no_secret(json.dumps(report))
 
+    async def test_console_key_guidance_only_when_both_voice_engines_are_unconfigured(self):
+        models = {"openai": {"key_configured": False}, "gemini": {"key_configured": False}}
+        replies = {
+            "/v1/endpoints": httpx.Response(200, json=ENDPOINTS),
+            "/v1/diagnostics": httpx.Response(200, json={"models": models, "any_voice_ready": False}),
+        }
+        self.fake_http(replies)
+        for openai, gemini in ((False, False), (True, False), (False, True)):
+            with self.subTest(openai=openai, gemini=gemini):
+                models["openai"]["key_configured"] = openai
+                models["gemini"]["key_configured"] = gemini
+                replies["/v1/diagnostics"] = httpx.Response(200, json={
+                    "models": models, "any_voice_ready": openai or gemini,
+                })
+                report = await doctor.diagnose()
+                key_actions = [action for action in report["next_actions"]
+                               if "http://127.0.0.1:8765" in action["message"]]
+                self.assertEqual(len(key_actions), int(not (openai or gemini)))
+                if key_actions:
+                    self.assertEqual(key_actions[0]["kind"], "human_required")
+                    self.assertIn("OpenAI or Gemini", key_actions[0]["message"])
+                    self.assertIn("custom realtime server", key_actions[0]["message"])
+
     async def test_missing_token_probes_reachability_without_credentials(self):
         paths = self.fake_http({"/v1/endpoints": httpx.Response(401, text=OPENAI_KEY)}, anonymous=True)
         with patch.object(doctor, "resolve_agent_token", side_effect=doctor.AgentError("configuration", TOKEN)):
