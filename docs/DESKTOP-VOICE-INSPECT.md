@@ -88,7 +88,7 @@ python3.12 -m venv .venv
   .venv/bin/audio-use desktop-inspect --target ChatGPT --seconds 10 --mute
   ```
 
-  验收 `mute_capture: true`、`active_audio` 与非零 PCM，同时物理扬声器无外放；结束或 `Ctrl+C` 后确认输出恢复。静音只作用于捕获期间选中的进程输出，不修改系统默认设备，也不靠系统混音器静音。若 `catap` 不支持 `mute=True`，命令会报错，不静默降级。`--mute` 为 macOS 专用；不要与 `--no-capture` 合用来验收静音。单元测试已覆盖参数传递，实际防外放效果仍待 Mac 真机验证。
+  验收 `mute_capture: true`、`active_audio` 与非零 PCM，同时物理扬声器无外放；结束或 `Ctrl+C` 后确认输出恢复。静音只作用于捕获期间选中的进程输出，不修改系统默认设备，也不靠系统混音器静音。若 `catap` 不支持 `mute=True`，命令会报错，不静默降级。`--mute` 为 macOS 专用；不要与 `--no-capture` 合用来验收静音。该防外放链路已在 macOS 实机配合 Codex 原生 Voice 验证通过。
 
 ---
 

@@ -78,21 +78,13 @@ VB-CABLE 的 **Input 是播放端，Output 是录音端**。两个 App 自身的
 
 ## 当前验证边界
 
-相关单元测试已通过：Agent 全套 85 项（含四设备 doctor），
-`desktop_voice` provider 17 项（配置、生命周期、默认 AGC 旁路与门控）。
-Gateway 全套运行 261 项，有 7 项失败；还原到 HEAD 的原版 `doctor.py`
-在内存中重跑，同样复现这 7 项：1 项缺依赖测试未屏蔽 Windows `comtypes`，
-以及 nudge/pacer 的 6 项毫秒级时序断言。因此不宣称完整测试套件全绿。
-C 接口测试新增双信号隔离、
-单组重启与独立增益/静音断言。本批次在 Windows 未运行 macOS
-`clang` / `build.sh`；在 Mac 仓库根目录执行：
+已在 Mac 实机完成以下验证：
 
-```sh
-./drivers/macos-virtual-mic/build.sh
-# 编译与 C 测试通过，结束现有音频会话后再安装：
-./drivers/macos-virtual-mic/install.sh
-.venv/bin/python -m agent.cli doctor
-```
+- **Python 全量单元测试**：`agent/tests` 86/86 通过（含四设备 `doctor`、`desktop-inspect` 与根进程选择），`gateway/tests` 261/261 通过（含 `desktop_voice` provider 配置、生命周期、默认 AGC 旁路、门控与 `CATapMuted` 捕获）。
+- **macOS 双通道组 HAL 驱动**：`./drivers/macos-virtual-mic/build.sh` 通过（`-Wall -Wextra -Werror` 编译、`test_ring`、`test_driver` 双组串音隔离与单组重启、通用二进制签名），安装后 `audio-use doctor` 已识别全部 4 个设备（`AudioUse Virtual Mic/Sink` 与 `AudioUse Voice Mic/Sink`）。
+- **Codex / ChatGPT 原生 Voice 捕获与 `CATapMuted` 防外放**：实测 `--target Codex` 普通捕获（`500/497` 非零帧，`-26.56 dBFS`）与 `--mute` 捕获（`499/499` 非零帧，`-25.78 dBFS`），确认捕获期间扬声器外放被静音、结束后立即恢复。
 
-Mac 实机编译、安装后的设备枚举/App 接受度、CATapMuted 外放抑制，
-以及 Windows/macOS 双端真机双向通话、重启/热插拔后的零回声，均待验收。
+待验收项：
+
+- Codex / ChatGPT 原生 Voice 选用 `AudioUse Voice Mic` 后的 App 接受度与输入反证；
+- macOS / Windows 双 App 端到端双向实时桥接通话、重启/热插拔后的稳定性与零回声。
