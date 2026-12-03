@@ -49,6 +49,17 @@ class ProviderRegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Puck", gemini.voices)
         self.assertEqual(gemini.capabilities.supported_nudge_scopes, ("session",))
         self.assertIn("marin", self.registry.get_provider("openai").voices)
+        desktop = self.registry.get_provider("desktop_voice")
+        self.assertEqual(desktop.capabilities.supported_nudge_scopes, ("next_turn",))
+        self.assertTrue(desktop.capabilities.supports_nudge)
+        self.assertTrue(desktop.capabilities.supports_speak_text)
+        self.assertTrue(desktop.capabilities.supports_system_prompt)
+        self.assertFalse(desktop.option_schema["additionalProperties"])
+        self.assertEqual(desktop.option_schema["properties"]["tts_voice"],
+                         {"type": "string", "minLength": 1, "maxLength": 128})
+        self.assertEqual(desktop.option_schema["properties"]["tts_rate"],
+                         {"type": "integer", "minimum": 80, "maximum": 400})
+        self.assertFalse(desktop.option_schema["properties"]["speak_prompt"]["default"])
         with self.assertRaises(FrozenInstanceError):
             gemini.capabilities.requires_api_key = False
 

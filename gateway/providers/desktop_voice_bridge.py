@@ -3,20 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import logging
 import platform
 from contextlib import suppress
 
-from .base import AudioStream, LiveProvider, ProviderCapabilities
+from .base import AudioStream, LiveProvider, Nudge, ProviderCapabilities
+from .local_tts import synthesize_local_speech_16k
+
+logger = logging.getLogger(__name__)
 
 
 class DesktopVoiceBridgeProvider(LiveProvider):
     CAPABILITIES = ProviderCapabilities(
-        duplex_audio=True, supports_barge_in=False, supports_nudge=False,
-        supported_nudge_scopes=(), supports_speak_text=False, supports_dtmf_tool=False,
-        supports_system_prompt=False, requires_api_key=False, transport="desktop_audio",
+        duplex_audio=True, supports_barge_in=False, supports_nudge=True,
+        supported_nudge_scopes=("next_turn",), supports_speak_text=True, supports_dtmf_tool=False,
+        supports_system_prompt=True, requires_api_key=False, transport="desktop_audio",
         bypass_uplink_agc=True,
     )
     POLL_SECONDS = 0.1
+    SPEECH_FRAME_BYTES = 640  # 20 ms of mono PCM16 at 16 kHz
+    SPEECH_FRAME_INTERVAL = 0.02  # Overridable for deterministic, fast tests.
+    SPEECH_TRAILING_FRAMES = 10  # 200 ms for the voice app's end-of-speech VAD.
     OPTION_SCHEMA = {
         "type": "object",
         "properties": {
@@ -29,13 +37,17 @@ class DesktopVoiceBridgeProvider(LiveProvider):
             "uplink_agc": {"type": "boolean", "default": False, "description": "Enable gateway AGC instead of PCM passthrough."},
             "wait_for_target_s": {"type": "number", "minimum": 0, "maximum": 15, "default": 0,
                                   "description": "Wait for an audio process to become active in the selected application tree."},
+            "tts_voice": {"type": "string", "minLength": 1, "maxLength": 128},
+            "tts_rate": {"type": "integer", "minimum": 80, "maximum": 400},
+            "speak_prompt": {"type": "boolean", "default": False,
+                             "description": "Speak system_prompt into the desktop voice app using local TTS."},
         },
         "required": ["playback_device"],
         "oneOf": [{"required": ["target"]}, {"required": ["pid"]}],
         "additionalProperties": False,
     }
 
-    def __init__(self, api_key, cfg, cbs, *, endpoint_factory=None):
+    def __init__(self, api_key, cfg, cbs, *, endpoint_factory=None, tts_synthesizer=None):
         super().__init__(api_key, cfg, cbs)
         options = cfg.options
         if not isinstance(options, dict) or options.keys() - self.OPTION_SCHEMA["properties"].keys():
@@ -49,9 +61,14 @@ class DesktopVoiceBridgeProvider(LiveProvider):
         playback = options.get("playback_device")
         if not ((isinstance(playback, str) and playback.strip()) or (type(playback) is int and playback >= 0)):
             raise ValueError("Duplex desktop_voice requires an explicit playback_device")
-        for key in ("mute_capture", "allow_system_loopback", "uplink_agc"):
+        for key in ("mute_capture", "allow_system_loopback", "uplink_agc", "speak_prompt"):
             if key in options and type(options[key]) is not bool:
                 raise ValueError(f"{key} must be boolean")
+        if "tts_voice" in options and (not isinstance(options["tts_voice"], str)
+                                      or not options["tts_voice"].strip() or len(options["tts_voice"]) > 128):
+            raise ValueError("tts_voice must contain 1 to 128 characters")
+        if "tts_rate" in options and (type(options["tts_rate"]) is not int or not 80 <= options["tts_rate"] <= 400):
+            raise ValueError("tts_rate must be an integer from 80 to 400")
         wait = options.get("wait_for_target_s", 0)
         if type(wait) not in (int, float) or not 0 <= wait <= 15:
             raise ValueError("wait_for_target_s must be a number from 0 to 15")
@@ -65,6 +82,13 @@ class DesktopVoiceBridgeProvider(LiveProvider):
         self._monitor = None
         self._running = False
         self._lifecycle = asyncio.Lock()
+        self._synthesizer = tts_synthesizer if tts_synthesizer is not None else synthesize_local_speech_16k
+        self._inject_lock = asyncio.Lock()
+        self._inject_gen = 0
+        self._inject_task = None
+        self._inject_ready = None
+        self._injecting_speech = False
+        self._briefing_task = None
 
     def _native_endpoint(self, target, **kwargs):
         # Inspection is read-only. Never alter audio defaults or register this
@@ -147,6 +171,9 @@ class DesktopVoiceBridgeProvider(LiveProvider):
                 await endpoint.start()
                 self._running = started = True
                 self._monitor = asyncio.create_task(self._watch_capture(endpoint))
+                # Synthesis can take seconds. Own the kickoff task so start()
+                # stays fast and stop() can cancel it even during synthesis.
+                self._briefing_task = asyncio.create_task(self._start_briefing())
             finally:
                 if not started:
                     self._running = False
@@ -159,11 +186,110 @@ class DesktopVoiceBridgeProvider(LiveProvider):
             await self._emit_audio(frame, AudioStream(self.stream_epoch))
 
     async def send_audio_16k(self, pcm16):
-        if self._running and self._endpoint is not None:
+        if self._running and self._endpoint is not None and not self._injecting_speech:
             self._endpoint.enqueue_playback(pcm16, epoch=self.stream_epoch)
 
     async def send_text_nudge(self, text):
-        raise NotImplementedError("desktop_voice does not support text nudges")
+        await self.speak_text(text)
+
+    async def speak_text(self, text: str) -> bool:
+        """Start local speech; return on synthesis/start, never on completion."""
+        async with self._inject_lock:
+            if not self._running or self._endpoint is None:
+                return False
+            self._inject_gen += 1
+            generation = self._inject_gen
+            await self._cancel_injection()
+            self._injecting_speech = True
+            try:
+                # NativeDesktopEndpoint exposes flush(epoch); some adapters
+                # expose a synchronous flush_playback() instead.
+                flush = getattr(self._endpoint, "flush_playback", None)
+                if flush is not None:
+                    result = flush()
+                else:
+                    flush = getattr(self._endpoint, "flush", None)
+                    result = flush(self.stream_epoch) if flush is not None else None
+                if inspect.isawaitable(result):
+                    await result
+                ready = asyncio.get_running_loop().create_future()
+                self._inject_ready = ready
+                self._inject_task = asyncio.create_task(self._inject_speech(
+                    text, self._endpoint, generation, ready,
+                ))
+            except asyncio.CancelledError:
+                self._injecting_speech = False
+                raise
+            except Exception:
+                self._injecting_speech = False
+                logger.warning("Desktop voice playback flush failed", exc_info=True)
+                return False
+        # A cancelled API waiter must not strand speech or cancel the ready
+        # future; preemption/stop still own and cancel the injection itself.
+        return await asyncio.shield(ready)
+
+    async def apply_nudge(self, nudge: Nudge) -> bool:
+        self.validate_nudge_scope(nudge.scope)
+        return await self.speak_text(nudge.text)
+
+    async def _apply_deferred_nudge(self, nudge: Nudge) -> bool:
+        return await self.apply_nudge(nudge)
+
+    def _nudge_safe(self) -> bool:
+        # Desktop voice has no provider turn events. Deferred next-turn nudges
+        # are delivered as the next microphone utterance once capture is live.
+        return self._running and self._endpoint is not None
+
+    async def _start_briefing(self):
+        if self.cfg.options.get("speak_prompt", False) and self.cfg.system_prompt.strip():
+            await self.speak_text(self.cfg.system_prompt)
+        await self._drain_nudges()
+
+    async def _cancel_injection(self):
+        task, self._inject_task = self._inject_task, None
+        ready, self._inject_ready = self._inject_ready, None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        # A task cancelled before its first step does not execute its finally.
+        if ready is not None and not ready.done():
+            ready.set_result(False)
+
+    async def _inject_speech(self, text, endpoint, generation, ready):
+        try:
+            pcm = await asyncio.to_thread(
+                self._synthesizer, text, voice=self.cfg.options.get("tts_voice"),
+                rate_wpm=self.cfg.options.get("tts_rate"),
+            )
+            if not isinstance(pcm, bytes) or not pcm or len(pcm) % 2:
+                raise ValueError("Local TTS returned empty or unaligned PCM16")
+            size = self.SPEECH_FRAME_BYTES
+            loop = asyncio.get_running_loop()
+            deadline = loop.time()
+            for offset in range(0, len(pcm) + self.SPEECH_TRAILING_FRAMES * size, size):
+                if not self._running or self._endpoint is not endpoint or generation != self._inject_gen:
+                    return
+                frame = pcm[offset:offset + size].ljust(size, b"\0")
+                sent_at = loop.time()
+                if endpoint.enqueue_playback(frame, epoch=self.stream_epoch) is False:
+                    raise RuntimeError("Desktop voice playback rejected speech frame")
+                if not ready.done():
+                    ready.set_result(True)
+                # Schedule from a monotonic deadline, but never burst frames
+                # to catch up after an event-loop stall (the queue is bounded).
+                deadline = max(deadline + self.SPEECH_FRAME_INTERVAL, sent_at + self.SPEECH_FRAME_INTERVAL)
+                await asyncio.sleep(max(0, deadline - loop.time()))
+        except Exception:
+            logger.warning("Desktop voice local speech injection failed", exc_info=True)
+        finally:
+            if not ready.done():
+                ready.set_result(False)
+            if generation == self._inject_gen:
+                self._injecting_speech = False
+            if self._inject_task is asyncio.current_task():
+                self._inject_task = None
+                self._inject_ready = None
 
     async def _watch_capture(self, endpoint):
         while self._running and self._endpoint is endpoint:
@@ -180,6 +306,16 @@ class DesktopVoiceBridgeProvider(LiveProvider):
     async def stop(self):
         async with self._lifecycle:
             self._running = False
+            self._discard_pending_nudges()
+            briefing, self._briefing_task = self._briefing_task, None
+            if briefing is not None:
+                briefing.cancel()
+                with suppress(asyncio.CancelledError):
+                    await briefing
+            async with self._inject_lock:
+                self._inject_gen += 1
+                await self._cancel_injection()
+                self._injecting_speech = False
             monitor, self._monitor = self._monitor, None
             if monitor is not None and monitor is not asyncio.current_task():
                 monitor.cancel()

@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from providers import LiveCallbacks, SessionConfig
-from providers.base import AudioStream
+from providers.base import AudioStream, Nudge, NudgeScopeError
 from providers.desktop_voice_bridge import DesktopVoiceBridgeProvider as Bridge
 from providers.registry import builtin_registry
 
@@ -43,9 +43,10 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                                         enqueue_playback=Mock(), capture_failed=False)
         self.factory = Mock(return_value=self.endpoint)
 
-    def bridge(self, cfg=None, system="Windows"):
+    def bridge(self, cfg=None, system="Windows", synthesizer=None):
         with patch("providers.desktop_voice_bridge.platform.system", return_value=system):
-            provider = Bridge("", cfg or config(), self.cbs, endpoint_factory=self.factory)
+            provider = Bridge("", cfg or config(), self.cbs, endpoint_factory=self.factory,
+                              tts_synthesizer=synthesizer if synthesizer is not None else Mock(return_value=PCM))
         provider.POLL_SECONDS = 0.001
         self.addAsyncCleanup(provider.stop)
         return provider
@@ -58,16 +59,20 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((spec.models, spec.voices, spec.default_model, spec.default_voice), ((), (), "", ""))
         self.assertFalse(spec.capabilities.requires_api_key)
         self.assertTrue(spec.capabilities.bypass_uplink_agc)
-        self.assertFalse(spec.capabilities.supports_nudge)
+        self.assertTrue(spec.capabilities.supports_nudge)
+        self.assertEqual(spec.capabilities.supported_nudge_scopes, ("next_turn",))
+        self.assertTrue(spec.capabilities.supports_speak_text)
+        self.assertTrue(spec.capabilities.supports_system_prompt)
         item = next(item for item in registry.list_public_providers() if item["id"] == "desktop_voice")
         self.assertEqual((item["configured"], item["available"], item["transport"]), (True, True, "desktop_audio"))
         self.assertEqual(set(item["option_schema"]["properties"]),
-                         {"target", "pid", "playback_device", "mute_capture", "allow_system_loopback", "uplink_agc", "wait_for_target_s"})
+                         {"target", "pid", "playback_device", "mute_capture", "allow_system_loopback", "uplink_agc", "wait_for_target_s",
+                          "tts_voice", "tts_rate", "speak_prompt"})
         wait_schema = item["option_schema"]["properties"]["wait_for_target_s"]
         self.assertEqual({key: wait_schema[key] for key in ("type", "minimum", "maximum", "default")},
                          {"type": "number", "minimum": 0, "maximum": 15, "default": 0})
         item["option_schema"]["properties"].clear()
-        self.assertEqual(len(spec.option_schema["properties"]), 7)
+        self.assertEqual(len(spec.option_schema["properties"]), 10)
 
     def test_strict_options_and_platform_restrictions(self):
         invalid = [None, [], {}, {"target": "x"}, {"playback_device": 0},
@@ -75,10 +80,12 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         invalid += [{"pid": pid, "playback_device": 0} for pid in (0, -1, True, 1.5, "1")]
         invalid += [config(target=target).options for target in ("", " ", None, True, {})]
         invalid += [config(playback_device=device).options for device in (None, "", " ", -1, False, 0.5, [])]
-        invalid += [config(**{key: 1}).options for key in ("mute_capture", "allow_system_loopback", "uplink_agc")]
+        invalid += [config(**{key: 1}).options for key in ("mute_capture", "allow_system_loopback", "uplink_agc", "speak_prompt")]
         invalid += [config(unknown=True).options, config(capture_only=True).options]
         invalid += [config(wait_for_target_s=value).options
                     for value in (-1, 15.01, True, None, "8", [], float("nan"), float("inf"))]
+        invalid += [config(tts_voice=value).options for value in (None, "", " ", 1, "x" * 129)]
+        invalid += [config(tts_rate=value).options for value in (None, True, 80.0, "200", 79, 401)]
         for options in invalid:
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.bridge(replace(config(), options=options))
@@ -89,6 +96,8 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.bridge(replace(config(), options={"pid": 123, "playback_device": 0}))
         self.bridge(config(mute_capture=True), system="Darwin")
         self.bridge(config(allow_system_loopback=True))
+        self.bridge(config(tts_voice="Alex", tts_rate=80, speak_prompt=True))
+        self.bridge(config(tts_voice="x" * 128, tts_rate=400, speak_prompt=False))
         for wait in (0, 0.5, 8, 15):
             self.bridge(config(wait_for_target_s=wait))
 
@@ -188,8 +197,8 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 await provider.send_audio_16k(PCM)
                 self.endpoint.enqueue_playback.assert_called_once()
                 self.endpoint.enqueue_playback.reset_mock()
-                with self.assertRaises(NotImplementedError):
-                    await provider.send_text_nudge("hello")
+                await provider.send_text_nudge("hello")
+                self.endpoint.enqueue_playback.assert_not_called()
 
     async def test_start_failure_and_cancellation_close_endpoint(self):
         for error in (OSError("start failed"), asyncio.CancelledError()):
@@ -276,6 +285,204 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             provider._native_endpoint("Codex", on_pcm=provider._on_pcm, playback=0)
             self.assertEqual(constructor.call_args.kwargs["targets"], targets)
 
+    def nudge(self, text="Ask for the order number", scope="next_turn", request_id="nudge"):
+        return Nudge(request_id, text, scope, asyncio.get_running_loop().time() + 10)
+
+    async def test_nudge_paces_frames_pads_tail_and_ducks_caller_until_silence_finishes(self):
+        speech = PCM * 2 + b"\x31\x00"
+        synth = Mock(return_value=speech)
+        provider = self.bridge(config(tts_voice="Alex", tts_rate=180), synthesizer=synth)
+        self.endpoint.flush = AsyncMock()
+        await provider.start()
+        provider.stream_epoch = 7
+        times = []
+        self.endpoint.enqueue_playback.side_effect = lambda *a, **kw: times.append(asyncio.get_running_loop().time())
+        self.assertTrue(await provider.apply_nudge(self.nudge()))
+        synth.assert_called_once_with("Ask for the order number", voice="Alex", rate_wpm=180)
+        self.endpoint.flush.assert_awaited_once_with(7)
+        self.assertTrue(provider._injecting_speech)
+        task = provider._inject_task
+        await provider.send_audio_16k(b"caller")
+        await asyncio.wait_for(task, 2)
+        frames = [call.args[0] for call in self.endpoint.enqueue_playback.call_args_list]
+        self.assertEqual(frames[:3], [PCM, PCM, b"\x31\x00" + b"\0" * 638])
+        self.assertEqual(frames[3:], [ZERO] * 10)
+        self.assertTrue(all(len(frame) == 640 for frame in frames))
+        self.assertTrue(all(call.kwargs == {"epoch": 7} for call in self.endpoint.enqueue_playback.call_args_list))
+        self.assertTrue(all(b - a >= 0.015 for a, b in zip(times, times[1:])))
+        self.assertGreaterEqual(times[-1] - times[0], 0.23)
+        self.assertFalse(provider._injecting_speech)
+        await provider.send_audio_16k(b"caller")
+        self.endpoint.enqueue_playback.assert_called_with(b"caller", epoch=7)
+
+    async def test_send_text_and_speak_text_return_before_long_utterance_finishes(self):
+        provider = self.bridge(synthesizer=Mock(return_value=PCM * 250))
+        self.endpoint.flush_playback = Mock()
+        await provider.start()
+        await asyncio.wait_for(provider.send_text_nudge("brief"), 0.5)
+        first = provider._inject_task
+        self.assertTrue(provider._injecting_speech)
+        self.assertFalse(first.done())
+        self.assertTrue(await asyncio.wait_for(provider.speak_text("second"), 0.5))
+        self.assertTrue(first.cancelled())
+        self.assertEqual(self.endpoint.flush_playback.call_count, 2)
+        self.assertTrue(all(len(call.args[0]) == 640 for call in self.endpoint.enqueue_playback.call_args_list))
+
+    async def test_deferred_nudge_before_start_drains_and_reports_status(self):
+        synth = Mock(return_value=PCM)
+        provider = self.bridge(synthesizer=synth)
+        provider.SPEECH_FRAME_INTERVAL = 0
+        self.cbs.on_nudge_status = Mock()
+        self.assertEqual(await provider.defer_nudge(self.nudge()), "accepted")
+        synth.assert_not_called()
+        await provider.start()
+        await wait_until(lambda: self.cbs.on_nudge_status.called)
+        await wait_until(lambda: not provider._injecting_speech)
+        self.cbs.on_nudge_status.assert_called_once_with("nudge", "forwarded", "context_sent")
+        self.assertEqual([call.args[0] for call in self.endpoint.enqueue_playback.call_args_list], [PCM] + [ZERO] * 10)
+        self.assertFalse(provider._pending_nudges)
+
+    async def test_deferred_nudge_while_live_and_scope_validation(self):
+        provider = self.bridge()
+        provider.SPEECH_FRAME_INTERVAL = 0
+        await provider.start()
+        self.assertEqual(await provider.defer_nudge(self.nudge()), "forwarded")
+        await wait_until(lambda: not provider._injecting_speech)
+        self.assertEqual(self.endpoint.enqueue_playback.call_count, 11)
+        for send in (provider.apply_nudge, provider.defer_nudge):
+            with self.assertRaises(NudgeScopeError):
+                await send(self.nudge(scope="session"))
+
+    async def test_second_nudge_preempts_old_frames_and_flushes_before_new_speech(self):
+        other = b"\x40\x00" * 320
+        provider = self.bridge(synthesizer=Mock(side_effect=[PCM * 250, other]))
+        provider.SPEECH_FRAME_INTERVAL = 0.001
+        events = []
+        self.endpoint.flush_playback = Mock(side_effect=lambda: events.append("flush"))
+        self.endpoint.enqueue_playback.side_effect = lambda frame, **kw: events.append(frame)
+        await provider.start()
+        self.assertTrue(await provider.apply_nudge(self.nudge("first")))
+        first = provider._inject_task
+        await wait_until(lambda: self.endpoint.enqueue_playback.call_count >= 3)
+        self.assertTrue(await provider.apply_nudge(self.nudge("second")))
+        self.assertTrue(first.cancelled())
+        await provider._inject_task
+        split = events.index("flush", 1)
+        self.assertTrue(all(frame == PCM for frame in events[1:split]))
+        self.assertEqual(events[split + 1:], [other] + [ZERO] * 10)
+
+    async def test_stop_cancels_speech_before_endpoint_stop(self):
+        provider = self.bridge(synthesizer=Mock(return_value=PCM * 250))
+        await provider.start()
+        await provider.apply_nudge(self.nudge())
+        task = provider._inject_task
+        async def stopped():
+            self.assertTrue(task.cancelled())
+            self.assertFalse(provider._injecting_speech)
+        self.endpoint.stop.side_effect = stopped
+        await asyncio.wait_for(provider.stop(), 0.5)
+        count = self.endpoint.enqueue_playback.call_count
+        await asyncio.sleep(0.03)
+        self.assertEqual(self.endpoint.enqueue_playback.call_count, count)
+        self.assertIsNone(provider._inject_task)
+
+    async def test_stop_and_preemption_during_synthesis_ignore_late_thread_result(self):
+        for action in ("stop", "preempt"):
+            with self.subTest(action=action):
+                entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+                def synth(text, **kwargs):
+                    if text == "first":
+                        entered.set()
+                        try:
+                            release.wait(2)
+                        finally:
+                            finished.set()
+                    return PCM
+                provider = self.bridge(synthesizer=synth)
+                provider.SPEECH_FRAME_INTERVAL = 0
+                self.endpoint.enqueue_playback.reset_mock()
+                await provider.start()
+                first = asyncio.create_task(provider.speak_text("first"))
+                try:
+                    await wait_until(entered.is_set)
+                    if action == "stop":
+                        await asyncio.wait_for(provider.stop(), 0.5)
+                    else:
+                        self.assertTrue(await asyncio.wait_for(provider.speak_text("second"), 0.5))
+                        await wait_until(lambda: not provider._injecting_speech)
+                    self.assertFalse(await asyncio.wait_for(first, 0.5))
+                    count = self.endpoint.enqueue_playback.call_count
+                finally:
+                    release.set()
+                    await wait_until(finished.is_set)
+                    await provider.stop()
+                self.assertEqual(self.endpoint.enqueue_playback.call_count, count)
+
+    async def test_back_to_back_nudges_do_not_strand_cancelled_kickoff_waiter(self):
+        provider = self.bridge()
+        await provider.start()
+        first = asyncio.create_task(provider.speak_text("first"))
+        second = asyncio.create_task(provider.speak_text("second"))
+        self.assertEqual(await asyncio.wait_for(asyncio.gather(first, second), 1), [False, True])
+
+    async def test_speak_prompt_is_opt_in_nonblocking_and_owned_on_stop(self):
+        for enabled, prompt in ((False, "brief"), (True, " \n"), (True, "brief")):
+            with self.subTest(enabled=enabled, prompt=prompt):
+                entered, release = threading.Event(), threading.Event()
+                def synth(*args, **kwargs):
+                    entered.set()
+                    release.wait(2)
+                    return PCM
+                synthesizer = Mock(side_effect=synth)
+                provider = self.bridge(replace(config(speak_prompt=enabled), system_prompt=prompt), synthesizer=synthesizer)
+                try:
+                    await asyncio.wait_for(provider.start(), 0.5)
+                    if enabled and prompt.strip():
+                        await wait_until(entered.is_set)
+                        synthesizer.assert_called_once_with(prompt, voice=None, rate_wpm=None)
+                        self.assertTrue(provider._injecting_speech)
+                    else:
+                        await provider._briefing_task
+                        synthesizer.assert_not_called()
+                    await asyncio.wait_for(provider.stop(), 0.5)
+                    self.assertIsNone(provider._briefing_task)
+                    self.assertIsNone(provider._inject_task)
+                    self.assertFalse(provider._injecting_speech)
+                finally:
+                    release.set()
+
+    async def test_synthesis_failure_empty_or_unaligned_pcm_return_false_and_resume_caller(self):
+        synth = Mock()
+        provider = self.bridge(synthesizer=synth)
+        await provider.start()
+        for result in (RuntimeError("no OS speech engine"), b"", b"\0"):
+            synth.side_effect = result if isinstance(result, Exception) else None
+            synth.return_value = result
+            with self.subTest(result=result), self.assertLogs("providers.desktop_voice_bridge", level="WARNING"):
+                self.assertFalse(await provider.apply_nudge(self.nudge()))
+            self.assertFalse(provider._injecting_speech)
+            self.endpoint.enqueue_playback.reset_mock()
+            await provider.send_audio_16k(PCM)
+            self.endpoint.enqueue_playback.assert_called_once_with(PCM, epoch=0)
+        await provider.stop()
+        synth.reset_mock()
+        self.assertFalse(await provider.speak_text("stopped"))
+        synth.assert_not_called()
+
+    async def test_failed_flush_and_rejected_playback_do_not_crash_session(self):
+        provider = self.bridge()
+        await provider.start()
+        self.endpoint.flush = AsyncMock(side_effect=OSError("device gone"))
+        with self.assertLogs("providers.desktop_voice_bridge", level="WARNING"):
+            self.assertFalse(await provider.speak_text("brief"))
+        self.endpoint.flush.side_effect = None
+        self.endpoint.enqueue_playback.return_value = False
+        with self.assertLogs("providers.desktop_voice_bridge", level="WARNING"):
+            self.assertFalse(await provider.speak_text("brief"))
+        self.assertTrue(provider._running)
+        self.assertFalse(provider._injecting_speech)
+
+
 
 @unittest.skipUnless(importlib.util.find_spec("fastapi"), "fastapi is not installed in .venv")
 class BridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
@@ -291,8 +498,10 @@ class BridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.endpoint = SimpleNamespace(start=AsyncMock(), stop=AsyncMock(),
                                         enqueue_playback=Mock(), capture_failed=False)
         self.providers = []
+        self.synthesizer = Mock(return_value=PCM)
         def factory(key, cfg, cbs):
-            provider = Bridge(key, cfg, cbs, endpoint_factory=lambda *a, **kw: self.endpoint)
+            provider = Bridge(key, cfg, cbs, endpoint_factory=lambda *a, **kw: self.endpoint,
+                              tts_synthesizer=self.synthesizer)
             provider.POLL_SECONDS = 0.001
             self.providers.append(provider)
             return provider
@@ -311,7 +520,7 @@ class BridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.hub.telemetry.close()
 
     async def test_default_live_private_endpoint_agc_bypass_and_no_opening_nudge(self):
-        await self.hub.start_session(config(), ai_speak_first=True)
+        await self.hub.start_session(config())
         self.assertFalse(self.hub.wait_for_answer)
         self.assertEqual(self.hub.call_state, "live")
         self.assertIsNone(self.hub.active_endpoint_id)
@@ -357,7 +566,7 @@ class BridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_preroll_bypass_and_explicit_agc_override(self):
         for enabled in (False, True):
             with self.subTest(agc=enabled):
-                await self.hub.start_session(config(uplink_agc=enabled), wait_for_answer=True, ai_speak_first=True)
+                await self.hub.start_session(config(uplink_agc=enabled), wait_for_answer=True)
                 self.assertEqual(self.hub.call_state, "armed")
                 with patch.object(self.hub.uplink_agc, "process", return_value=b"processed") as agc:
                     await self.hub.activate_call("manual", preroll=PCM)
@@ -399,6 +608,61 @@ class BridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await wait_until(lambda: self.hub.registry.active.state == "ready")
                 self.assertEqual(self.hub.active_cfg.model, "")
                 self.assertIs(self.hub.wait_for_answer, wait if wait is not None else False)
+
+    async def test_agent_api_spoken_prompt_while_armed_withholds_voice_reply_from_phone(self):
+        import agent_api
+        from test_agent_api import asgi_request, TOKEN
+        app = agent_api.create_agent_app(self.hub, token=TOKEN)
+        async with app.router.lifespan_context(app):
+            code, _ = await asgi_request(app, "/v1/sessions", body={
+                "request_id": "brief-before-dial", "provider": "desktop_voice",
+                "system_prompt": "Ask for the order number, then wait.", "language": "auto",
+                "wait_for_answer": True, "options": config(speak_prompt=True).options,
+            })
+            self.assertEqual(code, 202)
+            await wait_until(lambda: self.hub.registry.active.state == "ready")
+            provider = self.providers[-1]
+            await wait_until(lambda: self.endpoint.enqueue_playback.called)
+            self.synthesizer.assert_called_once_with("Ask for the order number, then wait.", voice=None, rate_wpm=None)
+            self.assertEqual(self.hub.call_state, "armed")
+            self.assertTrue(self.hub.wait_for_answer)
+            await wait_until(lambda: not provider._injecting_speech)
+            self.hub.broadcast_audio_downlink = AsyncMock()
+            await provider._on_pcm(PCM)
+            self.hub.broadcast_audio_downlink.assert_not_awaited()
+            await self.hub.activate_call("manual")
+            await provider._on_pcm(PCM)
+            self.hub.broadcast_audio_downlink.assert_awaited_once()
+
+    async def test_agent_api_long_nudge_receipt_does_not_wait_for_playback(self):
+        import agent_api
+        from test_agent_api import asgi_request, TOKEN
+        self.synthesizer.return_value = PCM * 250
+        app = agent_api.create_agent_app(self.hub, token=TOKEN)
+        async with app.router.lifespan_context(app):
+            await self.hub.start_session(config())
+            session_id = self.hub.registry.active.session_id
+            code, receipt = await asyncio.wait_for(asgi_request(
+                app, f"/v1/sessions/{session_id}/nudges", body={
+                    "request_id": "long-brief", "text": "Ask for the order number",
+                    "timing": "now", "scope": "next_turn",
+                },
+            ), 0.5)
+            self.assertEqual(code, 200)
+            self.assertNotEqual(receipt["status"], "accepted")
+            self.assertTrue(self.providers[-1]._injecting_speech)
+            self.assertFalse(self.providers[-1]._inject_task.done())
+            code, receipt = await asgi_request(app, f"/v1/sessions/{session_id}/nudges", body={
+                "request_id": "wrong-scope", "text": "Ask for the order number", "scope": "session",
+            })
+            self.assertEqual(code, 422)
+            self.assertEqual(receipt["supported_scopes"], ["next_turn"])
+
+    async def test_speak_first_uses_local_spoken_nudge(self):
+        await self.hub.start_session(config(), ai_speak_first=True)
+        self.assertTrue(self.providers[-1]._injecting_speech)
+        self.synthesizer.assert_called_once()
+        self.assertIn("电话刚刚接通", self.synthesizer.call_args.args[0])
 
     async def test_websocket_start_without_model(self):
         from test_call_gate import websocket, command
