@@ -78,13 +78,15 @@ VB-CABLE 的 **Input 是播放端，Output 是录音端**。两个 App 自身的
 
 ## 当前验证边界
 
-已在 Mac 实机完成以下验证：
+已在 macOS 实机完成以下全链路验证：
 
 - **Python 全量单元测试**：`agent/tests` 86/86 通过（含四设备 `doctor`、`desktop-inspect` 与根进程选择），`gateway/tests` 261/261 通过（含 `desktop_voice` provider 配置、生命周期、默认 AGC 旁路、门控与 `CATapMuted` 捕获）。
 - **macOS 双通道组 HAL 驱动**：`./drivers/macos-virtual-mic/build.sh` 通过（`-Wall -Wextra -Werror` 编译、`test_ring`、`test_driver` 双组串音隔离与单组重启、通用二进制签名），安装后 `audio-use doctor` 已识别全部 4 个设备（`AudioUse Virtual Mic/Sink` 与 `AudioUse Voice Mic/Sink`）。
 - **Codex / ChatGPT 原生 Voice 捕获与 `CATapMuted` 防外放**：实测 `--target Codex` 普通捕获（`500/497` 非零帧，`-26.56 dBFS`）与 `--mute` 捕获（`499/499` 非零帧，`-25.78 dBFS`），确认捕获期间扬声器外放被静音、结束后立即恢复。
+- **虚拟麦接受度与输入反证**：Codex App 内独立麦克风选择器支持选定 `AudioUse Voice Mic`；对物理麦说话 Codex 完全听不到，向 `AudioUse Voice Sink` 注入语音后 Codex 正常听懂并回复。
+- **macOS 双 App 全双工双向通话**：实测 **微信 ↔ Codex 原生 Voice** 与 **macOS 电话（`avconferenced`）↔ Codex 原生 Voice** 多轮实时双向对话，双向稳锁 `50.0 fps`（`fail=0`、`flush=0`），零串音零回声。
 
 待验收项：
 
-- Codex / ChatGPT 原生 Voice 选用 `AudioUse Voice Mic` 后的 App 接受度与输入反证；
-- macOS / Windows 双 App 端到端双向实时桥接通话、重启/热插拔后的稳定性与零回声。
+- Windows 双 VB-CABLE 端到端双向实时桥接通话；
+- App 重启与外设热插拔后的长期稳定性验收。
