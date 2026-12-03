@@ -48,7 +48,9 @@ def _parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="audio-use", description="Control the local Audio Use gateway.", parents=[connection])
     commands = parser.add_subparsers(dest="command", required=True)
 
-    commands.add_parser("doctor", parents=[connection], help="Check local gateway and audio setup.")
+    doctor = commands.add_parser("doctor", parents=[connection], help="Check local gateway and audio setup.")
+    doctor.add_argument("--no-token-file", action="store_true", default=argparse.SUPPRESS,
+                        help="Check setup without opening the local gateway token file.")
     commands.add_parser("devices", parents=[connection], help="List connected audio endpoints.")
     commands.add_parser("providers", parents=[connection], help="Discover engines and their option schemas.")
 
@@ -61,6 +63,19 @@ def _parser() -> argparse.ArgumentParser:
     config.add_argument("--client", choices=("codex", "claude", "cursor", "antigravity", "generic"), default="generic")
     config.add_argument("--command", dest="mcp_command", type=_nonempty)
     config.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
+
+    install = commands.add_parser("install-agent", help="Install local MCP configuration and skill.")
+    install.add_argument("--client", choices=("auto", "codex", "claude", "cursor", "antigravity"), default="auto")
+    install.add_argument("--scope", choices=("user", "project"), default="user")
+    install.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
+    install.add_argument("--command", dest="mcp_command", type=_nonempty)
+    install.add_argument("--dry-run", action="store_true")
+    install.add_argument("--json", action="store_true", default=argparse.SUPPRESS, dest="as_json")
+
+    gateway = commands.add_parser("gateway", help="Start the gateway from the Audio Use checkout.")
+    gateway.add_argument("--host", type=_nonempty, default=argparse.SUPPRESS)
+    gateway.add_argument("--port", type=int, default=argparse.SUPPRESS)
+    gateway.add_argument("--agent-port", type=int)
 
     desktop_targets = commands.add_parser("desktop-targets", parents=[connection], help="List audio processes.")
     desktop_targets.add_argument("--preset", choices=get_args(DesktopPreset))
@@ -157,7 +172,8 @@ def _mcp_config(*, client: str, mcp_command: str | None, transport: str) -> Json
         notes.append("For Claude Desktop use stdio; HTTP configuration targets clients with Streamable HTTP support.")
     if client == "codex":
         if transport == "stdio":
-            snippet = f'[mcp_servers.audio-use]\ncommand = {json.dumps(executable)}\nargs = {json.dumps(args)}\n'
+            command_toml = json.dumps(executable, ensure_ascii=False).replace("\x7f", r"\u007f")
+            snippet = f'[mcp_servers.audio-use]\ncommand = {command_toml}\nargs = {json.dumps(args)}\n'
             cli_args = ["codex", "mcp", "add", "audio-use", "--", executable, *args]
         else:
             snippet = f'[mcp_servers.audio-use]\nurl = "{url}"\n'
@@ -187,7 +203,7 @@ def _mcp_config(*, client: str, mcp_command: str | None, transport: str) -> Json
 
 async def _run(command: str, connection: dict, options: dict, *, compact: bool) -> None:
     if command == "doctor":
-        _print_json(await diagnose(**connection), compact=compact)
+        _print_json(await diagnose(**connection, **options), compact=compact)
         return
     if command in ("dial", "mcp-config"):
         result = prepare_dial(**options) if command == "dial" else _mcp_config(**options)
@@ -212,7 +228,16 @@ def main(argv: list[str] | None = None) -> int:
         command = options.pop("command")
         compact = options.pop("as_json", False) or command == "watch"
         connection = {key: options.pop(key) for key in ("host", "port", "token") if key in options}
-        if command == "mcp":
+        if command == "install-agent":
+            from .installer import install_agent
+
+            result = install_agent(config_factory=_mcp_config, **options)
+            _print_json(result, compact=compact)
+        elif command == "gateway":
+            from .installer import run_gateway
+
+            return run_gateway(host=connection.get("host"), port=connection.get("port"), **options)
+        elif command == "mcp":
             from .mcp_server import run_mcp
 
             if connection.get("host", "127.0.0.1") != "127.0.0.1" or connection.get("port", 8767) != 8767:

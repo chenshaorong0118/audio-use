@@ -18,6 +18,18 @@ Give Claude Code, Codex, Cursor, or any Computer/Phone Use agent a clean, full-d
 
 ---
 
+## Quick install
+
+- **macOS / Linux** `curl -fsSL https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.sh | bash`
+- **Windows 11 PowerShell** `irm https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.ps1 | iex`
+
+From an existing checkout, run `bash install.sh` or `.\install.ps1`. The installer creates a Python 3.12 environment and registers detected project clients. Open that checkout in your agent, or run `audio-use install-agent --client auto --scope user --dry-run` from the activated `.venv` to preview user-level registration. Remove `--dry-run` to apply it.
+
+1. Run `audio-use gateway` from the activated `.venv`, or use the full executable path printed by the installer.
+2. Open <http://127.0.0.1:8765> to configure and test an OpenAI or Gemini key and optional custom server URL, then use Audio Use from your agent.
+
+See [MCP setup](docs/MCP-SETUP.md) for scope, transport, and client options.
+
 ## Live Hardware Demo (Real iPhone WeChat Call)
 
 <div align="center">

@@ -360,10 +360,12 @@ def _next_actions(
 
 async def diagnose(
     *, host: str | None = None, port: int | None = None, token: str | None = None, timeout: float = 3.0,
+    no_token_file: bool = False,
 ) -> DoctorReport:
     """Check local setup without changing audio routing or starting a session."""
     try:
-        resolved_token = resolve_agent_token(token)
+        explicit_token = (token or "").strip() or os.getenv("AGENT_API_TOKEN", "").strip()
+        resolved_token = resolve_agent_token(token) if explicit_token or not no_token_file else None
     except (AgentError, OSError, RuntimeError):
         resolved_token = None
     secrets = tuple(filter(None, (

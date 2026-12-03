@@ -1,6 +1,22 @@
-# MCP setup (Audio Use v0.4)
+# MCP setup
 
-## Install and start the gateway
+## Quick install and client registration
+
+- **macOS / Linux** `curl -fsSL https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.sh | bash`
+- **Windows 11 PowerShell** `irm https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.ps1 | iex`
+
+From a checkout, use `bash install.sh` or `.\install.ps1`. The scripts use `uv` with Python 3.12 when available and register the detected project clients. Use `bash install.sh --skip-agent` or `.\install.ps1 -SkipAgent` to skip registration, and `bash install.sh --skip-driver` to skip the macOS virtual driver.
+
+With the `.venv` activated, run `audio-use gateway` and open <http://127.0.0.1:8765> to configure and test your voice provider key and optional custom server URL. `audio-use gateway --host 127.0.0.1 --port 8765 --agent-port 8767` shows the available overrides.
+
+```sh
+audio-use install-agent --client auto --scope user --dry-run
+audio-use install-agent --client codex --scope project
+```
+
+`--scope user` is the command default and covers Claude Desktop and Antigravity. Project scope supports Codex, Claude Code, and Cursor in the current directory. Open that directory as the client's project to load its configuration. Use `--command PATH` to supply the full MCP executable path. Existing configurations get a `.bak` before any change. `--dry-run --json` previews the paths and new content for automation. Use `--transport streamable-http` with a compatible client and start the MCP listener separately.
+
+## Manual installation
 
 From the repository root, choose a convenience extra:
 
@@ -11,7 +27,7 @@ python -m pip install -e ".[windows]"  # Windows capture requires Windows 11 bui
 
 For MCP alone use `python -m pip install -e ".[mcp]"`. Existing extras remain supported. The macOS AudioUse virtual audio driver and Windows VB-CABLE are separate installations; see [desktop setup](DESKTOP-WECHAT.md).
 
-Start `python gateway/server.py` separately, configure your provider keys in the gateway environment, and run `audio-use doctor --json`. MCP connects to the gateway at `127.0.0.1:8767` and reads its existing local token file or `AGENT_API_TOKEN`. Keep the token out of client command lines. `audio-use-mcp --transport stdio` is the standalone server; `audio-use mcp --transport stdio` remains supported.
+Start `audio-use gateway` (or `python gateway/server.py` from the checkout), configure your voice provider in the local web UI, and run `audio-use doctor --json`. MCP connects to the gateway at `127.0.0.1:8767` and reads its existing local token file or `AGENT_API_TOKEN`. Keep the token out of client command lines. `audio-use-mcp --transport stdio` is the standalone server. `audio-use mcp --transport stdio` also starts it.
 
 ## Register a client
 

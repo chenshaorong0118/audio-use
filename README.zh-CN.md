@@ -18,6 +18,18 @@
 
 ---
 
+## 一键安装
+
+- **macOS / Linux** `curl -fsSL https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.sh | bash`
+- **Windows 11 PowerShell** `irm https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.ps1 | iex`
+
+已克隆仓库时，在根目录运行 `bash install.sh` 或 `.\install.ps1`。安装脚本创建 Python 3.12 环境，并为检测到的客户端注册项目配置。在 Agent 中打开该仓库即可加载。需要用户级注册时，激活 `.venv` 后先运行 `audio-use install-agent --client auto --scope user --dry-run` 预览，确认后去掉 `--dry-run`。
+
+1. 激活 `.venv` 后运行 `audio-use gateway`，也可以直接使用安装脚本输出的完整可执行文件路径。
+2. 打开 <http://127.0.0.1:8765>，配置并测试 OpenAI 或 Gemini Key，可选填自定义服务器 URL，随后在 Agent 中使用 Audio Use。
+
+客户端、配置范围和传输方式见 [MCP 配置指南](docs/MCP-SETUP.md)。
+
 ## 实机演示（真机 iPhone 微信语音全双工通话）
 
 <div align="center">
