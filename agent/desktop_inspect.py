@@ -486,7 +486,16 @@ async def desktop_inspect(*, target=None, pid=None, seconds=10.0, interval=0.25,
     pids = {p["pid"] for tree in trees for p in tree["processes"]}
     sessions = windows_audio_sessions(pids, errors) if system == "Windows" else macos_audio_sessions(audio_targets, pids, errors)
     active = {s["pid"] for s in sessions if s["session_state"] == "active"}
-    selected = next((tree for tree in trees if active & {p["pid"] for p in tree["processes"]}), trees[0] if trees else None)
+    with_audio = {s["pid"] for s in sessions}
+    selected = max(
+        trees,
+        key=lambda tree: (
+            bool(active & {p["pid"] for p in tree["processes"]}),
+            bool(with_audio & {p["pid"] for p in tree["processes"]}),
+            len(tree["processes"]),
+            -tree["root_pid"],
+        ),
+    ) if trees else None
     candidates = [tree["root_pid"] for tree in trees]
     if len(trees) > 1:
         notes.append("Multiple independent roots; prefer active audio. Use --pid to select a root precisely.")

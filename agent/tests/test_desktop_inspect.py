@@ -424,6 +424,23 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(constructor.call_args.kwargs["targets"], targets)
         endpoint.stop.assert_awaited_once()
 
+    async def test_root_selection_prefers_audio_session_and_larger_tree_over_helper(self):
+        path = "/Applications/ChatGPT.app/Contents/"
+        processes = [
+            inspect.Process(10, 1, "Autoupdate", path + "Frameworks/Sparkle.framework/Autoupdate", "com.openai.codex"),
+            inspect.Process(20, 1, "ChatGPT", path + "MacOS/ChatGPT", "com.openai.codex"),
+            inspect.Process(21, 20, "Helper", path + "Frameworks/Helper.app/Contents/MacOS/Helper", "com.openai.codex"),
+        ]
+        with patch.object(inspect.platform, "system", return_value="Darwin"), patch.object(inspect.doctor, "_desktop_status", return_value={"virtual_devices": []}), patch.object(inspect, "macos_processes", return_value=processes), patch("gateway.endpoints.macos_capture.list_targets", return_value=[]):
+            with patch.object(inspect, "macos_audio_sessions", return_value=[{"pid": 21, "session_state": "inactive"}]):
+                events = []
+                await inspect.desktop_inspect(target="Codex", no_capture=True, emit=events.append)
+                self.assertEqual(events[0]["selected_root_pid"], 20)
+            with patch.object(inspect, "macos_audio_sessions", return_value=[]):
+                events = []
+                await inspect.desktop_inspect(target="Codex", no_capture=True, emit=events.append)
+                self.assertEqual(events[0]["selected_root_pid"], 20)
+
 
 if __name__ == "__main__":
     unittest.main()
