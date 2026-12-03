@@ -237,6 +237,7 @@ class CallHub(CallGateMixin):
         self._udp_tx_seq = 0
         self._udp_rx_last_seq: Dict[str, int] = {}
         self.udp_rx_lost = 0
+        self.bypass_uplink_agc: bool = False
         try:
             self.uplink_agc = UplinkAGC(
                 target_rms=3200.0, noise_gate_rms=55.0, max_gain=4.0,
@@ -811,7 +812,7 @@ class CallHub(CallGateMixin):
     async def start_session(
         self,
         cfg: SessionConfig,
-        wait_for_answer: bool = True,
+        wait_for_answer: bool | None = None,
         ai_speak_first: bool = False,
         gate_mode: Literal["auto_smart", "manual", "auto_mic"] = "auto_smart",
         *,
@@ -821,6 +822,8 @@ class CallHub(CallGateMixin):
     ) -> None:
         if gate_mode not in VALID_GATE_MODES:
             raise ValueError(f"Unsupported gate mode: {gate_mode}")
+        if wait_for_answer is None:
+            wait_for_answer = registry.get_provider(cfg.provider).kind != "desktop_bridge"
         async with self._session_start_lock(replace_active) as revision:
             if revision != self._session_revision:
                 return
@@ -939,6 +942,8 @@ class CallHub(CallGateMixin):
                 raise
 
             self.provider = prov
+            capabilities = getattr(prov, "CAPABILITIES", LiveProvider.CAPABILITIES)
+            self.bypass_uplink_agc = capabilities.bypass_uplink_agc is True and not cfg.options.get("uplink_agc", False)
             prov.stream_epoch = self.stream_epoch
             self.active_cfg = cfg
             self.wait_for_answer = wait_for_answer
@@ -954,7 +959,7 @@ class CallHub(CallGateMixin):
                     await self._stop_session_locked()
                     await self.broadcast_ui({"type": "session", "active": False})
                     return
-                if not wait_for_answer and ai_speak_first:
+                if not wait_for_answer and ai_speak_first and capabilities.supports_nudge:
                     await prov.send_text_nudge("电话刚刚接通，现在请立刻自然地开口说你的第一句开场白。")
             except BaseException as exc:
                 await self._stop_session_locked(failed=not isinstance(exc, asyncio.CancelledError))
@@ -971,6 +976,7 @@ class CallHub(CallGateMixin):
             self.registry.begin_stop(session.session_id)
         provider = self.provider
         self.provider = None
+        self.bypass_uplink_agc = False
         self._advance_stream_epoch()
         self.active_cfg = None
         self._provider_needs_reconnect = False
@@ -1266,7 +1272,7 @@ async def ws_ui(ws: WebSocket) -> None:
                     if cmd == "start":
                         cfg = SessionConfig(
                             provider=data["provider"],
-                            model=data["model"],
+                            model=data.get("model", ""),
                             voice=data.get("voice", ""),
                             system_prompt=data.get("system_prompt", ""),
                             language=data.get("language", "zh"),
@@ -1274,7 +1280,7 @@ async def ws_ui(ws: WebSocket) -> None:
                         )
                         await hub.start_session(
                             cfg,
-                            wait_for_answer=bool(data.get("wait_for_answer", True)),
+                            wait_for_answer=data.get("wait_for_answer"),
                             ai_speak_first=bool(data.get("ai_speak_first", False)),
                             gate_mode=data.get("gate_mode", "auto_smart"),
                         )

@@ -275,6 +275,7 @@ class MacOSCaptureTests(unittest.IsolatedAsyncioTestCase):
         args, kwargs = catap.record_process.call_args
         self.assertIs(args[0], process)
         self.assertEqual(kwargs["max_pending_buffers"], 64)
+        self.assertNotIn("mute", kwargs)
         self.assertEqual(endpoint.target.instance, 12)
         session.start.assert_called_once()
         kwargs["on_buffer"](SimpleNamespace(data=np.ones(960, dtype=np.float32).tobytes(),
@@ -438,6 +439,110 @@ class CatapAdapterTests(unittest.TestCase):
 
 
 class CatapCleanupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_multi_target_and_mute_forwarding_and_cleanup(self):
+        for multiple in (False, True):
+            for mute in (False, True):
+                with self.subTest(multiple=multiple, mute=mute):
+                    session = Mock(capture_failed=False)
+                    module = SimpleNamespace(record_process=Mock(return_value=session),
+                                             record_processes=Mock(return_value=session))
+                    targets = [DesktopTarget(1, "audio", handle="one")]
+                    if multiple:
+                        targets.append(DesktopTarget(2, "audio", handle="two"))
+                    endpoint = MacOSCaptureEndpoint(targets[0], on_pcm=AsyncMock(), mute=mute,
+                                                    targets=targets, backend=_CatapBackend(module))
+                    await endpoint.start()
+                    record = module.record_processes if multiple else module.record_process
+                    self.assertEqual(record.call_args.args, (["one", "two"],) if multiple else ("one",))
+                    self.assertEqual(record.call_args.kwargs["max_pending_buffers"], 64)
+                    self.assertEqual(record.call_args.kwargs.get("mute", False), mute)
+                    if not mute:
+                        self.assertNotIn("mute", record.call_args.kwargs)
+                    await endpoint.stop()
+                    await endpoint.stop()
+                    session.close.assert_called_once()
+
+    async def test_mute_unsupported_fails_closed_and_releases_playback(self):
+        for multiple in (False, True):
+            for failure in ("signature", "runtime"):
+                def old_record(handle, *, on_buffer, max_pending_buffers):
+                    self.fail("Legacy function must reject mute before opening a tap")
+                record = old_record if failure == "signature" else Mock(side_effect=TypeError("mute unsupported"))
+                backend = _CatapBackend(SimpleNamespace(record_process=record, record_processes=record))
+                playback = Mock()
+                backend.playback_rate = Mock(return_value=16000)
+                backend.open_playback = Mock(return_value=playback)
+                targets = [DesktopTarget(1, "audio", handle="one"), DesktopTarget(2, "audio", handle="two")]
+                endpoint = MacOSCaptureEndpoint(targets[0], on_pcm=AsyncMock(), mute=True,
+                                                targets=targets if multiple else targets[:1], playback=0, backend=backend)
+                with self.subTest(multiple=multiple, failure=failure), self.assertRaisesRegex(CaptureUnavailable, "CATapMuted"):
+                    await endpoint.start()
+                await endpoint.stop()
+                playback.stop.assert_called_once()
+
+    async def test_multi_target_requires_record_processes(self):
+        module = SimpleNamespace(record_process=Mock())
+        targets = [DesktopTarget(1, "a"), DesktopTarget(2, "b")]
+        endpoint = MacOSCaptureEndpoint(targets[0], on_pcm=AsyncMock(), targets=targets, backend=_CatapBackend(module))
+        with self.assertRaisesRegex(CaptureUnavailable, "record_processes"):
+            await endpoint.start()
+        module.record_process.assert_not_called()
+        await endpoint.stop()
+
+    async def test_cancelled_multi_mute_start_closes_late_tap(self):
+        import threading
+        entered, release = threading.Event(), threading.Event()
+        def start():
+            entered.set()
+            release.wait(2)
+        session = Mock(start=Mock(side_effect=start), capture_failed=False)
+        targets = [DesktopTarget(1, "a"), DesktopTarget(2, "b")]
+        module = SimpleNamespace(record_process=Mock(), record_processes=Mock(return_value=session))
+        endpoint = MacOSCaptureEndpoint(targets[0], on_pcm=AsyncMock(), targets=targets, mute=True, backend=_CatapBackend(module))
+        task = asyncio.create_task(endpoint.start())
+        try:
+            await wait_until(entered.is_set)
+            task.cancel()
+        finally:
+            release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await endpoint.stop()
+        session.close.assert_called_once()
+
+    async def test_multi_mute_partial_start_closes_tap_and_playback(self):
+        session = Mock(start=Mock(side_effect=OSError("tap start failed")), capture_failed=False)
+        module = SimpleNamespace(record_process=Mock(), record_processes=Mock(return_value=session))
+        backend = _CatapBackend(module)
+        playback = Mock()
+        backend.playback_rate = Mock(return_value=16000)
+        backend.open_playback = Mock(return_value=playback)
+        targets = [DesktopTarget(1, "a"), DesktopTarget(2, "b")]
+        endpoint = MacOSCaptureEndpoint(targets[0], targets=targets, mute=True, playback=0,
+                                        on_pcm=AsyncMock(), backend=backend)
+        with self.assertRaisesRegex(OSError, "tap start failed"):
+            await endpoint.start()
+        await endpoint.stop()
+        session.close.assert_called_once()
+        playback.stop.assert_called_once()
+
+    async def test_multi_recovery_does_not_reuse_missing_peer_handle(self):
+        session = Mock(capture_failed=False)
+        targets = [DesktopTarget(1, "a", handle="one"), DesktopTarget(2, "b", handle="two")]
+        module = SimpleNamespace(record_process=Mock(), record_processes=Mock(return_value=session))
+        backend = _CatapBackend(module)
+        backend.list_targets = Mock(return_value=targets)
+        endpoint = MacOSCaptureEndpoint(targets[0], targets=targets, mute=True,
+                                        on_pcm=AsyncMock(), backend=backend)
+        self.addAsyncCleanup(endpoint.stop)
+        await endpoint.start()
+        backend.list_targets.return_value = targets[:1]
+        await endpoint._recover_capture(False)
+        self.assertTrue(endpoint.capture_failed)
+        session.close.assert_called_once()
+        module.record_processes.assert_called_once()
+        module.record_process.assert_not_called()
+
     async def test_partial_start_uses_close_and_preserves_original_error(self):
         session = Mock(
             start=Mock(side_effect=OSError("capture unavailable")),

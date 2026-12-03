@@ -57,7 +57,7 @@ class OutputAudio:
 NudgeScope = Literal["next_turn", "session"]
 
 
-ProviderKind = Literal["realtime_api", "tts_pipeline", "web_bridge"]
+ProviderKind = Literal["realtime_api", "tts_pipeline", "web_bridge", "desktop_bridge"]
 
 
 @dataclass(frozen=True)
@@ -71,6 +71,7 @@ class ProviderCapabilities:
     supports_system_prompt: bool = True
     requires_api_key: bool = True
     transport: str = "websocket"
+    bypass_uplink_agc: bool = False
 
 
 class NudgeScopeError(ValueError):

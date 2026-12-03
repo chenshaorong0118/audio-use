@@ -29,9 +29,9 @@ class ProviderRegistryTests(unittest.IsolatedAsyncioTestCase):
         self.callbacks = LiveCallbacks(*(AsyncMock() for _ in range(6)))
 
     def test_builtin_catalog_defaults_and_capabilities(self):
-        self.assertEqual(self.registry.runnable_provider_ids(), ("gemini", "openai"))
-        self.assertEqual(len(self.registry.list_providers()), 5)
-        self.assertEqual(len(self.registry.list_providers(False)), 2)
+        self.assertEqual(self.registry.runnable_provider_ids(), ("gemini", "openai", "desktop_voice"))
+        self.assertEqual(len(self.registry.list_providers()), 6)
+        self.assertEqual(len(self.registry.list_providers(False)), 3)
         gemini = self.registry.get_provider("gemini")
         self.assertIn("gemini-3.1-flash-live-preview", gemini.models)
         self.assertIn("Puck", gemini.voices)
@@ -78,7 +78,7 @@ class ProviderRegistryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(provider.cfg, cfg)
             self.assertIs(provider.cbs, self.callbacks)
             self.assertEqual(provider.api_key, "")
-        self.assertEqual(len(self.registry.runnable_provider_ids()), 5)
+        self.assertEqual(len(self.registry.runnable_provider_ids()), 6)
 
     def test_dynamic_wire_acceptance_and_planned_rejection(self):
         self.registry.register_provider(ProviderSpec("custom_voice", "Plugin", factory=Plugin))

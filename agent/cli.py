@@ -100,6 +100,7 @@ def _parser() -> argparse.ArgumentParser:
     selector.add_argument("--target", type=_nonempty)
     selector.add_argument("--pid", type=_positive_pid)
     inspect.add_argument("--seconds", type=_positive_float, default=10.0)
+    inspect.add_argument("--mute", action="store_true", default=argparse.SUPPRESS, help="Mute captured app output using macOS CATapMuted.")
     inspect.add_argument("--interval", type=_positive_float, default=0.25)
     inspect.add_argument("--no-capture", action="store_true")
 

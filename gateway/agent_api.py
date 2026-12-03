@@ -338,6 +338,10 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
         }
         request_id = _request_id(body, defaults.keys() | {"provider", "model", "endpoint_id", "options"})
         params = {**defaults, **{key: value for key, value in body.items() if key != "request_id"}}
+        if params.get("provider") in registry.runnable_provider_ids() and registry.get_provider(params["provider"]).kind == "desktop_bridge":
+            params.setdefault("model", "")
+            if "wait_for_answer" not in body:
+                params["wait_for_answer"] = False
         if "endpoint_id" in params and (
             not isinstance(params["endpoint_id"], str) or not params["endpoint_id"].strip()
         ):

@@ -98,7 +98,8 @@ def validate_command(data: Dict[str, Any]) -> None:
     if cmd == "start":
         if data.get("provider") not in registry.runnable_provider_ids():
             raise ValueError("Unsupported provider")
-        if not data.get("model", "").strip() or len(data["model"]) > 256:
+        desktop = registry.get_provider(data["provider"]).kind == "desktop_bridge"
+        if (not desktop and not data.get("model", "").strip()) or len(data.get("model", "")) > 256:
             raise ValueError("Expected a model name of at most 256 characters")
         if data.get("language", "zh") not in ("zh", "en", "auto"):
             raise ValueError("Unsupported language")

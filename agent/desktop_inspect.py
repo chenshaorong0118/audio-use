@@ -13,7 +13,6 @@ import time
 from dataclasses import asdict, dataclass
 from importlib import import_module
 from pathlib import Path, PurePosixPath
-from types import SimpleNamespace
 
 from . import doctor
 from .client import AgentError
@@ -450,33 +449,21 @@ async def capture_levels(factory, *, seconds: float, interval: float, emit):
                   bool(endpoint and endpoint.silence_warning)), "error": error, "interrupted": interrupted})
 
 
-def _macos_endpoint(targets, on_pcm, notes):
+def _macos_endpoint(targets, on_pcm, notes, *, mute=False):
     _ensure_gateway_path()
-    from gateway.endpoints.macos_capture import MacOSCaptureEndpoint, _CatapBackend
+    from gateway.endpoints.macos_capture import MacOSCaptureEndpoint
 
-    backend = _CatapBackend()
-    module = backend._catap()
-    if len(targets) > 1 and callable(getattr(module, "record_processes", None)):
-        # Reuse the existing format converter and stream lifecycle for one mixed tap.
-        class MultiBackend(_CatapBackend):
-            def open_capture(self, target, on_buffer):
-                proxy = SimpleNamespace(record_process=lambda handle, **kwargs: module.record_processes(
-                    [t.handle for t in targets], **kwargs,
-                ))
-                return _CatapBackend(proxy).open_capture(target, on_buffer)
-
-        backend = MultiBackend(module)
-    else:
-        if len(targets) > 1:
-            notes.append("catap has no record_processes; capturing one audio PID.")
-        targets = targets[:1]
-    return MacOSCaptureEndpoint(targets[0], on_pcm=on_pcm, playback=None, backend=backend), [t.pid for t in targets]
+    return MacOSCaptureEndpoint(
+        targets[0], on_pcm=on_pcm, playback=None, targets=targets, mute=mute,
+    ), [t.pid for t in targets]
 
 
-async def desktop_inspect(*, target=None, pid=None, seconds=10.0, interval=0.25, no_capture=False, emit):
+async def desktop_inspect(*, target=None, pid=None, seconds=10.0, interval=0.25, no_capture=False, mute=False, emit):
     system = platform.system()
     if system not in ("Windows", "Darwin"):
         raise AgentError("desktop_inspect", "desktop-inspect requires Windows or macOS")
+    if system == "Windows" and mute:
+        raise AgentError("desktop_inspect", "Windows capture cannot mute via the system mixer to prevent speaker output; route the app output to a separate virtual output device.")
     errors, notes, audio_targets = [], [], []
     desktop = doctor._desktop_status(doctor._os_status(), ())
     try:
@@ -509,7 +496,7 @@ async def desktop_inspect(*, target=None, pid=None, seconds=10.0, interval=0.25,
               "virtual_devices": desktop["virtual_devices"], "process_trees": trees,
               "audio_sessions": sessions, "candidate_root_pids": candidates,
               "selected_root_pid": selected["root_pid"] if selected else None, "captured_pids": [],
-              "capture_enabled": not no_capture, "rms_unit": "pcm16", "frame_unit": "PCM callback block",
+              "capture_enabled": not no_capture, "mute_capture": mute, "rms_unit": "pcm16", "frame_unit": "PCM callback block",
               "dbfs_silence": None, "errors": errors, "notes": notes}
     if no_capture:
         emit(header)
@@ -529,7 +516,7 @@ async def desktop_inspect(*, target=None, pid=None, seconds=10.0, interval=0.25,
         targets = sorted((t for t in audio_targets if t.pid in selected_pids), key=lambda t: (t.pid not in active, t.pid))
         if not targets:
             raise RuntimeError("No catap audio process in the selected tree")
-        endpoint, header["captured_pids"] = _macos_endpoint(targets, on_pcm, notes)
+        endpoint, header["captured_pids"] = _macos_endpoint(targets, on_pcm, notes, **({"mute": True} if mute else {}))
         return endpoint
 
     # Prepare the endpoint before emitting the header so capture scope is explicit.

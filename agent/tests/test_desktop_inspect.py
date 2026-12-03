@@ -47,6 +47,12 @@ class InspectCLITests(unittest.TestCase):
             self.assertEqual((self.seen["pid"], self.seen["seconds"], self.seen["interval"]), (12345, 2.5, 0.1))
             client.assert_not_called()
 
+    def test_mute_flag_is_forwarded(self):
+        with patch.object(inspect, "desktop_inspect", new_callable=AsyncMock) as run:
+            code, _, error = self.invoke("desktop-inspect", "--target", "Codex", "--mute", "--json")
+        self.assertEqual((code, error), (0, ""))
+        self.assertTrue(run.await_args.kwargs["mute"])
+
 
 class ProcessTests(unittest.TestCase):
     def test_windows_electron_roots_and_descendants(self):
@@ -372,7 +378,7 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(events), 1)
             endpoint.stop.assert_awaited_once()
 
-    async def test_macos_multi_capture_reuses_existing_conversion_and_fallback(self):
+    async def test_macos_multi_capture_reuses_endpoint_conversion_and_fails_if_unsupported(self):
         from gateway.endpoints.native_desktop import DesktopTarget
         from gateway.endpoints import macos_capture
         module = NS(record_process=Mock(), record_processes=Mock(), list_audio_processes=Mock())
@@ -380,19 +386,43 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         notes, buffers = [], []
         with patch.object(macos_capture._CatapBackend, "_catap", lambda backend: backend._module or module):
             endpoint, pids = inspect._macos_endpoint(targets, AsyncMock(), notes)
-            stream = endpoint._backend.open_capture(targets[0], lambda samples, rate: buffers.append((samples, rate)))
+            self.addAsyncCleanup(endpoint.stop)
+            await endpoint._open_capture(targets[0])
             self.assertEqual(pids, [11, 12])
             self.assertIsNone(endpoint._playback_device)
             module.record_processes.assert_called_once()
             self.assertEqual(module.record_processes.call_args.args, (["audio-11", "audio-12"],))
+            # Exercise the shared converter separately with the same targets.
+            endpoint._backend.open_capture(targets[0], lambda samples, rate: buffers.append((samples, rate)), extra_targets=targets[1:])
             cb = module.record_processes.call_args.kwargs["on_buffer"]
             cb(NS(data=struct.pack("<f", 0.5) * 4, format=NS(sample_rate=48000, num_channels=1, sample_type="float", bits_per_sample=32)))
             self.assertEqual(buffers[0][1], 48000)
             self.assertEqual(buffers[0][0].tolist(), [[0.5]] * 4)
             module.record_processes = None
-            endpoint, pids = inspect._macos_endpoint(targets, AsyncMock(), notes)
-            self.assertEqual(pids, [11])
-            self.assertIn("one audio PID", notes[0])
+            from gateway.endpoints.native_desktop import CaptureUnavailable
+            with self.assertRaisesRegex(CaptureUnavailable, "record_processes"):
+                endpoint._backend.open_capture(targets[0], Mock(), extra_targets=targets[1:])
+
+    async def test_mute_rejected_on_windows_before_enumeration(self):
+        from agent.client import AgentError
+        with patch.object(inspect.platform, "system", return_value="Windows"), patch.object(inspect, "windows_processes") as processes:
+            with self.assertRaisesRegex(AgentError, "virtual output device"):
+                await inspect.desktop_inspect(target="Codex", mute=True, emit=Mock())
+            processes.assert_not_called()
+
+    async def test_macos_mute_reaches_endpoint_and_header(self):
+        from gateway.endpoints.native_desktop import DesktopTarget
+        from gateway.endpoints import macos_capture
+        targets = [DesktopTarget(10, "Codex")]
+        processes = [inspect.Process(10, 1, "Codex")]
+        endpoint = NS(start=AsyncMock(), stop=AsyncMock(), capture_failed=False, silence_warning=False)
+        with patch.object(inspect.platform, "system", return_value="Darwin"), patch.object(inspect.doctor, "_desktop_status", return_value={"virtual_devices": []}), patch.object(inspect, "macos_processes", return_value=processes), patch.object(macos_capture, "list_targets", return_value=targets), patch.object(inspect, "macos_audio_sessions", return_value=[]), patch.object(macos_capture, "MacOSCaptureEndpoint", return_value=endpoint) as constructor:
+            events = []
+            await inspect.desktop_inspect(target="Codex", mute=True, seconds=0.001, emit=events.append)
+        self.assertTrue(events[0]["mute_capture"])
+        self.assertTrue(constructor.call_args.kwargs["mute"])
+        self.assertEqual(constructor.call_args.kwargs["targets"], targets)
+        endpoint.stop.assert_awaited_once()
 
 
 if __name__ == "__main__":
