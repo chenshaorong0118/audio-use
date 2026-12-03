@@ -23,7 +23,7 @@
 6. **Strict privacy redlines:**
    - Windows process capture failure MUST return `process_capture_unavailable` — **never** silently fall back to system-wide loopback (system loopback requires explicit opt-in flag).
    - Never silently change OS default microphone; any explicit temporary switch must record prior value and restore only if still owned by `audio-use`.
-   - No third-party driver binaries (BlackHole / VB-CABLE) in repo.
+   - No third-party driver binaries in repo.
 7. **Compatibility over abstraction purity:** Wrap existing `CallHub`, `LiveProvider`, `EndpointConn`, `UdpAudioProtocol`, `Pacer`, and `CallGateMixin` incrementally; never rewrite working media hot paths for aesthetic symmetry.
 8. **Control plane never blocks media loops:** Media queues (low-latency, bounded, drop-stale), session transcript event store (bounded, cursor-readable), and SSE subscriber queues (disconnect slow consumers) MUST remain separate.
 
@@ -34,7 +34,7 @@
 ```text
 audio-use/
 ├── LICENSE                      # MIT (added in M1)
-├── THIRD_PARTY_NOTICES.md       # External-only notice for BlackHole (GPLv3) / VB-CABLE (added in M1)
+├── THIRD_PARTY_NOTICES.md       # External driver notices (added in M1)
 ├── pyproject.toml               # Python package, `audio-use` CLI, optional [mcp] & OS extras (added in M2)
 ├── SKILL.md                     # Agent SOP & setup guide (added in M3; source of truth)
 ├── agent/                       # Stateless control-plane clients (M2): cli.py, client.py, mcp_server.py, schemas.py

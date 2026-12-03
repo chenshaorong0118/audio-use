@@ -1,45 +1,55 @@
-# Windows 安装、桌面音频与诊断
+# Windows 安装指南
 
-Audio Use 是跨平台 Audio Runtime 与 Agent Control Plane；默认体验为 **Microsoft WASAPI Application Loopback + VB-CABLE**，无需 StickS3。原生进程抓音要求 **Windows 11 build 20348+**，实现与模拟/CI 测试通过，**真实微信/会议通话仍待验收**。既有 Windows USB 枚举/测试音不能证明原生桌面路径已通过，详见[平台矩阵](PROJECT-STATUS.md)。
+用 **Microsoft WASAPI Application Loopback** 抓取指定进程树，再通过 **VB-CABLE** 把 AI 语音送进通话应用。无需 StickS3，也无需更改系统默认音频设备。
 
-## 一、拉取仓库
+要求 **Windows 11 build 20348+**。原生捕获实现与 CI/模拟单测已通过，真实微信/会议通话仍待验收；既有 USB 测试音结果不代表原生通话通过。[完整平台状态](PROJECT-STATUS.md)
 
-可使用 [README 一句话安装](../README.zh-CN.md#4-桌面快速开始macos--windows)，或先克隆后在根目录运行安装器：
+## 安装与启动
+
+已有仓库时，在根目录运行：
 
 ```powershell
-git clone https://github.com/chenshaorong0118/audio-use.git
-cd audio-use
 .\install.ps1
+.\.venv\Scripts\Activate.ps1
+audio-use gateway
 ```
 
-安装器使用 uv/Python 3.12（或已有 Python 3.12），创建根目录 .venv 并注册检测到的项目客户端。`.\install.ps1 -SkipAgent` 跳过注册。VB-CABLE 不会由安装器自动安装。
+首次安装可用 [README 的一行命令](../README.zh-CN.md#桌面快速开始)。安装器使用 uv/Python 3.12（或已有 Python 3.12），创建根目录环境，并注册检测到的项目客户端；`-SkipAgent` 可跳过注册。
 
-## 二、启动网关与原生桌面音频
+打开 **<http://127.0.0.1:8765>**，配置并测试 OpenAI 或 Gemini Key，可选填写自定义兼容服务器 URL。已有 `gateway/.env` 无需重新复制；进程环境变量优先于文件配置。
 
-手动安装继续支持，基础网关/CLI Python 3.10+；以下从仓库根目录执行，不另建 gateway/.venv：
+<details>
+<summary><strong>手动安装</strong></summary>
+
+基础网关/CLI 支持 Python 3.10+。从仓库根目录执行：
 
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[windows]"
-if (-not (Test-Path gateway/.env)) { Copy-Item gateway/.env.example gateway/.env }
-# 私下编辑已有配置，或使用本地控制台配置 Key。
 audio-use gateway
 ```
 
-若安装器已建好环境，直接激活它并启动即可。模块化 `.[gateway,mcp,desktop,windows-capture]` 仍可用；`python gateway/server.py` 仍从根目录启动。打开 <http://127.0.0.1:8765> 配置并测试至少一家 OpenAI / Gemini Key，可选填写兼容服务器 URL。环境变量优先于本地文件；不要覆盖已有 .env。仅本机桌面可用 `audio-use gateway --host 127.0.0.1`。
+模块化 `.[gateway,mcp,desktop,windows-capture]` 仍可使用；`python gateway/server.py` 也可从根目录启动。仅本机使用时，`audio-use gateway --host 127.0.0.1` 将控制台监听限制在本机。
 
-### 安装与选择 VB-CABLE
+</details>
 
-从 [VB-Audio 官方页面](https://vb-audio.com/Cable/) 下载 VB-CABLE，管理员安装，按提示重启并重新打开通话 App。
+## 安装 VB-CABLE
 
-| 音频方向 | 应选设备 |
+从 [VB-Audio 官方页面](https://vb-audio.com/Cable/)下载 VB-CABLE，使用管理员安装器，按提示重启，再重新打开通话应用。Audio Use 安装脚本不代装此驱动。
+
+| 位置 | 选择 |
 |---|---|
-| 网关 AI 播放输出 | **CABLE Input**（播放设备） |
-| 微信/会议 App 麦克风 | **CABLE Output**（录音设备） |
-| 对方声音 | WASAPI 指定进程树抓取；App 扬声器保持正常输出 |
+| Audio Use 的 AI 播放设备 | **CABLE Input**（播放端） |
+| 微信 / 会议应用的麦克风 | **CABLE Output**（录音端） |
+| 通话应用的扬声器 | 保持原来的耳机或音箱 |
+| 对方声音 | 由 WASAPI 抓取指定进程树 |
 
-不要把对方声音送入 CABLE Input，避免回送；无需修改系统默认设备。另开已激活环境的终端：
+**AI → CABLE Input → CABLE Output → 应用麦克风。** 不要把对方声音送入 CABLE Input，避免将其回送给对方。
+
+## 接入桌面端点
+
+在另一个已激活环境的终端运行：
 
 ```powershell
 audio-use doctor --json
@@ -47,30 +57,25 @@ audio-use desktop-targets --preset wechat --json
 audio-use desktop-start --pid PID --playback-device "CABLE Input" --json
 ```
 
-将 PID 替换为发现结果，保留 endpoint_id 并核对 `capture_mode: process`。会话启动、字幕、Nudge 与释放见[桌面快速开始](QUICKSTART-DESKTOP-AGENT.md)；13 工具、客户端注册与 Skill 见 [MCP 指南](MCP-SETUP.md)。微信拨号/接听/挂断由用户手动操作；stop 只停止 AI，不挂断 App 通话。
+替换 PID，保存返回的 `endpoint_id`，并核对 `capture_mode: process`。随后按[桌面快速开始](QUICKSTART-DESKTOP-AGENT.md)启动会话、读取字幕并释放端点。MCP/Skill 安装见 [MCP 指南](MCP-SETUP.md)。
 
-### 隐私与排障
+微信拨号、接听和挂断由用户手动操作。`audio-use stop` 只停止 AI 参与，不会挂断应用通话。
 
-- 进程抓音失败返回 **process_capture_unavailable**，不静默回退全系统录音。检查系统 build、comtypes 和最新 PID；正常路线保持 `--allow-system-loopback` 关闭。显式启用该参数将允许抓取默认输出上的其他系统音频。
-- AI 无声时检查 CABLE Input → CABLE Output 方向、App 内实际选麦、设备名称与重启状态。收到 accepted 不能证明对方听到了声音。
-- 401 时检查是否有冲突的 AGENT_API_TOKEN；优先使用本地生成的状态文件，勿把 Token 放进命令。
-- WAV 默认关闭；JSONL/WAV 及完整配置见 [PROJECT-STATUS.md](PROJECT-STATUS.md)。
-- 默认控制台/设备 TCP 8765、硬件 UDP 8766；Agent HTTP/SSE 固定使用默认 loopback 8767。仅本机桌面不需要新增 LAN 防火墙规则；硬件接入时见下方 USB 指南。
+## 隐私与排障
 
-### 网关与 USB 兼容路径
+| 现象 | 检查 |
+|---|---|
+| process_capture_unavailable | 系统 build、comtypes、目标应用是否重启；重新发现 PID |
+| 对方听不到 AI | 播放选 CABLE Input，应用麦克风选 CABLE Output；核对应用实际选麦 |
+| 回声 | 对方声音不要进入 CABLE Input，保持应用扬声器正常输出 |
+| 401 Unauthorized | 核对 AGENT_API_TOKEN 是否冲突；优先共用默认本地状态文件 |
 
-Windows 10 的历史步骤只针对网关/USB 耳麦，不代表支持原生进程抓音；Windows 安装器以 Windows 11 为目标。浏览器麦克风试聊可先检查引擎与字幕，它不验证真实 App 通话。旧版音频桥仍在 [DESKTOP-WECHAT.md](DESKTOP-WECHAT.md) 保留。
+进程抓音失败会报错，**不会静默回退全系统录音**。`--allow-system-loopback` 是显式选择，允许采集默认输出上的其他系统声音；正常流程保持关闭。
 
-## 二、3 分钟跑通网关 + 双 Live API（零硬件先测）
+WAV 默认关闭。配置与日志选项见 [PROJECT-STATUS.md](PROJECT-STATUS.md)。本机桌面流程不需要新增 LAN 防火墙规则；Agent HTTP/SSE 保持 loopback，默认端口 8767。
 
-旧章节入口保留：请使用上方仓库根目录环境与本地控制台。可以任选一家引擎试聊，不要求同时配置两家；所需时间随下载和系统环境变化。
+## 可选 USB / 硬件路径
 
-## 三、无需 ESP-IDF，直接刷云端编译好的 StickS3 固件
+[USB / 移动端点指南](SETUP-USB-ENDPOINT.md)保留五种固件、COM 口查询、首次 0x0 / 应用 0x10000 刷写、SoftAP 配网，以及硬件接入所需的 TCP 8765 / UDP 8766 防火墙规则。固件开发才需要 ESP-IDF v5.4。
 
-StickS3 是可选 USB 兼容端点。五种 CI 固件、bridge48k 推荐、下载模式、COM 口查询、首次 0x0 与后续保留 NVS 的 0x10000 刷写见 [USB 指南](SETUP-USB-ENDPOINT.md#9-windows-下载模式刷写与免驱检查)。SoftAP 配网与 TCP 8765 / UDP 8766 私有 LAN 防火墙规则也在那里。
-
-保留已有 Windows USB 证据：播放/录音与 HID 免驱枚举 **错误码 0**，2 秒 tone440 **64000/64000 B**。Android/Lightning/Linux USB 通话与 iOS HID 挂断边界见 [USB 指南](SETUP-USB-ENDPOINT.md#11-移动平台验证边界)。
-
-## 四、Windows 本地编译固件（修改 Wi-Fi 与网关 IP）
-
-仅开发固件时需要 ESP-IDF v5.4。预编译 bridge/bridge48k 直接用 SoftAP 配网即可；不要求把 Wi-Fi 密码编入固件。原 menuconfig、build、flash 和安全说明见 [Windows USB 构建](SETUP-USB-ENDPOINT.md#10-windows-可选-esp-idf-构建)。
+既有 Windows USB 证据为播放/录音与 HID 免驱枚举 **错误码 0**、2 秒 tone440 **64000/64000 B**。浏览器试聊与 USB 测试分别验证各自路径；原生桌面通话仍待实机验收。旧版 Windows 音频桥见[桌面路由](DESKTOP-WECHAT.md)。

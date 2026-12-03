@@ -63,7 +63,7 @@ UDP transport and five firmware variants. Existing reported hardware checks:
 
 Android, Lightning adapters and Linux physical USB calls remain to verify.
 See the [USB / Mobile Endpoint guide](SETUP-USB-ENDPOINT.md) for firmware and
-provisioning; the [91-second demo](../README.md#8-mobile-compatibility-android--ios--sticks3)
+provisioning; the [91-second demo](../README.md#mobile-compatibility)
 remains in the README's Mobile Compatibility section.
 
 The reported iPhone hardware run lasted 165 seconds with zero disconnects,

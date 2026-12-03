@@ -203,7 +203,7 @@ idf.py -p COM5 flash
 
 ## 11. 移动平台验证边界
 
-- **iOS USB-C**：上述已测试 iPhone 蜂窝/微信路径与 165 秒记录继续有效，不能扩展为全部机型、App 或网络保证。[91 秒演示与封面](../README.zh-CN.md#8-移动兼容android--ios--sticks3)继续保留。
+- **iOS USB-C**：上述已测试 iPhone 蜂窝/微信路径与 165 秒记录继续有效，不能扩展为全部机型、App 或网络保证。[91 秒演示与封面](../README.zh-CN.md#移动兼容)继续保留。
 - **Android USB-C**：通用 UAC 固件已实现，但设备/ROM、OTG 供电、微信等 App 路由尚待真机验证；无原生 Android 抓音后端。
 - **Lightning iPhone / Linux USB 主机**：物理通话路由仍待验证。
 - **HID**：发送成功不证明接听/挂断成功；停止 AI 会话不等于挂断远端通话。

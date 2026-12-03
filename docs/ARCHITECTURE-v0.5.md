@@ -70,26 +70,28 @@ The ESP32-S3/StickS3 should appear in documentation as one endpoint implementati
 ## 3. Architecture
 
 ```text
-External Agent
-    ↓
-CLI / MCP / Skill
-    ↓
-Local Agent Control Plane (127.0.0.1:8767, HTTP / SSE)
-    ↓
-Audio Use Gateway
-├── SessionRegistry
-├── UtteranceAssembler
-├── CommandQueue
-├── ProviderRegistry → Gemini Live / OpenAI Realtime
-├── Audio DSP / Pacer / Echo Guard
-└── Endpoint Manager (endpoint lifecycle and routing)
-    ├── macOS Process Capture (catap Process Tap)
-    ├── macOS Virtual Mic / Sink
-    ├── Windows WASAPI Application Loopback
-    ├── Windows Virtual Microphone (VB-CABLE)
-    ├── USB Audio Class Endpoint (optional ESP32-S3 / StickS3)
-    │   └── LAN Hardware Transport: TCP/WS 8765 + UDP 8766
-    └── Future Linux / Android Native Endpoints (planned)
+                      External Agent
+                            │
+                     CLI / MCP / Skill
+                            │
+        Local Agent Control Plane · 127.0.0.1:8767
+                            │
+    ┌──────────────────────────────────────────────┐
+    │              Audio Use Gateway               │
+    │                                              │
+    │ SessionRegistry · UtteranceAssembler         │
+    │ CommandQueue · ProviderRegistry              │
+    │ Audio DSP · Pacer · Echo Guard               │
+    └──┬───────────────────────────────────────────┘
+       └─ Endpoint Manager
+          ├─ macOS Process Capture (catap)
+          ├─ macOS Virtual Mic / Sink
+          ├─ Windows WASAPI Application Loopback
+          ├─ Windows Virtual Microphone (VB-CABLE)
+          ├─ USB Audio Class Endpoint
+          │  └─ ESP32-S3 / StickS3 (optional)
+          │     LAN: TCP/WS 8765 + UDP 8766
+          └─ Linux / Android native endpoints (planned)
 ```
 
 “Endpoint Manager” names the gateway’s endpoint lifecycle/routing responsibility;

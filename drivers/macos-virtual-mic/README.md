@@ -131,5 +131,4 @@ and the installed SDK headers. The SDK names the default-device selectors
 `kAudioDevicePropertyDeviceCanBeDefaultDevice` and
 `kAudioDevicePropertyDeviceCanBeDefaultSystemDevice`.
 
-See [LICENSE](LICENSE). The driver is an original implementation with no
-BlackHole or other third-party driver source included.
+See [LICENSE](LICENSE). The driver is an original implementation with no third-party driver source included.
