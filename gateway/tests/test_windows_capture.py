@@ -57,6 +57,17 @@ class WindowsCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(mode == "process" or getattr(error, "code", None) == "process_capture_unavailable")
         self.assertEqual(self.backend.activate_system.call_count, 0)
 
+    async def test_playback_index_zero_is_preserved(self):
+        endpoint = self.endpoint(playback=0)
+        await endpoint.start()
+        self.assertEqual(endpoint.snapshot()["playback_device"], 0)
+        self.assertTrue(endpoint.capabilities.playback)
+        self.assertEqual(self.backend.playback.device, 0)
+        for value in (None, ""):
+            capture_only = self.endpoint(playback=value)
+            self.assertIsNone(capture_only.snapshot()["playback_device"])
+            self.assertFalse(capture_only.capabilities.playback)
+
     async def test_minimum_build_and_presets(self):
         self.backend.windows_build.return_value = 20347
         for consent in (False, True):

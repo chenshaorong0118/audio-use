@@ -75,7 +75,8 @@ class WindowsCaptureEndpoint(NativeDesktopEndpoint):
         self._allow_system_loopback = allow_system_loopback
         self._capture_error: ProcessCaptureUnavailable | None = None
         super().__init__(
-            target, on_pcm=on_pcm, playback=playback if playback else None, backend=self._windows_backend,
+            target, on_pcm=on_pcm, playback=None if playback is None or playback == "" else playback,
+            backend=self._windows_backend,
         )
 
     def snapshot(self) -> dict:
