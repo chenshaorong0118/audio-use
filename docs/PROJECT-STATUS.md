@@ -146,7 +146,7 @@ at least one live provider key before starting an AI session.
 Clone once, then follow the appropriate platform block:
 
 ```sh
-git clone https://github.com/chenshaorong0118/audio-use.git
+git clone https://github.com/audio-use/audio-use.git
 cd audio-use
 ```
 

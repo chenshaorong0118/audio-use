@@ -58,7 +58,7 @@ main() {
                 skip_agent=true
             fi
         else
-            git clone --depth 1 https://github.com/chenshaorong0118/audio-use.git "$root"
+            git clone --depth 1 https://github.com/audio-use/audio-use.git "$root"
         fi
     fi
     cd -- "$root"

@@ -4,7 +4,7 @@
 
 **面向 AI Agent 的跨平台实时音频运行时：原生桌面进程抓音、虚拟麦克风注入、实时语音引擎，以及统一 CLI/MCP 控制面。**
 
-[![CI](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml/badge.svg)](https://github.com/chenshaorong0118/audio-use/actions/workflows/build.yml)
+[![CI](https://github.com/audio-use/audio-use/actions/workflows/build.yml/badge.svg)](https://github.com/audio-use/audio-use/actions/workflows/build.yml)
 ![Agent](https://img.shields.io/badge/Agent-CLI%20%7C%20MCP%20%7C%20Skill-purple)
 ![Voice Engines](https://img.shields.io/badge/Voice-Gemini%20Live%20%7C%20OpenAI%20Realtime-orange)
 
@@ -77,13 +77,13 @@ Audio Use 由本地网关持续维护这条通道。Agent 可以读取字幕，�
 **macOS**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/audio-use/audio-use/main/install.sh | bash
 ```
 
 **Windows 11 · PowerShell**
 
 ```powershell
-irm https://raw.githubusercontent.com/chenshaorong0118/audio-use/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/audio-use/audio-use/main/install.ps1 | iex
 ```
 
 已经克隆仓库时，在根目录运行 `bash install.sh` 或 `.\install.ps1`。安装器创建 Python 3.12 环境，并注册检测到的项目客户端。macOS 在具备 Xcode command line tools 时可构建/安装 AudioUse 虚拟声卡；安装需要 sudo 并重启 CoreAudio，请先结束通话。Windows 需单独安装 [VB-CABLE](https://vb-audio.com/Cable/)。
@@ -186,13 +186,13 @@ audio-use providers --json
 
 <div align="center">
 
-<a href="https://github.com/chenshaorong0118/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo.mp4">
+<a href="https://github.com/audio-use/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo.mp4">
   <img src="docs/assets/demo-iphone-wechat-cover.jpg" width="320" alt="真机 iPhone 微信语音 + M5Stack StickS3 USB-C + Audio Use 网关实机演示">
 </a>
 
 <br>
 
-**▶ [点击观看完整实机演示（720p · 91 秒 · 含原声与字幕）](https://github.com/chenshaorong0118/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo.mp4)** · [极速加载版（8.3 MB）](https://github.com/chenshaorong0118/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo-web.mp4)
+**▶ [点击观看完整实机演示（720p · 91 秒 · 含原声与字幕）](https://github.com/audio-use/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo.mp4)** · [极速加载版（8.3 MB）](https://github.com/audio-use/audio-use/releases/download/v1.0.0/audio-use-iphone-wechat-demo-web.mp4)
 
 <sub>原生态无越狱 USB-C iPhone + M5Stack StickS3（<code>bridge48k</code>）+ Audio Use 控制台真机实录：全程实时全双工对话、自然插话打断与同步字幕流（头像与隐私位置已打码）。</sub>
 
@@ -208,7 +208,7 @@ audio-use providers --json
 
 165 秒记录来自单次运行，不代表每种组合都做过同样测试，也不证明 UDP 零丢包。USB 测试音结果不验证 Windows 原生通话。Android/Lightning 路由、iOS 蜂窝/大陆微信 HID 挂断仍待真机验证；Consumer Play/Pause（`0xCD`）和 Telephony Drop（`0x26`）已实现，不等于效果已确立。
 
-**[USB / 移动端点指南 →](docs/SETUP-USB-ENDPOINT.md)** 包含 [CI 固件下载](https://github.com/chenshaorong0118/audio-use/actions)、五种变体（`bridge48k`、`bridge`、`tone440`、`loopback`、`loopback48k`）、首次/仅应用刷写与 SoftAP 配网。硬件帧格式及 DSP 细节保留在[协议](docs/PROTOCOL.md)和[调优指南](docs/TUNING.md)中。
+**[USB / 移动端点指南 →](docs/SETUP-USB-ENDPOINT.md)** 包含 [CI 固件下载](https://github.com/audio-use/audio-use/actions)、五种变体（`bridge48k`、`bridge`、`tone440`、`loopback`、`loopback48k`）、首次/仅应用刷写与 SoftAP 配网。硬件帧格式及 DSP 细节保留在[协议](docs/PROTOCOL.md)和[调优指南](docs/TUNING.md)中。
 
 ## 安全与隐私
 

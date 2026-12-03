@@ -45,7 +45,7 @@ param(
                 }
             }
         } else {
-            Invoke-InstallCommand git @('clone', '--depth', '1', 'https://github.com/chenshaorong0118/audio-use.git', $Root)
+            Invoke-InstallCommand git @('clone', '--depth', '1', 'https://github.com/audio-use/audio-use.git', $Root)
         }
     }
     if (-not (Test-AudioUseCheckout $Root)) { throw 'The Audio Use checkout is incomplete.' }
