@@ -17,6 +17,7 @@ os.environ["AUDIO_USE_DISABLE_LOGS"] = "1"
 
 import agent_api
 import server
+from agent.client import AgentError
 from endpoints.macos_capture import MacOSCaptureEndpoint, list_targets
 from endpoints.native_desktop import DesktopTarget
 from endpoints.windows_capture import WindowsCaptureEndpoint
@@ -29,7 +30,7 @@ TOKEN = "agent-test-token"
 HOST = "127.0.0.1:8767"
 
 
-async def asgi_request(app, path, *, body=None, host=HOST, token=TOKEN, headers=(), send=None):
+async def asgi_request(app, path, *, body=None, host=HOST, token=TOKEN, headers=(), send=None, method=None):
     path, _, query = path.partition("?")
     request_headers = [] if host is None else [(b"host", host.encode())]
     if token is not None:
@@ -52,7 +53,7 @@ async def asgi_request(app, path, *, body=None, host=HOST, token=TOKEN, headers=
 
     await app({
         "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
-        "http_version": "1.1", "scheme": "http", "method": "POST" if body is not None else "GET",
+        "http_version": "1.1", "scheme": "http", "method": method or ("POST" if body is not None else "GET"),
         "path": path, "query_string": query.encode(), "headers": request_headers,
     }, receive, send or capture)
     if send is None:
@@ -91,6 +92,84 @@ class AgentApiTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.hub = server.CallHub()
         self.app = agent_api.create_agent_app(self.hub, token=TOKEN)
+
+    async def test_codex_voice_actions_run_on_host_worker_with_gateway_connection(self):
+        path = "/v1/desktop/codex-voice"
+        loop_thread = threading.get_ident()
+        app = agent_api.create_agent_app(self.hub, token=TOKEN, port=9876)
+
+        def native(**options):
+            self.assertNotEqual(threading.get_ident(), loop_thread)
+            return {"trusted": True}
+
+        with (
+            patch.dict(os.environ, {"AGENT_API_TOKEN": "different-env-token", "AGENT_API_PORT": "9999"}),
+            patch.object(agent_api.codex_voice, "codex_voice_status", side_effect=native) as status,
+            patch.object(agent_api.codex_voice, "start_codex_voice", side_effect=native) as start,
+            patch.object(agent_api.codex_voice, "stop_codex_voice", side_effect=native) as stop,
+        ):
+            for host in ("127.0.0.1:9876", "localhost:9876", "[::1]:9876"):
+                for action in ("status", "start", "stop"):
+                    self.assertEqual(await asgi_request(app, path, body={"action": action}, host=host),
+                                     (200, {"trusted": True}))
+                status.assert_called_with()
+                start.assert_called_with(thread_id=None, timeout_s=15.0, detach=True, borrow_voice_mic=True,
+                                         gateway_url="http://127.0.0.1:9876", token=TOKEN)
+                stop.assert_called_with(restore_mic=True, gateway_url="http://127.0.0.1:9876", token=TOKEN)
+            for thread_id in (None, "12345678-1234-1234-1234-123456789abc"):
+                body = {"action": "start", "thread_id": thread_id, "timeout_s": 20,
+                        "detach": False, "borrow_voice_mic": False}
+                self.assertEqual((await asgi_request(self.app, path, body=body))[0], 200)
+                start.assert_called_with(thread_id=thread_id, timeout_s=20, detach=False, borrow_voice_mic=False,
+                                         gateway_url="http://127.0.0.1:8767", token=TOKEN)
+            self.assertEqual((await asgi_request(self.app, path, body={"action": "stop", "restore_mic": False}))[0], 200)
+            stop.assert_called_with(restore_mic=False, gateway_url="http://127.0.0.1:8767", token=TOKEN)
+
+    async def test_codex_voice_rejects_invalid_json_fields_and_types_before_native_execution(self):
+        path = "/v1/desktop/codex-voice"
+        invalid = [None, [], [["action", "status"]], True, 1, "status", {},
+                   *({"action": action} for action in (None, "", "invalid", 1, True, [], {}))]
+        fields = {"thread_id": None, "timeout_s": 15.0, "detach": True,
+                  "borrow_voice_mic": True, "restore_mic": True, "request_id": "r", "unknown": True,
+                  "token": "ignored", "gateway_url": "http://remote.invalid"}
+        allowed = {"status": set(), "start": {"thread_id", "timeout_s", "detach", "borrow_voice_mic"},
+                   "stop": {"restore_mic"}}
+        for action in allowed:
+            invalid.extend({"action": action, key: value} for key, value in fields.items() if key not in allowed[action])
+        invalid.extend({"action": "start", "thread_id": value} for value in (1, True, [], {}))
+        invalid.extend({"action": "start", "timeout_s": value}
+                       for value in (True, None, "15", [], {}, float("nan"), float("inf"), -float("inf")))
+        for action, field in (("start", "detach"), ("start", "borrow_voice_mic"), ("stop", "restore_mic")):
+            invalid.extend({"action": action, field: value} for value in (None, 0, 1, "true", "false", [], {}))
+        with (
+            patch.object(agent_api.codex_voice, "codex_voice_status") as status,
+            patch.object(agent_api.codex_voice, "start_codex_voice") as start,
+            patch.object(agent_api.codex_voice, "stop_codex_voice") as stop,
+        ):
+            for body in invalid:
+                with self.subTest(body=body):
+                    code, result = await asgi_request(self.app, path, body=body, method="POST")
+                    self.assertEqual(code, 422)
+                    self.assertNotIn(TOKEN, json.dumps(result))
+            status.assert_not_called()
+            start.assert_not_called()
+            stop.assert_not_called()
+
+    async def test_codex_voice_security_and_agent_errors(self):
+        path = "/v1/desktop/codex-voice"
+        for action, name in (("status", "codex_voice_status"), ("start", "start_codex_voice"), ("stop", "stop_codex_voice")):
+            body = {"action": action}
+            with patch.object(agent_api.codex_voice, name) as native:
+                self.assertEqual((await asgi_request(self.app, path, body=body, token=None))[0], 401)
+                self.assertEqual((await asgi_request(self.app, path, body=body, token="wrong"))[0], 401)
+                self.assertEqual((await asgi_request(self.app, path, body=body, host="evil:8767"))[0], 400)
+                self.assertEqual((await asgi_request(self.app, path, body=body,
+                                  headers=[(b"origin", b"http://evil:8767")]))[0], 403)
+                native.assert_not_called()
+                for kind in ("arguments", "platform", "configuration", "codex_voice", "transport", "timeout", "response"):
+                    native.side_effect = AgentError(kind, "Safe native failure")
+                    self.assertEqual(await asgi_request(self.app, path, body=body),
+                                     (422 if kind == "arguments" else 503, {"detail": "Safe native failure"}))
 
     async def test_system_input_routes_strict_validation_security_and_worker_thread(self):
         from fastapi import HTTPException

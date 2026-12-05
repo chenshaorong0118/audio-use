@@ -200,13 +200,13 @@ class AgentClient:
     async def _request(
         self, method: str, path: str, *, params: dict[str, int | str] | None = None,
         body: JsonObject | None = None, request_id: str | None = None,
-        include_request_id: bool = True,
+        include_request_id: bool = True, timeout: float | None = None,
     ) -> JsonObject:
         if body is not None and include_request_id:
             request_id = str(uuid4()) if request_id is None else request_id
             body = {**body, "request_id": request_id}
         try:
-            async with httpx.AsyncClient(**self._options, timeout=self._timeout) as http:
+            async with httpx.AsyncClient(**self._options, timeout=self._timeout if timeout is None else timeout) as http:
                 response = await http.request(method, path, params=params, json=body)
         except httpx.TimeoutException:
             raise AgentError("timeout", "Gateway request timed out", request_id=request_id) from None
@@ -242,6 +242,29 @@ class AgentClient:
             raise AgentError("configuration", "mode must be status, voice_mic, or restore")
         return await self._request(
             "POST", "/v1/desktop/system-input", body={"mode": mode}, include_request_id=False,
+        )
+
+    async def codex_voice(
+        self, action: Literal["status", "start", "stop"], *, thread_id: str | None = None,
+        timeout_s: float = 15.0, detach: bool = True, borrow_voice_mic: bool = True,
+        restore_mic: bool = True,
+    ) -> JsonObject:
+        body: JsonObject = {"action": action}
+        if action == "start":
+            body.update(thread_id=thread_id, timeout_s=timeout_s, detach=detach, borrow_voice_mic=borrow_voice_mic)
+        elif action == "stop":
+            body["restore_mic"] = restore_mic
+        elif action != "status":
+            raise AgentError("arguments", "action must be status, start, or stop")
+        # Synchronous helpers can outlive the ordinary gateway request timeout:
+        # start allows timeout_s + 15s for mic borrowing/confirmation/restoration.
+        timeout = self._timeout
+        if action == "start" and detach is False and type(timeout_s) in (int, float) and 0.5 <= timeout_s <= 60.0:
+            timeout = max(timeout, timeout_s + 20.0)
+        elif action == "stop":
+            timeout = max(timeout, 15.0)
+        return await self._request(
+            "POST", "/v1/desktop/codex-voice", body=body, include_request_id=False, timeout=timeout,
         )
 
     async def desktop_start(

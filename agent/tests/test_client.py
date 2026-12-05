@@ -82,6 +82,61 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             transport=transport, **options,
         ))
 
+    async def test_codex_voice_sends_only_action_fields_without_request_id(self):
+        calls = []
+
+        def respond(request):
+            self.assertEqual(request.headers["authorization"], "Bearer test")
+            calls.append((request.method, request.url.path, json.loads(request.content)))
+            return httpx.Response(200, json={"trusted": True})
+
+        with self.transport(respond):
+            client = AgentClient(token="test")
+            for action in ("status", "start", "stop"):
+                self.assertEqual(await client.codex_voice(action), {"trusted": True})
+            await client.codex_voice("status", thread_id="unused", timeout_s=20, detach=False,
+                                    borrow_voice_mic=False, restore_mic=False)
+            await client.codex_voice("start", thread_id="thread", timeout_s=20, detach=False,
+                                    borrow_voice_mic=False, restore_mic=False)
+            await client.codex_voice("stop", restore_mic=False, thread_id="unused", timeout_s=20, detach=False)
+            for action in ("invalid", "", None, True, [], {}):
+                with self.subTest(action=action), self.assertRaises(AgentError) as raised:
+                    await client.codex_voice(action)
+                self.assertEqual(raised.exception.payload["type"], "arguments")
+        self.assertEqual(calls, [("POST", "/v1/desktop/codex-voice", body) for body in (
+            {"action": "status"},
+            {"action": "start", "thread_id": None, "timeout_s": 15.0, "detach": True, "borrow_voice_mic": True},
+            {"action": "stop", "restore_mic": True},
+            {"action": "status"},
+            {"action": "start", "thread_id": "thread", "timeout_s": 20, "detach": False, "borrow_voice_mic": False},
+            {"action": "stop", "restore_mic": False},
+        )])
+
+    async def test_codex_voice_preserves_gateway_error_details(self):
+        with self.transport(lambda request: httpx.Response(503, json={"detail": "Check Accessibility permission"})):
+            with self.assertRaises(AgentError) as raised:
+                await AgentClient(token="test").codex_voice("status")
+        self.assertEqual(raised.exception.payload, {
+            "type": "http", "detail": "Check Accessibility permission", "status_code": 503,
+        })
+
+    async def test_codex_voice_request_timeout_covers_synchronous_native_operations(self):
+        timeouts = []
+
+        def respond(request):
+            timeouts.append(request.extensions["timeout"]["read"])
+            return httpx.Response(200, json={"trusted": False})
+
+        with self.transport(respond):
+            client = AgentClient(token="test")
+            self.assertEqual(await client.codex_voice("status"), {"trusted": False})
+            await client.codex_voice("start")
+            await client.codex_voice("start", detach=False)
+            await client.codex_voice("start", detach=False, timeout_s=60)
+            await client.codex_voice("stop")
+            await AgentClient(token="test", timeout=100).codex_voice("start", detach=False)
+        self.assertEqual(timeouts, [10.0, 10.0, 35.0, 80.0, 15.0, 100])
+
     async def test_desktop_system_input_strict_requests_and_invalid_modes(self):
         calls = []
 

@@ -17,13 +17,39 @@ class CLITests(unittest.TestCase):
             code = main(list(args))
         return code, stdout.getvalue(), stderr.getvalue()
 
-    def test_codex_voice_status_is_local(self):
+    def test_codex_voice_status_local_debug_opt_in(self):
         with patch("agent.cli.AgentClient") as client, patch("agent.cli.codex_voice_status", return_value={"state": "idle"}) as status:
-            self.assertEqual(self.invoke("codex-voice", "status", "--json"), (0, '{"state":"idle"}\n', ""))
+            self.assertEqual(self.invoke("codex-voice", "status", "--local", "--json"), (0, '{"state":"idle"}\n', ""))
             client.assert_not_called()
             status.assert_called_once_with()
 
     def test_codex_voice_forwards_defaults_and_flags_with_resolved_connection(self):
+        defaults = {"thread_id": None, "timeout_s": 15.0, "detach": True,
+                    "borrow_voice_mic": True, "restore_mic": True}
+        for action, flags, overrides in (
+            ("status", [], {}), ("start", [], {}), ("stop", [], {}),
+            ("start", ["--thread-id", "thread", "--timeout-s", "20", "--no-detach", "--no-borrow-mic"],
+             {"thread_id": "thread", "timeout_s": 20.0, "detach": False, "borrow_voice_mic": False}),
+            ("stop", ["--no-restore-mic"], {"restore_mic": False}),
+        ):
+            with (
+                self.subTest(action=action, flags=flags),
+                patch("agent.cli.AgentClient") as client,
+                patch("agent.cli.codex_voice_status") as status,
+                patch("agent.cli.start_codex_voice") as start,
+                patch("agent.cli.stop_codex_voice") as stop,
+            ):
+                client.return_value.codex_voice = AsyncMock(return_value={"status": "ok"})
+                code, output, error = self.invoke("codex-voice", action, *flags, "--host", "::1", "--port", "9876",
+                                                  "--token", "explicit", "--json")
+                self.assertEqual((code, json.loads(output), error), (0, {"status": "ok"}, ""))
+                client.assert_called_once_with(host="::1", port=9876, token="explicit")
+                client.return_value.codex_voice.assert_awaited_once_with(action=action, **{**defaults, **overrides})
+                status.assert_not_called()
+                start.assert_not_called()
+                stop.assert_not_called()
+
+    def test_codex_voice_local_start_stop_use_direct_helpers(self):
         for action, flags, expected in (
             ("start", [], {"thread_id": None, "timeout_s": 15.0, "detach": True, "borrow_voice_mic": True}),
             ("start", ["--thread-id", "thread", "--timeout-s", "20", "--no-detach", "--no-borrow-mic"],
@@ -35,19 +61,28 @@ class CLITests(unittest.TestCase):
                 "agent.cli." + ("start_codex_voice" if action == "start" else "stop_codex_voice"),
                 return_value={"status": "ok"},
             ) as operation:
-                client.return_value.base_url = "http://[::1]:9876"
-                client.return_value.token = "resolved-token"
-                code, output, error = self.invoke("codex-voice", action, *flags, "--host", "::1", "--port", "9876", "--token", "explicit", "--json")
+                code, output, error = self.invoke("codex-voice", action, "--local", *flags, "--host", "::1", "--port", "9876", "--token", "explicit", "--json")
                 self.assertEqual((code, json.loads(output), error), (0, {"status": "ok"}, ""))
-                client.assert_called_once_with(host="::1", port=9876, token="explicit")
-                operation.assert_called_once_with(**expected, gateway_url="http://[::1]:9876", token="resolved-token")
+                client.assert_not_called()
+                operation.assert_called_once_with(**expected, gateway_url="http://[::1]:9876", token="explicit")
+
+    def test_codex_voice_local_without_mic_does_not_require_gateway_credentials(self):
+        with patch("agent.cli.AgentClient") as client, patch("agent.cli.start_codex_voice", return_value={}) as start:
+            self.assertEqual(self.invoke("codex-voice", "start", "--local", "--no-borrow-mic", "--json")[0], 0)
+            client.assert_not_called()
+            self.assertIsNone(start.call_args.kwargs["token"])
+            self.assertIs(start.call_args.kwargs["borrow_voice_mic"], False)
 
     def test_codex_voice_errors_and_action_validation(self):
         for args in ([], ["unknown"], ["start", "--timeout-s", "invalid"]):
             self.assertEqual(self.invoke("codex-voice", *args, "--json")[0], 2)
         error = AgentError("platform", "Codex Desktop Voice control requires macOS")
-        with patch("agent.cli.codex_voice_status", side_effect=error):
+        with patch("agent.cli.AgentClient") as client:
+            client.return_value.codex_voice = AsyncMock(side_effect=error)
             code, output, stderr = self.invoke("codex-voice", "status", "--json")
+        self.assertEqual((code, json.loads(output), stderr), (1, {"error": error.payload}, ""))
+        with patch("agent.cli.codex_voice_status", side_effect=error):
+            code, output, stderr = self.invoke("codex-voice", "status", "--local", "--json")
         self.assertEqual((code, json.loads(output), stderr), (1, {"error": error.payload}, ""))
 
     def test_providers_and_custom_start_options(self):

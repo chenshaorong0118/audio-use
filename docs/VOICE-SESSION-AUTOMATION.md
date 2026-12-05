@@ -113,10 +113,14 @@
 
 原生实现位于 [codex_voice_helper.swift](../drivers/macos-codex-voice/codex_voice_helper.swift)，执行 `./drivers/macos-codex-voice/build.sh` 可复现构建（产物不入库）。Python [codex_voice.py](../agent/codex_voice.py) 暴露 status/start/stop，CLI 对应 `audio-use codex-voice status|start|stop`，MCP 新增 `audio_codex_voice`，当前共 **15 个工具**。需要 macOS Accessibility 授权。
 
+`audio_codex_voice` 与 CLI 现默认经认证的 `POST /v1/desktop/codex-voice` 调用：由本机 host gateway 通过 `asyncio.to_thread` 执行原生 helper。此前 Codex Desktop 的沙箱 MCP 子进程直接启动 helper，继承该进程的权限上下文，即使主机已授权仍可能得到 `trusted:false`；改由持有 macOS Accessibility / CoreAudio 权限的 host gateway 执行后，各 MCP 客户端共用该权限上下文。gateway 从请求端口构造自己的 loopback URL，并传入自身配置的 token（仅内存与 helper 环境，不进入响应、日志或 argv）。接口严格区分 status/start/stop 字段；CLI 的 `--local` 仅供直接运行 helper 调试，借麦/还原仍需 gateway 的 system-input 接口。
+
+未指定第三方 App 的 `desktop_voice` 请求默认使用 Codex Desktop（ChatGPT），通过 `audio_codex_voice` 控制并设置 `target='ChatGPT'`。未明确点名时不得启动、聚焦或点击 Doubao 等第三方 App；若返回 `trusted:false` 或调用失败，应停止并报告 Accessibility 授权缺口，不切换其他桌面 App。
+
 同线程 self-start 严格按四步执行：
 
 1. `audio_desktop_start(preset='phone', playback_device='AudioUse Virtual Sink')`，保留 `endpoint_id`；通话 App 选择 **AudioUse Virtual Mic**。微信使用 `preset='wechat'`，拨打/接听仍完全由人操作。
-2. `audio_start(provider='desktop_voice', endpoint_id=endpoint_id, options={'target': 'Codex', 'playback_device': 'AudioUse Voice Sink', 'mute_capture': True, 'wait_for_target_s': 15})`，保留 `session_id`。实际进程名若为 `ChatGPT`，按真实名称替换 target；预拨号时传 `wait_for_answer=True`。
+2. `audio_start(provider='desktop_voice', endpoint_id=endpoint_id, options={'target': 'ChatGPT', 'playback_device': 'AudioUse Voice Sink', 'mute_capture': True, 'wait_for_target_s': 15})`，保留 `session_id`。默认 target 为 `ChatGPT`；若发现已安装 Codex 使用其他音频进程名，则按真实名称替换；预拨号时传 `wait_for_answer=True`。
 3. `audio_codex_voice(action='start', thread_id=CURRENT_THREAD_UUID, detach=True)`；只传严格 UUID，不把 token 放入参数。
 4. **立即结束当前文本 turn**，让 composer 恢复空闲。后台 helper 每 50 ms 反向 DFS；文本生成期间只等待，绝不借麦。Start 按钮可见且有有效尺寸后才激活窗口，等待 40 ms 并重读坐标，借用 Voice Mic，再用 CGEvent 点击和恢复鼠标；最长 3 秒确认 stop 标签。若已活动则返回 `already_active` 而不点击。
 

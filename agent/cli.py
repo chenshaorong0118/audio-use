@@ -13,7 +13,7 @@ import sys
 from contextlib import aclosing
 from typing import get_args
 
-from .client import AgentClient, AgentError
+from .client import AgentClient, AgentError, connection_options, validate_loopback
 from .codex_voice import codex_voice_status, start_codex_voice, stop_codex_voice
 from .doctor import diagnose
 from .dialer import prepare_dial
@@ -105,6 +105,8 @@ def _parser() -> argparse.ArgumentParser:
         "codex-voice", parents=[connection], help="Control same-thread Voice in macOS Codex Desktop.",
     )
     codex_voice.add_argument("action", choices=("status", "start", "stop"))
+    codex_voice.add_argument("--local", action="store_true",
+                             help="Run the native helper locally without gateway dispatch (debugging only).")
     codex_voice.add_argument("--thread-id")
     codex_voice.add_argument("--timeout-s", type=float, default=15.0)
     codex_voice.add_argument("--no-detach", action="store_false", dest="detach", default=True)
@@ -254,13 +256,14 @@ async def _run(command: str, connection: dict, options: dict, *, compact: bool) 
         result = prepare_dial(**options) if command == "dial" else _mcp_config(**options)
         _print_json(result, compact=compact)
         return
-    if command == "codex-voice":
+    if command == "codex-voice" and options.pop("local"):
         action = options.pop("action")
         if action == "status":
             result = codex_voice_status()
         else:
-            client = AgentClient(**connection)
-            shared = {"gateway_url": client.base_url, "token": client.token}
+            host = connection.get("host", os.getenv("AGENT_API_HOST", "127.0.0.1"))
+            port = validate_loopback(host, connection.get("port", os.getenv("AGENT_API_PORT", "8767")))
+            shared = {"gateway_url": connection_options(host, port, None)["base_url"], "token": connection.get("token")}
             if action == "start":
                 result = start_codex_voice(
                     thread_id=options["thread_id"], timeout_s=options["timeout_s"],

@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from functools import partial
 from pathlib import Path
@@ -77,9 +78,16 @@ class MCPClosedLoopTests(unittest.IsolatedAsyncioTestCase):
             }.get((obj, selector, scope), [])
 
         hub = server.CallHub()
-        app = agent_api.create_agent_app(hub, token="mcp-e2e-token")
-        client = AgentClient(token="mcp-e2e-token")
+        app = agent_api.create_agent_app(hub, token="mcp-e2e-token", port=9876)
+        client = AgentClient(token="mcp-e2e-token", port=9876)
         client._options["transport"] = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
+        voice_requests = []
+
+        async def record_request(request):
+            if request.url.path == "/v1/desktop/codex-voice":
+                voice_requests.append((request.method, json.loads(request.content)))
+
+        client._options["event_hooks"] = {"request": [record_request]}
         mcp = _load_mcp_server_class()("audio-use-closed-loop")
         register_tools(mcp, client)
         self.assertEqual(len(await mcp.list_tools()), 15)
@@ -98,22 +106,34 @@ class MCPClosedLoopTests(unittest.IsolatedAsyncioTestCase):
 
         try:
             # Real MCP dispatch plus native orchestration, without opening Codex or touching the mic.
+            loop_thread = threading.get_ident()
+
+            def spawn_helper(*args, **kwargs):
+                self.assertNotEqual(threading.get_ident(), loop_thread)
+                return Mock(pid=456)
+
+            def run_helper(args, **kwargs):
+                self.assertNotEqual(threading.get_ident(), loop_thread)
+                body = {"trusted": True} if args[1] == "status" else {"status": "already_idle", "mic_restored": True}
+                return SimpleNamespace(returncode=0, stdout=json.dumps(body))
+
             with tempfile.TemporaryDirectory() as directory:
                 helper = Path(directory).resolve() / "codex-voice-helper"
                 helper.write_text("#!/bin/sh\nexit 0\n")
                 helper.chmod(0o700)
                 with (
+                    patch.dict(os.environ, {"AGENT_API_TOKEN": "different-env-token", "AGENT_API_PORT": "9999"}),
                     patch("agent.codex_voice.sys", SimpleNamespace(platform="darwin")),
                     patch("agent.codex_voice._HELPER", helper),
-                    patch("agent.codex_voice.subprocess.Popen", return_value=Mock(pid=456)) as spawn,
+                    patch("agent.codex_voice.subprocess.Popen", side_effect=spawn_helper) as spawn,
                     patch("agent.codex_voice.threading", SimpleNamespace(Thread=Mock())),
-                    patch("agent.codex_voice.subprocess.run", return_value=SimpleNamespace(
-                        returncode=0, stdout='{"status":"already_idle","mic_restored":true}',
-                    )) as native_run,
+                    patch("agent.codex_voice.subprocess.run", side_effect=run_helper) as native_run,
                 ):
+                    self.assertEqual(await call("audio_codex_voice", action="status"), {"trusted": True})
                     scheduled = await call("audio_codex_voice", action="start",
                                            thread_id="12345678-1234-1234-1234-123456789abc")
                     self.assertEqual((scheduled["status"], scheduled["pid"]), ("scheduled", 456))
+                    self.assertNotIn("mcp-e2e-token", json.dumps(scheduled))
                     self.assertEqual(spawn.call_args.kwargs["env"]["AUDIO_USE_AGENT_TOKEN"], "mcp-e2e-token")
                     self.assertNotIn("mcp-e2e-token", repr(spawn.call_args.args))
                     self.assertIn(client.base_url, spawn.call_args.args[0])
@@ -121,6 +141,14 @@ class MCPClosedLoopTests(unittest.IsolatedAsyncioTestCase):
                                      {"status": "already_idle", "mic_restored": True})
                     self.assertIn("--restore-mic", native_run.call_args.args[0])
                     self.assertEqual(native_run.call_args.kwargs["env"]["AUDIO_USE_AGENT_TOKEN"], "mcp-e2e-token")
+                    self.assertNotIn("mcp-e2e-token", repr(native_run.call_args.args))
+                    self.assertIn("http://127.0.0.1:9876", native_run.call_args.args[0])
+            self.assertEqual(voice_requests, [("POST", body) for body in (
+                {"action": "status"},
+                {"action": "start", "thread_id": "12345678-1234-1234-1234-123456789abc",
+                 "timeout_s": 15.0, "detach": True, "borrow_voice_mic": True},
+                {"action": "stop", "restore_mic": True},
+            )])
             with (
                 patch.object(agent_api, "list_targets", partial(list_targets, backend=backend)),
                 patch.object(agent_api, "windows_capture_platform", return_value=False),

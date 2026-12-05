@@ -25,32 +25,34 @@ class ToolRegistry:
 
 class MCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_codex_voice_dispatch_defaults_overrides_and_errors(self):
-        client = SimpleNamespace(base_url="http://[::1]:9876", token="private-token")
+        client = SimpleNamespace(codex_voice=AsyncMock(return_value={"status": "ok"}))
         registry = ToolRegistry()
         register_tools(registry, client)
         tool, description = registry.tools["audio_codex_voice"]
         for text in ("same-thread", "detach=True", "immediately", "Ctrl+Shift+V", "new thread"):
             self.assertIn(text, description)
-        with patch("agent.mcp_server.codex_voice_status", return_value={"state": "idle"}) as status, patch(
-            "agent.mcp_server.start_codex_voice", return_value={"status": "scheduled"},
-        ) as start, patch("agent.mcp_server.stop_codex_voice", return_value={"status": "stopped"}) as stop:
-            self.assertEqual(await tool("status"), {"state": "idle"})
-            status.assert_called_once_with()
-            self.assertEqual(await tool("start"), {"status": "scheduled"})
-            start.assert_called_once_with(thread_id=None, timeout_s=15.0, detach=True, borrow_voice_mic=True,
-                                          gateway_url=client.base_url, token=client.token)
-            await tool("start", thread_id="thread", timeout_s=25.0, detach=False, borrow_voice_mic=False)
-            start.assert_called_with(thread_id="thread", timeout_s=25.0, detach=False, borrow_voice_mic=False,
-                                     gateway_url=client.base_url, token=client.token)
-            self.assertEqual(await tool("stop"), {"status": "stopped"})
-            stop.assert_called_once_with(restore_mic=True, gateway_url=client.base_url, token=client.token)
-            await tool("stop", restore_mic=False)
-            stop.assert_called_with(restore_mic=False, gateway_url=client.base_url, token=client.token)
-        for action, name in (("status", "codex_voice_status"), ("start", "start_codex_voice"), ("stop", "stop_codex_voice")):
-            error = AgentError("codex_voice", "Safe failure")
-            with patch("agent.mcp_server." + name, side_effect=error):
+        defaults = {"thread_id": None, "timeout_s": 15.0, "detach": True,
+                    "borrow_voice_mic": True, "restore_mic": True}
+        with patch("agent.codex_voice.subprocess.Popen") as spawn, patch("agent.codex_voice.subprocess.run") as run:
+            for action, overrides in (("status", {}), ("start", {}), ("stop", {}),
+                                      ("start", {"thread_id": "thread", "timeout_s": 25.0,
+                                                 "detach": False, "borrow_voice_mic": False}),
+                                      ("stop", {"restore_mic": False})):
+                self.assertEqual(await tool(action, **overrides), {"status": "ok"})
+                client.codex_voice.assert_awaited_with(action, **{**defaults, **overrides})
+            spawn.assert_not_called()
+            run.assert_not_called()
+        for action in ("status", "start", "stop", "invalid"):
+            error = AgentError("arguments" if action == "invalid" else "codex_voice", "Safe failure")
+            client.codex_voice.side_effect = error
+            with self.subTest(action=action):
                 self.assertEqual(await tool(action), {"error": error.payload})
-        self.assertEqual((await tool("invalid"))["error"]["type"], "arguments")
+        import inspect
+
+        signature = inspect.signature(tool)
+        self.assertEqual(list(signature.parameters), ["action", *defaults])
+        for key, value in defaults.items():
+            self.assertEqual(signature.parameters[key].default, value)
 
     async def test_system_input_default_and_modes(self):
         client = Mock(desktop_system_input=AsyncMock(return_value={"borrowed": True}))

@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import subprocess
@@ -18,9 +19,12 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+
+from agent import codex_voice
+from agent.client import AgentError
 
 from command_queue import IdempotencyConflictError
 from desktop_control import (
@@ -288,6 +292,48 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
         if set(body) != {"mode"} or not isinstance(mode, str) or mode not in ("voice_mic", "restore"):
             raise HTTPException(422, "Expected mode 'voice_mic' or 'restore'")
         return await asyncio.to_thread(system_input_manager.set_mode, mode)
+
+    @app.post("/v1/desktop/codex-voice")
+    async def desktop_codex_voice(request: Request, body: Any = Body(...)) -> dict[str, Any]:
+        if not isinstance(body, dict):
+            raise HTTPException(422, "Expected a JSON object")
+        action = body.get("action")
+        if not isinstance(action, str) or action not in ("status", "start", "stop"):
+            raise HTTPException(422, "action must be status, start, or stop")
+        fields = {
+            "status": set(),
+            "start": {"thread_id", "timeout_s", "detach", "borrow_voice_mic"},
+            "stop": {"restore_mic"},
+        }[action]
+        if body.keys() - (fields | {"action"}):
+            raise HTTPException(422, "Unsupported fields for action")
+        options = {key: value for key, value in body.items() if key != "action"}
+        if action == "start":
+            options = {"thread_id": None, "timeout_s": 15.0, "detach": True, "borrow_voice_mic": True, **options}
+            if options["thread_id"] is not None and not isinstance(options["thread_id"], str):
+                raise HTTPException(422, "thread_id must be a string or null")
+            timeout = options["timeout_s"]
+            if type(timeout) not in (int, float) or (isinstance(timeout, float) and not math.isfinite(timeout)):
+                raise HTTPException(422, "timeout_s must be a finite number")
+        elif action == "stop":
+            options.setdefault("restore_mic", True)
+        for key in fields & {"detach", "borrow_voice_mic", "restore_mic"}:
+            if type(options[key]) is not bool:
+                raise HTTPException(422, f"{key} must be a boolean")
+
+        # Native helpers inherit the host gateway's macOS permission context.
+        # Credentials stay in memory (and the helper environment), never argv.
+        if action != "status":
+            options.update(gateway_url=f"http://127.0.0.1:{request.url.port or 8767}", token=token)
+        operation = {
+            "status": codex_voice.codex_voice_status,
+            "start": codex_voice.start_codex_voice,
+            "stop": codex_voice.stop_codex_voice,
+        }[action]
+        try:
+            return await asyncio.to_thread(operation, **options)
+        except AgentError as exc:
+            raise HTTPException(422 if exc.payload["type"] == "arguments" else 503, exc.payload["detail"]) from None
 
     async def desktop_request(
         request_id: str, fingerprint: tuple, operation: Callable[[], Awaitable[dict[str, Any]]],
