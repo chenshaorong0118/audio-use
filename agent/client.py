@@ -187,6 +187,16 @@ class AgentClient:
         self._options = connection_options(host, port, resolve_agent_token(token))
         self._timeout = timeout
 
+    @property
+    def base_url(self) -> str:
+        """Resolved loopback origin for local native helpers."""
+        return self._options["base_url"]
+
+    @property
+    def token(self) -> str:
+        """Resolved credential; callers must keep it out of argv and diagnostics."""
+        return self._options["headers"]["Authorization"].removeprefix("Bearer ")
+
     async def _request(
         self, method: str, path: str, *, params: dict[str, int | str] | None = None,
         body: JsonObject | None = None, request_id: str | None = None,

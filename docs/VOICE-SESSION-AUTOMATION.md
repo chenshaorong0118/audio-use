@@ -98,3 +98,28 @@
   - 单路径拨号不再残留「待拨打出去」弹窗
   - OpenAI Realtime `scope="next_turn"` 道别耳语稳定生效
 - **Step 3（按需验证路线 3）**：如需「语音背后带 Codex 工具链」，用 `gateway/.env` 中的 `OPENAI_API_KEY` 跑一次 10 秒 `codex app-server` `thread/realtime/start` 实连探针，确认 `outputAudioDelta` 采样率与上下文延续后再决定是否实现 `provider="codex_realtime"`。
+
+## 6. macOS Codex Desktop 同线程 Voice 自启动
+
+### app.asar 源码调研与已有真机验证记录
+
+以下记录本次实现所依据的前期 `app.asar` 调研和真机验证结论；4.3 ms 是已有测量记录，不是每台机器的延迟保证，也不代表本次构建重新执行了真实通话：
+
+- **Ctrl+Shift+V 启动始终新建线程**，不能用于当前文本线程的 Voice 自启动。在已存在活动 Voice 时可用于挂断；空闲时发送会意外新建 Voice，因此 stop 必须先查找 `停止语音聊天` / `Stop voice chat`。
+- `codex://threads/<UUID>` 可定位已有线程；追加 `?prompt=...` 只是 **prefill**，不会提交文本，也不会启动 Voice。
+- **`composer_button_existing_thread`** 路径已做 AXButton 真机验证：点击已有线程 composer 的 `开启语音聊天` / `Start voice chat` / `Start new voice chat` 按钮可启动 Voice 并继承该线程上下文，随后使用 **Ctrl+Shift+V 挂断**。反向 DFS（`children.reversed()`，最大深度 40）优先命中右下角 composer，已有搜索测量为 **4.3 ms**。
+
+### 落地接口与顺序
+
+原生实现位于 [codex_voice_helper.swift](../drivers/macos-codex-voice/codex_voice_helper.swift)，执行 `./drivers/macos-codex-voice/build.sh` 可复现构建（产物不入库）。Python [codex_voice.py](../agent/codex_voice.py) 暴露 status/start/stop，CLI 对应 `audio-use codex-voice status|start|stop`，MCP 新增 `audio_codex_voice`，当前共 **15 个工具**。需要 macOS Accessibility 授权。
+
+同线程 self-start 严格按四步执行：
+
+1. `audio_desktop_start(preset='phone', playback_device='AudioUse Virtual Sink')`，保留 `endpoint_id`；通话 App 选择 **AudioUse Virtual Mic**。微信使用 `preset='wechat'`，拨打/接听仍完全由人操作。
+2. `audio_start(provider='desktop_voice', endpoint_id=endpoint_id, options={'target': 'Codex', 'playback_device': 'AudioUse Voice Sink', 'mute_capture': True, 'wait_for_target_s': 15})`，保留 `session_id`。实际进程名若为 `ChatGPT`，按真实名称替换 target；预拨号时传 `wait_for_answer=True`。
+3. `audio_codex_voice(action='start', thread_id=CURRENT_THREAD_UUID, detach=True)`；只传严格 UUID，不把 token 放入参数。
+4. **立即结束当前文本 turn**，让 composer 恢复空闲。后台 helper 每 50 ms 反向 DFS；文本生成期间只等待，绝不借麦。Start 按钮可见且有有效尺寸后才激活窗口，等待 40 ms 并重读坐标，借用 Voice Mic，再用 CGEvent 点击和恢复鼠标；最长 3 秒确认 stop 标签。若已活动则返回 `already_active` 而不点击。
+
+挂断使用 `audio_codex_voice(action='stop')` + `audio_stop(session_id=session_id)`，最后 `audio_desktop_stop(endpoint_id=endpoint_id)`。stop 先验证活动状态；仅活动时发送 Ctrl+Shift+V，1.5 秒后若仍活动则点击 stop 按钮，再检查 1.5 秒。即使已经空闲也执行默认麦还原。
+
+`start` 默认 detached，返回 `scheduled` 只证明 helper 已启动；同步模式 `detach=False` 返回 `verified_active`，stop 返回 `verified_idle` 和 `mic_restored`。默认等待 15 秒（可设 0.5–60 秒），超时退出码 1，绝不借麦。Python 与原生层均限制 HTTP loopback gateway；HTTP 禁止代理与重定向，令牌沿用 AgentClient 本地文件/环境发现，只用子进程环境 `AUDIO_USE_AGENT_TOKEN` 传递。后台 stdin/stdout/stderr 全部接 DEVNULL，不落日志。该实现不涉及微信 UI 自动化。

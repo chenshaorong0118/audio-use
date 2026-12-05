@@ -14,6 +14,7 @@ from contextlib import aclosing
 from typing import get_args
 
 from .client import AgentClient, AgentError
+from .codex_voice import codex_voice_status, start_codex_voice, stop_codex_voice
 from .doctor import diagnose
 from .dialer import prepare_dial
 from .schemas import DesktopPreset, DialChannel, JsonObject
@@ -99,6 +100,16 @@ def _parser() -> argparse.ArgumentParser:
         "desktop-system-input", parents=[connection], help="Inspect, borrow, or restore the macOS default microphone.",
     )
     system_input.add_argument("--mode", choices=("status", "voice_mic", "restore"), default="status")
+
+    codex_voice = commands.add_parser(
+        "codex-voice", parents=[connection], help="Control same-thread Voice in macOS Codex Desktop.",
+    )
+    codex_voice.add_argument("action", choices=("status", "start", "stop"))
+    codex_voice.add_argument("--thread-id")
+    codex_voice.add_argument("--timeout-s", type=float, default=15.0)
+    codex_voice.add_argument("--no-detach", action="store_false", dest="detach", default=True)
+    codex_voice.add_argument("--no-borrow-mic", action="store_false", dest="borrow_voice_mic", default=True)
+    codex_voice.add_argument("--no-restore-mic", action="store_false", dest="restore_mic", default=True)
 
     inspect = commands.add_parser("desktop-inspect", parents=[connection], help="Inspect local process audio without a gateway.")
     selector = inspect.add_mutually_exclusive_group(required=True)
@@ -241,6 +252,22 @@ async def _run(command: str, connection: dict, options: dict, *, compact: bool) 
         return
     if command in ("dial", "mcp-config"):
         result = prepare_dial(**options) if command == "dial" else _mcp_config(**options)
+        _print_json(result, compact=compact)
+        return
+    if command == "codex-voice":
+        action = options.pop("action")
+        if action == "status":
+            result = codex_voice_status()
+        else:
+            client = AgentClient(**connection)
+            shared = {"gateway_url": client.base_url, "token": client.token}
+            if action == "start":
+                result = start_codex_voice(
+                    thread_id=options["thread_id"], timeout_s=options["timeout_s"],
+                    detach=options["detach"], borrow_voice_mic=options["borrow_voice_mic"], **shared,
+                )
+            else:
+                result = stop_codex_voice(restore_mic=options["restore_mic"], **shared)
         _print_json(result, compact=compact)
         return
     client = AgentClient(**connection)

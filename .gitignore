@@ -22,3 +22,4 @@ __pycache__/
 
 # macOS HAL driver bundle and test binaries
 drivers/macos-virtual-mic/build/
+drivers/macos-codex-voice/bin/

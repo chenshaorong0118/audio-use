@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import sys
+import tempfile
 import unittest
 from functools import partial
 from pathlib import Path
@@ -81,7 +82,7 @@ class MCPClosedLoopTests(unittest.IsolatedAsyncioTestCase):
         client._options["transport"] = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
         mcp = _load_mcp_server_class()("audio-use-closed-loop")
         register_tools(mcp, client)
-        self.assertEqual(len(await mcp.list_tools()), 14)
+        self.assertEqual(len(await mcp.list_tools()), 15)
 
         async def call(name, **arguments):
             result = await mcp.call_tool(name, arguments)
@@ -96,6 +97,30 @@ class MCPClosedLoopTests(unittest.IsolatedAsyncioTestCase):
             return payload
 
         try:
+            # Real MCP dispatch plus native orchestration, without opening Codex or touching the mic.
+            with tempfile.TemporaryDirectory() as directory:
+                helper = Path(directory).resolve() / "codex-voice-helper"
+                helper.write_text("#!/bin/sh\nexit 0\n")
+                helper.chmod(0o700)
+                with (
+                    patch("agent.codex_voice.sys", SimpleNamespace(platform="darwin")),
+                    patch("agent.codex_voice._HELPER", helper),
+                    patch("agent.codex_voice.subprocess.Popen", return_value=Mock(pid=456)) as spawn,
+                    patch("agent.codex_voice.threading", SimpleNamespace(Thread=Mock())),
+                    patch("agent.codex_voice.subprocess.run", return_value=SimpleNamespace(
+                        returncode=0, stdout='{"status":"already_idle","mic_restored":true}',
+                    )) as native_run,
+                ):
+                    scheduled = await call("audio_codex_voice", action="start",
+                                           thread_id="12345678-1234-1234-1234-123456789abc")
+                    self.assertEqual((scheduled["status"], scheduled["pid"]), ("scheduled", 456))
+                    self.assertEqual(spawn.call_args.kwargs["env"]["AUDIO_USE_AGENT_TOKEN"], "mcp-e2e-token")
+                    self.assertNotIn("mcp-e2e-token", repr(spawn.call_args.args))
+                    self.assertIn(client.base_url, spawn.call_args.args[0])
+                    self.assertEqual(await call("audio_codex_voice", action="stop"),
+                                     {"status": "already_idle", "mic_restored": True})
+                    self.assertIn("--restore-mic", native_run.call_args.args[0])
+                    self.assertEqual(native_run.call_args.kwargs["env"]["AUDIO_USE_AGENT_TOKEN"], "mcp-e2e-token")
             with (
                 patch.object(agent_api, "list_targets", partial(list_targets, backend=backend)),
                 patch.object(agent_api, "windows_capture_platform", return_value=False),

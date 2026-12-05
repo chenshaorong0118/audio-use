@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import inspect
 import sys
 from typing import Any, Literal
 
 from .client import AgentClient, AgentError, validate_loopback
+from .codex_voice import codex_voice_status, start_codex_voice, stop_codex_voice
 from .doctor import diagnose
 from .dialer import prepare_dial
 from .schemas import CallAction, DesktopPreset, DialChannel, GateMode, JsonObject, NudgeScope, NudgeTiming, Provider
@@ -92,6 +94,34 @@ def register_tools(server: Any, client: AgentClient) -> None:
         mode: Literal["status", "voice_mic", "restore"] = "status",
     ) -> JsonObject:
         return await forward(client.desktop_system_input, mode=mode)
+
+    @server.tool(description=(
+        "Control same-thread Voice in macOS Codex Desktop: status, start, or stop. "
+        "Start defaults to detach=True: finish the current text reply immediately so the composer becomes idle. "
+        "The helper waits for Start voice chat before borrowing AudioUse Voice Mic and clicking. "
+        "Pass the current thread UUID to retain its context. Stop checks active Voice before sending the "
+        "hangup shortcut and restores the microphone by default. Never use Ctrl+Shift+V to start: it creates a new thread."
+    ), **annotations())
+    async def audio_codex_voice(
+        action: Literal["status", "start", "stop"], thread_id: str | None = None,
+        timeout_s: float = 15.0, detach: bool = True, borrow_voice_mic: bool = True,
+        restore_mic: bool = True,
+    ) -> JsonObject:
+        try:
+            if action == "status":
+                return await asyncio.to_thread(codex_voice_status)
+            if action == "start":
+                return await asyncio.to_thread(
+                    start_codex_voice, thread_id=thread_id, timeout_s=timeout_s, detach=detach,
+                    borrow_voice_mic=borrow_voice_mic, gateway_url=client.base_url, token=client.token,
+                )
+            if action == "stop":
+                return await asyncio.to_thread(
+                    stop_codex_voice, restore_mic=restore_mic, gateway_url=client.base_url, token=client.token,
+                )
+            raise AgentError("arguments", "action must be status, start, or stop")
+        except AgentError as exc:
+            return {"error": exc.payload}
 
     @server.tool(description=(
         "Start desktop process capture and optionally route AI playback to an output device. "
