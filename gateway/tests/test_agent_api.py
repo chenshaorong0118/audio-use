@@ -10,6 +10,7 @@ import unittest
 from contextlib import AsyncExitStack, ExitStack
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -92,6 +93,77 @@ class AgentApiTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.hub = server.CallHub()
         self.app = agent_api.create_agent_app(self.hub, token=TOKEN)
+
+    async def test_read_diagnostics_activity_sources_and_ended_session(self):
+        session = self.hub.registry.start("desktop_voice", "")
+        self.hub.registry.set_ready(session.session_id)
+        path = f"/v1/sessions/{session.session_id}"
+        target = DesktopTarget(12, "avconferenced")
+        endpoint = SimpleNamespace(endpoint_id="native-test", capture_rms=0,
+                                   silence_warning=False, target=target)
+        self.hub._native_endpoints[endpoint.endpoint_id] = endpoint
+        self.hub.active_endpoint_id = endpoint.endpoint_id
+        bridge = {"targets": [{"pid": 99, "name": "AudioService"}], "capture_rms": 321,
+                  "silence_warning": False, "waiting_for_audio": False}
+        self.hub.provider = SimpleNamespace(bridge_diagnostics=lambda: bridge)
+        self.hub.telemetry.on_downlink_frame_sent("native-test", b"\x64\x00" * 320, 0, 0, True)
+        loop_thread = threading.get_ident()
+        processes = []
+        def probe():
+            self.assertNotEqual(threading.get_ident(), loop_thread)
+            return {"telephony_processes": list(processes)}
+        with patch.object(agent_api, "probe_macos_call_processes", side_effect=probe) as native_probe:
+            code, result = await asgi_request(self.app, path)
+            self.assertEqual(code, 200)
+            self.assertEqual(result["session_id"], session.session_id)
+            self.assertEqual(result["events"], [])
+            self.assertEqual(result["diagnostics"], {
+                "downlink_rms": 100, "call_activity": "idle", "provider_bridge": bridge,
+                "call_endpoint": {"id": "native-test", "capture_rms": 0,
+                                  "silence_warning": False, "target": target.snapshot()},
+            })
+            for flag in ("is_running", "is_inputting", "is_outputting"):
+                processes[:] = [{"pid": 12, "name": "avconferenced", flag: True}]
+                _, result = await asgi_request(self.app, path)
+                self.assertEqual(result["diagnostics"]["call_activity"], "active")
+                self.assertEqual(result["diagnostics"]["telephony_processes"], processes)
+            processes.clear()
+            endpoint.capture_rms = 1
+            _, result = await asgi_request(self.app, path)
+            self.assertEqual(result["diagnostics"]["call_activity"], "active")
+            endpoint.capture_rms = 0
+            self.hub.registry.set_gate("open")
+            _, result = await asgi_request(self.app, path)
+            self.assertEqual(result["diagnostics"]["call_activity"], "active")
+            self.hub.registry.finish(session.session_id)
+            native_probe.reset_mock()
+            _, ended = await asgi_request(self.app, path)
+            self.assertEqual(ended["diagnostics"], {})
+            self.assertEqual(ended["state"], "stopped")
+            native_probe.assert_not_called()
+
+    async def test_read_diagnostics_probe_timeout_and_error_are_safe(self):
+        session = self.hub.registry.start("openai", "model")
+        path = f"/v1/sessions/{session.session_id}"
+        release = threading.Event()
+        entered = threading.Event()
+        def slow_probe():
+            entered.set()
+            release.wait(2)
+            return {"telephony_processes": [{"is_running": True}]}
+        with patch.object(agent_api, "probe_macos_call_processes", side_effect=slow_probe):
+            try:
+                request = asyncio.create_task(asgi_request(self.app, path))
+                while not entered.is_set():
+                    await asyncio.sleep(0.001)
+                # The loop can keep executing while the native query is blocked.
+                code, result = await asyncio.wait_for(request, 0.6)
+                self.assertEqual(code, 200)
+                self.assertEqual(result["diagnostics"], {"downlink_rms": 0, "call_activity": "idle"})
+            finally:
+                release.set()
+        with patch.object(agent_api, "probe_macos_call_processes", side_effect=OSError("unavailable")):
+            self.assertEqual((await asgi_request(self.app, path))[1]["diagnostics"]["call_activity"], "idle")
 
     async def test_codex_voice_actions_run_on_host_worker_with_gateway_connection(self):
         path = "/v1/desktop/codex-voice"

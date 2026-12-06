@@ -18,10 +18,10 @@ import numpy as np
 from .base import EndpointCapabilities, FlushStatus
 
 if __package__ == "gateway.endpoints":
-    from ..audio_dsp import StreamingResampler
+    from ..audio_dsp import StreamingResampler, pcm16_rms
     from ..desktop_audio_bridge import AudioQueue, BLOCK_BYTES, BLOCK_SECONDS, QueueLimits, SAMPLE_RATE
 else:
-    from audio_dsp import StreamingResampler
+    from audio_dsp import StreamingResampler, pcm16_rms
     from desktop_audio_bridge import AudioQueue, BLOCK_BYTES, BLOCK_SECONDS, QueueLimits, SAMPLE_RATE
 
 logger = logging.getLogger(__name__)
@@ -31,6 +31,7 @@ PLAYBACK_QUEUE_LIMITS = QueueLimits(queued_ms=260.0, age_ms=300.0)
 _PRESETS = {
     "wechat": ("wechat", "weixin", "com.tencent.xinwechat"),
     "phone": ("phone", "facetime", "avconferenced", "telephonyutilities",
+              "callservicesd", "incallservice", "macincallservice",
               "com.apple.mobilephone", "com.apple.facetime", "com.apple.avconferenced",
               "com.apple.telephonyutilities"),
     "meeting": ("zoom", "zoom.us", "us.zoom.xos", "teams", "microsoft teams",
@@ -197,6 +198,12 @@ class NativeDesktopEndpoint:
         self.on_capture_reset: Callable[[], None] | None = None
         self.capture_failed = False
         self.silence_warning = False
+        self._last_capture_rms = 0
+        self._last_capture_at = 0.0
+
+    @property
+    def capture_rms(self) -> int:
+        return self._last_capture_rms if time.monotonic() - self._last_capture_at < 2.0 else 0
 
     @property
     def capabilities(self) -> EndpointCapabilities:
@@ -212,6 +219,7 @@ class NativeDesktopEndpoint:
             "connected": self._running, "target": self.target.snapshot() if self.target else None,
             "playback_device": self._playback_device,
             "capture_failed": self.capture_failed, "silence_warning": self.silence_warning,
+            "capture_rms": self.capture_rms,
         }
 
     async def start(self) -> None:
@@ -332,6 +340,8 @@ class NativeDesktopEndpoint:
                     pending.clear()
                     break
                 frame = bytes(pending[:BLOCK_BYTES])
+                self._last_capture_rms = pcm16_rms(frame)
+                self._last_capture_at = time.monotonic()
                 del pending[:BLOCK_BYTES]
                 pending_at += BLOCK_SECONDS
                 has_signal = any(frame)
@@ -353,6 +363,8 @@ class NativeDesktopEndpoint:
             self._generation += 1
             self._capture = None
             self.silence_warning = False
+            self._last_capture_rms = 0
+            self._last_capture_at = 0.0
         stream, self._capture_stream = self._capture_stream, None
         if stream is not None:
             if self._running and self.on_capture_reset is not None:

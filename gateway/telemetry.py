@@ -52,6 +52,10 @@ class CallTelemetry:
 
         self._tx_frames = 0
         self._tx_bytes = 0
+        self._tx_rms_sum = 0
+        self._tx_rms_max = 0
+        self._last_tx_rms = 0
+        self._last_tx_rms_at = 0.0
         self._tx_send_max_ms = 0.0
         self._tx_send_sum_ms = 0.0
         self._tx_fail = 0
@@ -86,6 +90,9 @@ class CallTelemetry:
         if self.live_enabled:
             self._live_tx += 1
             self._live_down_rms, self._live_down_at = pcm16_rms(pcm16), time.monotonic()
+
+    def recent_downlink_rms(self) -> int:
+        return self._last_tx_rms if time.monotonic() - self._last_tx_rms_at < 2.0 else 0
 
     def live_snapshot(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -255,6 +262,10 @@ class CallTelemetry:
             else:
                 self._live_fail += 1
         if ok:
+            rms = self._live_down_rms if self.live_enabled else pcm16_rms(pcm16)
+            self._tx_rms_sum += rms
+            self._tx_rms_max = max(self._tx_rms_max, rms)
+            self._last_tx_rms, self._last_tx_rms_at = rms, time.monotonic()
             self._tx_frames += 1
             self._tx_bytes += len(pcm16)
             self._tx_send_sum_ms += send_ms
@@ -315,6 +326,8 @@ class CallTelemetry:
             "rx_rms_avg": int(self._rx_rms_sum / self._rx_frames) if self._rx_frames else 0,
             "rx_rms_max": self._rx_rms_max,
             "tx_fps": round(self._tx_frames / dt, 1),
+            "tx_rms_avg": int(self._tx_rms_sum / self._tx_frames) if self._tx_frames else 0,
+            "tx_rms_max": self._tx_rms_max,
             "tx_send_avg_ms": round(self._tx_send_sum_ms / self._tx_frames, 2) if self._tx_frames else 0.0,
             "tx_send_max_ms": round(self._tx_send_max_ms, 2),
             "tx_fail": self._tx_fail,
@@ -339,6 +352,8 @@ class CallTelemetry:
         self._rx_rms_max = 0
         self._tx_frames = 0
         self._tx_bytes = 0
+        self._tx_rms_sum = 0
+        self._tx_rms_max = 0
         self._tx_send_max_ms = 0.0
         self._tx_send_sum_ms = 0.0
         self._tx_fail = 0
@@ -353,7 +368,7 @@ class CallTelemetry:
             self._write_event("window_metrics", snap)
             logger.info(
                 "[METRICS %s] up=%.1ffps(gap_max=%.0fms rms=%d/%d) | "
-                "dn=%.1ffps(q=%.0f/%.0fms send=%.1f/%.1fms fail=%d) | "
+                "dn=%.1ffps(rms=%d/%d q=%.0f/%.0fms send=%.1f/%.1fms fail=%d) | "
                 "ai=%.0fms(%dch flush=%d) | esp(rssi=%s udf=%s +%s %sHz)",
                 active_ep_id or "-",
                 snap["rx_fps"],
@@ -361,6 +376,8 @@ class CallTelemetry:
                 snap["rx_rms_avg"],
                 snap["rx_rms_max"],
                 snap["tx_fps"],
+                snap["tx_rms_avg"],
+                snap["tx_rms_max"],
                 snap["pacer_q_ms"],
                 snap["pacer_q_max_ms"],
                 snap["tx_send_avg_ms"],

@@ -173,6 +173,30 @@ class MacOSCaptureEndpoint(NativeDesktopEndpoint):
             on_pcm=on_pcm, playback=playback, backend=_CatapBackend() if backend is None else backend,
         )
 
+    @property
+    def capture_targets(self) -> tuple[DesktopTarget, ...]:
+        return self._targets or ((self.target,) if self.target is not None else ())
+
+    def snapshot(self) -> dict:
+        return {**super().snapshot(), "capture_targets": [t.snapshot() for t in self.capture_targets]}
+
+    async def update_targets(self, targets: Sequence[DesktopTarget]) -> bool:
+        targets = tuple(targets)
+        async with self._lifecycle:
+            if not self._running or not targets:
+                return False
+            if {(t.pid, t.instance) for t in targets} == {(t.pid, t.instance) for t in self.capture_targets}:
+                return False
+            await self._close_capture()
+            self._targets = targets
+            self.target = targets[0]
+            try:
+                await self._open_capture(self._targets[0])
+            except BaseException:
+                self.capture_failed = True
+                raise
+            return True
+
     async def _open_capture(self, target: DesktopTarget | None) -> None:
         if not self._mute and len(self._targets) <= 1:
             await super()._open_capture(target)
@@ -186,6 +210,8 @@ class MacOSCaptureEndpoint(NativeDesktopEndpoint):
     async def _recover_capture(self, woke: bool) -> None:
         if len(self._targets) <= 1:
             await super()._recover_capture(woke)
+            if self.target is not None:
+                self._targets = (self.target,)
             return
         # A mixed tap must retain every selected process, including on wake.
         # Never restart with an expired helper handle or silently narrow scope.

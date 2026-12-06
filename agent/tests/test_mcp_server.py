@@ -24,6 +24,18 @@ class ToolRegistry:
 
 
 class MCPTests(unittest.IsolatedAsyncioTestCase):
+    async def test_read_and_target_tools_preserve_diagnostics_and_activity(self):
+        diagnostics = {"downlink_rms": 100, "call_activity": "active", "provider_bridge": {
+            "targets": [{"pid": 1}], "capture_rms": 123, "silence_warning": False, "waiting_for_audio": False,
+        }}
+        targets = [{"pid": 1, "is_running": True, "is_inputting": False, "is_outputting": True}]
+        client = SimpleNamespace(read=AsyncMock(return_value={"diagnostics": diagnostics}),
+                                 desktop_targets=AsyncMock(return_value={"targets": targets}))
+        registry = ToolRegistry()
+        register_tools(registry, client)
+        self.assertEqual(await registry.tools["audio_read"][0]("session"), {"diagnostics": diagnostics})
+        self.assertEqual(await registry.tools["audio_desktop_targets"][0](preset="phone"), {"targets": targets})
+
     async def test_codex_voice_dispatch_defaults_overrides_and_errors(self):
         client = SimpleNamespace(codex_voice=AsyncMock(return_value={"status": "ok"}))
         registry = ToolRegistry()

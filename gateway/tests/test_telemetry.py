@@ -10,6 +10,26 @@ from telemetry import CallTelemetry
 
 
 class TelemetryTests(unittest.TestCase):
+    def test_downlink_rms_window_recent_expiry_and_failed_sends(self):
+        t = CallTelemetry(Path(__file__).parent / "unused", enabled=False)
+        self.assertEqual(t.recent_downlink_rms(), 0)
+        with patch("telemetry.time.monotonic", return_value=10.0):
+            t.on_downlink_frame_sent("device", b"\x64\x00" * 320, 1, 0, True)
+            t.on_downlink_frame_sent("device", b"\x2c\x01" * 320, 2, 0, True)
+            t.on_downlink_frame_sent("device", b"\xff\x7f" * 320, 3, 0, False)
+            self.assertEqual(t.recent_downlink_rms(), 300)
+            with self.assertLogs("audiouse.metrics", level="INFO") as logs:
+                snap = t.maybe_flush_window("device", 0, force=True)
+            self.assertEqual((snap["tx_rms_avg"], snap["tx_rms_max"]), (200, 300))
+            self.assertIn("dn=", logs.output[0])
+            self.assertIn("rms=200/300", logs.output[0])
+            empty = t.maybe_flush_window("device", 0, force=True)
+            self.assertEqual((empty["tx_rms_avg"], empty["tx_rms_max"]), (0, 0))
+            self.assertEqual(t.recent_downlink_rms(), 300)
+        with patch("telemetry.time.monotonic", return_value=12.01):
+            self.assertEqual(t.recent_downlink_rms(), 0)
+        t.close()
+
     def test_disabled_telemetry_never_creates_directory_jsonl_or_wavs(self):
         for env, explicit in (("1", None), ("0", False), ("1", True)):
             with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp, patch.dict(os.environ, {

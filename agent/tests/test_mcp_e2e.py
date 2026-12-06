@@ -166,6 +166,7 @@ class MCPClosedLoopTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(by_pid[42]["active_virtual_mic"], "call")
                 self.assertEqual(by_pid[43]["active_virtual_mic"], "voice")
                 self.assertNotIn("active_virtual_mic", by_pid[41])
+                self.assertIs(by_pid[42]["is_inputting"], True)
 
                 input_manager = Mock()
                 input_manager.status.return_value = {"borrowed": False, "supported": True}
@@ -203,6 +204,10 @@ class MCPClosedLoopTests(unittest.IsolatedAsyncioTestCase):
                         return bool(np.any(out))
                     await wait_until(has_playback)
                     transcript = await call("audio_read", session_id=session_id)
+                    self.assertEqual(transcript["diagnostics"]["call_activity"], "active")
+                    self.assertEqual(transcript["diagnostics"]["call_endpoint"]["id"], endpoint_id)
+                    self.assertEqual(transcript["diagnostics"]["call_endpoint"]["capture_rms"], 8192)
+                    self.assertGreater(transcript["diagnostics"]["downlink_rms"], 0)
                     self.assertEqual([(event["role"], event["text"]) for event in transcript["events"]], [
                         ("caller", "When does the shop close?"), ("assistant", "At six o'clock."),
                     ])

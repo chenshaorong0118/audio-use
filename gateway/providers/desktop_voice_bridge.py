@@ -7,11 +7,46 @@ import inspect
 import logging
 import platform
 from contextlib import suppress
+from typing import Any
 
 from .base import AudioStream, LiveProvider, Nudge, ProviderCapabilities
 from .local_tts import synthesize_local_speech_16k
 
 logger = logging.getLogger(__name__)
+
+
+def _bundle_scoped_pids(tree):
+    root = next((p for p in tree["processes"] if p["pid"] == tree["root_pid"]), {})
+    app_path = (root.get("app_path") or "").casefold()
+    return {p["pid"] for p in tree["processes"]
+            if not app_path or (p.get("app_path") or "").casefold() == app_path}
+
+
+def _resolve_macos_capture_targets(target, *, trees=None):
+    """Resolve audio processes owned by one application's outer app bundle."""
+    from agent.desktop_inspect import macos_processes, process_trees
+
+    if __package__ == "gateway.providers":
+        from ..endpoints import macos_capture
+    else:
+        from endpoints import macos_capture
+    if trees is None:
+        trees = process_trees(macos_processes(), target=target if isinstance(target, str) else None,
+                              pid=target if type(target) is int else None)
+    all_targets = [item for item in macos_capture.list_targets()
+                   if not (item.bundle_id or "").casefold().endswith("-settings.extension")]
+    if len(trees) > 1:
+        audio_pids = {item.pid for item in all_targets}
+        narrowed = [tree for tree in trees if audio_pids & _bundle_scoped_pids(tree)]
+        if len(narrowed) == 1:
+            trees = narrowed
+    if len(trees) != 1:
+        raise ValueError("Expected one matching application process tree; specify an unambiguous target or root pid")
+    pids = _bundle_scoped_pids(trees[0])
+    targets = [item for item in all_targets if item.pid in pids]
+    if not targets:
+        raise ValueError("No macOS audio process in the selected application tree")
+    return targets
 
 
 class DesktopVoiceBridgeProvider(LiveProvider):
@@ -22,6 +57,7 @@ class DesktopVoiceBridgeProvider(LiveProvider):
         bypass_uplink_agc=True,
     )
     POLL_SECONDS = 0.1
+    REBIND_SECONDS = 1.0
     SPEECH_FRAME_BYTES = 640  # 20 ms of mono PCM16 at 16 kHz
     SPEECH_FRAME_INTERVAL = 0.02  # Overridable for deterministic, fast tests.
     SPEECH_TRAILING_FRAMES = 10  # 200 ms for the voice app's end-of-speech VAD.
@@ -89,6 +125,7 @@ class DesktopVoiceBridgeProvider(LiveProvider):
         self._inject_ready = None
         self._injecting_speech = False
         self._briefing_task = None
+        self._waiting_for_audio = False
 
     def _native_endpoint(self, target, **kwargs):
         # Inspection is read-only. Never alter audio defaults or register this
@@ -116,21 +153,7 @@ class DesktopVoiceBridgeProvider(LiveProvider):
             if len(trees) != 1:
                 raise ValueError("Expected one matching application process tree; specify an unambiguous target or root pid")
             return windows_capture.WindowsCaptureEndpoint(trees[0]["root_pid"], **kwargs)
-        all_targets = [
-            item for item in macos_capture.list_targets()
-            if not (item.bundle_id or "").casefold().endswith("-settings.extension")
-        ]
-        if len(trees) > 1:
-            audio_pids = {item.pid for item in all_targets}
-            narrowed = [tree for tree in trees if audio_pids & {process["pid"] for process in tree["processes"]}]
-            if len(narrowed) == 1:
-                trees = narrowed
-        if len(trees) != 1:
-            raise ValueError("Expected one matching application process tree; specify an unambiguous target or root pid")
-        pids = {process["pid"] for process in trees[0]["processes"]}
-        targets = [item for item in all_targets if item.pid in pids]
-        if not targets:
-            raise ValueError("No macOS audio process in the selected application tree")
+        targets = _resolve_macos_capture_targets(target, trees=trees)
         return macos_capture.MacOSCaptureEndpoint(targets[0], targets=targets, **kwargs)
 
     async def start(self):
@@ -145,6 +168,7 @@ class DesktopVoiceBridgeProvider(LiveProvider):
                 kwargs["allow_system_loopback"] = options.get("allow_system_loopback", False)
             endpoint = None
             started = False
+            self._waiting_for_audio = True
             try:
                 # Enumeration may block; shield construction so a late result is
                 # still owned and closed if the start request is cancelled.
@@ -175,6 +199,7 @@ class DesktopVoiceBridgeProvider(LiveProvider):
                 # stays fast and stop() can cancel it even during synthesis.
                 self._briefing_task = asyncio.create_task(self._start_briefing())
             finally:
+                self._waiting_for_audio = False
                 if not started:
                     self._running = False
                     self._endpoint = None
@@ -291,9 +316,39 @@ class DesktopVoiceBridgeProvider(LiveProvider):
                 self._inject_task = None
                 self._inject_ready = None
 
+    def bridge_diagnostics(self) -> dict[str, Any]:
+        endpoint = self._endpoint
+        targets = getattr(endpoint, "capture_targets", ())
+        try:
+            snapshots = [target.snapshot() for target in targets]
+        except (TypeError, AttributeError):
+            snapshots = []
+        rms = getattr(endpoint, "capture_rms", 0)
+        warning = getattr(endpoint, "silence_warning", False)
+        return {"targets": snapshots, "capture_rms": rms if type(rms) is int else 0,
+                "silence_warning": warning if type(warning) is bool else False,
+                "waiting_for_audio": self._waiting_for_audio}
+
     async def _watch_capture(self, endpoint):
+        loop = asyncio.get_running_loop()
+        next_refresh = loop.time() + self.REBIND_SECONDS
+        can_rebind = (self._system == "Darwin" and callable(getattr(endpoint, "update_targets", None))
+                      and hasattr(endpoint, "capture_targets"))
         while self._running and self._endpoint is endpoint:
             await asyncio.sleep(self.POLL_SECONDS)
+            if can_rebind and (loop.time() >= next_refresh or endpoint.capture_failed):
+                next_refresh = loop.time() + self.REBIND_SECONDS
+                try:
+                    targets = await asyncio.to_thread(
+                        _resolve_macos_capture_targets, self.cfg.options.get("target", self.cfg.options.get("pid")),
+                    )
+                    old = tuple(endpoint.capture_targets)
+                    if targets and {(t.pid, t.instance) for t in targets} != {(t.pid, t.instance) for t in old}:
+                        if await endpoint.update_targets(targets):
+                            logger.info("Desktop voice capture rebound: %s -> %s",
+                                        [(t.pid, t.name) for t in old], [(t.pid, t.name) for t in targets])
+                except Exception:
+                    logger.debug("Desktop voice target refresh skipped", exc_info=True)
             if endpoint.capture_failed:
                 # This task is independent of the endpoint's capture reader.
                 # stop() excludes its current task when the callback stops us.

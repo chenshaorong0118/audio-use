@@ -328,13 +328,18 @@ class DesktopDoctorTests(unittest.TestCase):
             "安装 VB-CABLE：https://vb-audio.com/Cable/", "安装后重启音频 App。",
         ])
 
-    def test_live_meter_does_no_audio_work_without_console(self):
+    def test_live_meter_does_no_extra_audio_work_without_console(self):
         with tempfile.TemporaryDirectory() as directory:
             telemetry = CallTelemetry(Path(directory), enabled=False)
             with patch("telemetry.pcm16_rms") as rms:
                 telemetry.on_live_downlink(b"\x00\x20" * 320)
-                telemetry.on_downlink_frame_sent("test", b"\x00\x20" * 320, 0, 0, True)
             rms.assert_not_called()
+            # Session diagnostics and window metrics sample successful sends
+            # even when the optional live console meter is disabled.
+            with patch("telemetry.pcm16_rms", return_value=8192) as rms:
+                telemetry.on_downlink_frame_sent("test", b"\x00\x20" * 320, 0, 0, True)
+            rms.assert_called_once_with(b"\x00\x20" * 320)
+            self.assertEqual(telemetry.recent_downlink_rms(), 8192)
 
     def test_live_meter_silence_expires_independent_of_metrics_windows(self):
         with tempfile.TemporaryDirectory() as directory:

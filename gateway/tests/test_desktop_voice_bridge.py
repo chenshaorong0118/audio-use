@@ -285,6 +285,154 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             provider._native_endpoint("Codex", on_pcm=provider._on_pcm, playback=0)
             self.assertEqual(constructor.call_args.kwargs["targets"], targets)
 
+    async def test_bundle_filter_waits_for_codex_audio_instead_of_external_children(self):
+        from agent import desktop_inspect
+        from endpoints import macos_capture
+        from endpoints.native_desktop import DesktopTarget
+        processes = [
+            desktop_inspect.Process(10, 1, "ChatGPT", "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"),
+            desktop_inspect.Process(11, 10, "SkyComputerUseService", "/Applications/Sky.app/Contents/MacOS/service"),
+            desktop_inspect.Process(12, 10, "Python", "/usr/local/bin/python"),
+            desktop_inspect.Process(13, 10, "Codex (Aperitif)",
+                                   "/applications/CHATGPT.app/Contents/Frameworks/Helper.app/Contents/MacOS/helper"),
+        ]
+        outsiders = [DesktopTarget(11, "SkyComputerUseService", "com.openai.sky.CUAService"),
+                     DesktopTarget(12, "Python audio-use-mcp", "org.python.python")]
+        audio = DesktopTarget(13, "Codex (Aperitif)", "com.openai.codex.helper", 103)
+        provider = self.bridge(config(target="ChatGPT", wait_for_target_s=1), system="Darwin")
+        provider._endpoint_factory = provider._native_endpoint
+        with patch.object(desktop_inspect, "macos_processes", return_value=processes), patch.object(
+            macos_capture, "list_targets", side_effect=[outsiders, outsiders + [audio]],
+        ) as discover, patch.object(macos_capture, "MacOSCaptureEndpoint", return_value=self.endpoint) as constructor:
+            await provider.start()
+            self.assertEqual(discover.call_count, 2)
+            self.assertEqual(constructor.call_args.kwargs["targets"], [audio])
+            self.endpoint.start.assert_awaited_once()
+
+    async def test_bundle_filter_is_also_used_to_narrow_candidate_trees(self):
+        from agent import desktop_inspect
+        from endpoints import macos_capture
+        from endpoints.native_desktop import DesktopTarget
+        processes = [
+            desktop_inspect.Process(10, 1, "ChatGPT", "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"),
+            desktop_inspect.Process(11, 10, "AudioService", "/Applications/ChatGPT.app/Contents/MacOS/helper"),
+            desktop_inspect.Process(20, 1, "ChatGPT", "/Applications/Other.app/Contents/MacOS/ChatGPT"),
+            desktop_inspect.Process(21, 20, "Python", "/usr/bin/python"),
+        ]
+        audio = DesktopTarget(11, "AudioService")
+        provider = self.bridge(config(target="ChatGPT"), system="Darwin")
+        with patch.object(desktop_inspect, "macos_processes", return_value=processes), patch.object(
+            macos_capture, "list_targets", return_value=[audio, DesktopTarget(21, "Python")],
+        ), patch.object(macos_capture, "MacOSCaptureEndpoint", return_value=self.endpoint) as constructor:
+            provider._native_endpoint("ChatGPT")
+            self.assertEqual(constructor.call_args.kwargs["targets"], [audio])
+            # Explicit PID selection uses the same bundle boundary.
+            provider._native_endpoint(10)
+            self.assertEqual(constructor.call_args.kwargs["targets"], [audio])
+
+    async def test_hot_rebind_tracks_helpers_and_instances_without_stopping_session(self):
+        from agent import desktop_inspect
+        from endpoints import macos_capture
+        from endpoints.native_desktop import DesktopTarget
+        root = desktop_inspect.Process(10, 1, "ChatGPT", "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT")
+        video = desktop_inspect.Process(11, 10, "VideoCaptureService", "/Applications/ChatGPT.app/Contents/MacOS/video")
+        audio = desktop_inspect.Process(12, 10, "AudioService", "/Applications/ChatGPT.app/Contents/MacOS/audio")
+        video_target = DesktopTarget(11, "VideoCaptureService", instance=101)
+        audio_target = DesktopTarget(12, "AudioService", instance=102)
+        self.endpoint.capture_targets = (video_target,)
+        async def update(targets):
+            self.endpoint.capture_targets = tuple(targets)
+            return True
+        self.endpoint.update_targets = AsyncMock(side_effect=update)
+        provider = self.bridge(config(target="ChatGPT"), system="Darwin")
+        provider.REBIND_SECONDS = 0.01
+        with patch.object(desktop_inspect, "macos_processes", return_value=[root, video]) as processes, patch.object(
+            macos_capture, "list_targets", return_value=[video_target],
+        ) as targets:
+            await provider.start()
+            await asyncio.sleep(0.03)
+            self.endpoint.update_targets.assert_not_awaited()
+            processes.return_value = [root, video, audio]
+            targets.return_value = [video_target, audio_target]
+            await wait_until(lambda: self.endpoint.update_targets.await_count == 1)
+            self.endpoint.update_targets.assert_awaited_with([video_target, audio_target])
+            replacement = DesktopTarget(12, "AudioService", instance=103)
+            targets.return_value = [video_target, replacement]
+            await wait_until(lambda: self.endpoint.update_targets.await_count == 2)
+            self.endpoint.update_targets.assert_awaited_with([video_target, replacement])
+            # A transient failure and an empty discovery leave the current tap alone.
+            targets.side_effect = OSError("temporary discovery failure")
+            await asyncio.sleep(0.03)
+            targets.side_effect = None
+            targets.return_value = []
+            await asyncio.sleep(0.03)
+            self.assertEqual(self.endpoint.update_targets.await_count, 2)
+            await provider.send_audio_16k(PCM)
+            self.endpoint.enqueue_playback.assert_called_once_with(PCM, epoch=0)
+            self.assertTrue(provider._running)
+            self.endpoint.stop.assert_not_awaited()
+            self.cbs.on_disconnect.assert_not_awaited()
+
+    async def test_bridge_diagnostics_and_disconnect_restore_input(self):
+        from endpoints.native_desktop import DesktopTarget
+        provider = self.bridge(system="Darwin")
+        self.assertEqual(provider.bridge_diagnostics(), {
+            "targets": [], "capture_rms": 0, "silence_warning": False, "waiting_for_audio": False,
+        })
+        await provider.start()
+        self.assertEqual(provider.bridge_diagnostics()["targets"], [])
+        target = DesktopTarget(12, "AudioService")
+        self.endpoint.capture_targets = (target,)
+        self.endpoint.capture_rms = 123
+        self.endpoint.silence_warning = True
+        self.assertEqual(provider.bridge_diagnostics(), {
+            "targets": [target.snapshot()], "capture_rms": 123,
+            "silence_warning": True, "waiting_for_audio": False,
+        })
+        self.endpoint.capture_failed = True
+        await asyncio.wait_for(provider._monitor, 1)
+        self.restore.assert_called_once_with()
+        self.endpoint.stop.assert_awaited_once()
+        self.cbs.on_disconnect.assert_awaited_once()
+
+    async def test_hot_rebind_rescues_restarted_pid_before_capture_failure_disconnect(self):
+        from endpoints.native_desktop import DesktopTarget
+        old = DesktopTarget(11, "AudioService", instance=101)
+        new = DesktopTarget(12, "AudioService", instance=102)
+        self.endpoint.capture_targets = (old,)
+        async def update(targets):
+            self.endpoint.capture_targets = tuple(targets)
+            self.endpoint.capture_failed = False
+            return True
+        self.endpoint.update_targets = AsyncMock(side_effect=update)
+        provider = self.bridge(replace(config(), options={"pid": 10, "playback_device": 0}), system="Darwin")
+        provider.REBIND_SECONDS = 100
+        with patch("providers.desktop_voice_bridge._resolve_macos_capture_targets", return_value=[new]) as resolve:
+            await provider.start()
+            self.endpoint.capture_failed = True
+            await wait_until(lambda: self.endpoint.update_targets.await_count == 1)
+            resolve.assert_called_once_with(10)
+            self.endpoint.update_targets.assert_awaited_once_with([new])
+            self.assertTrue(provider._running)
+            self.endpoint.stop.assert_not_awaited()
+            self.cbs.on_disconnect.assert_not_awaited()
+
+    async def test_diagnostics_report_target_wait_without_changing_start_state(self):
+        self.factory.side_effect = ValueError("No macOS audio process in the selected application tree")
+        provider = self.bridge(config(wait_for_target_s=1), system="Darwin")
+        task = asyncio.create_task(provider.start())
+        try:
+            await wait_until(lambda: self.factory.called)
+            self.assertTrue(provider.bridge_diagnostics()["waiting_for_audio"])
+            self.assertEqual(provider.bridge_diagnostics()["targets"], [])
+            self.factory.side_effect = None
+            await task
+            self.assertFalse(provider.bridge_diagnostics()["waiting_for_audio"])
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
     def nudge(self, text="Ask for the order number", scope="next_turn", request_id="nudge"):
         return Nudge(request_id, text, scope, asyncio.get_running_loop().time() + 10)
 

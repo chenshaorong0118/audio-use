@@ -105,6 +105,72 @@ class MacOSCaptureTests(unittest.IsolatedAsyncioTestCase):
         await endpoint.start()
         return endpoint
 
+    async def test_capture_rms_tracks_signal_silence_and_expires(self):
+        endpoint = await self.endpoint()
+        self.assertEqual(endpoint.capture_rms, 0)
+        self.backend.captures[0].emit(0.25)
+        await wait_until(lambda: self.on_pcm.await_count == 1)
+        self.assertEqual(endpoint.capture_rms, 8192)
+        self.assertEqual(endpoint.snapshot()["capture_rms"], 8192)
+        with patch("endpoints.native_desktop.time", SimpleNamespace(
+            monotonic=lambda: endpoint._last_capture_at + 2.01,
+        )):
+            self.assertEqual(endpoint.capture_rms, 0)
+        self.backend.captures[0].emit(0)
+        await wait_until(lambda: self.on_pcm.await_count == 2)
+        self.assertEqual(endpoint.capture_rms, 0)
+        await endpoint.stop()
+        self.assertEqual(endpoint.capture_rms, 0)
+
+    async def test_update_targets_preserves_muting_playback_and_skips_same_set(self):
+        original = self.backend.open_capture
+        self.backend.open_capture = Mock(side_effect=lambda target, on_buffer, **kw: original(target, on_buffer))
+        first = self.backend.targets[0]
+        second = DesktopTarget(2, "AudioService", instance=102)
+        self.backend.targets.append(second)
+        endpoint = MacOSCaptureEndpoint(first, targets=[first], mute=True, playback="Virtual",
+                                        on_pcm=self.on_pcm, backend=self.backend)
+        self.addAsyncCleanup(endpoint.stop)
+        self.assertFalse(await endpoint.update_targets([second]))
+        await endpoint.start()
+        playback = endpoint._playback_stream
+        capture = self.backend.captures[0]
+        self.assertEqual(endpoint.capture_targets, (first,))
+        self.assertFalse(await endpoint.update_targets([first]))
+        self.assertFalse(await endpoint.update_targets([]))
+        self.assertTrue(await endpoint.update_targets([first, second]))
+        self.assertTrue(capture.stopped)
+        self.backend.open_capture.assert_called_with(first, unittest.mock.ANY, mute=True, extra_targets=(second,))
+        self.assertIs(endpoint._playback_stream, playback)
+        playback.stop.assert_not_called()
+        playback.flush.assert_not_called()
+        self.assertTrue(endpoint.enqueue_playback(b"\x00\x20" * 320, epoch=0))
+        self.assertEqual(endpoint.snapshot()["capture_targets"], [first.snapshot(), second.snapshot()])
+        self.assertEqual(endpoint.snapshot()["target"], first.snapshot())
+        self.assertFalse(await endpoint.update_targets([second, first]))
+        self.assertEqual(len(self.backend.captures), 2)
+        replacement = DesktopTarget(2, "AudioService", instance=103)
+        self.assertTrue(await endpoint.update_targets([replacement]))
+        self.assertEqual(endpoint.capture_targets, (replacement,))
+        self.backend.open_capture.assert_called_with(replacement, unittest.mock.ANY, mute=True, extra_targets=())
+        self.assertIs(endpoint._playback_stream, playback)
+        capture.emit(0.5)  # Late callbacks from the closed tap must be ignored.
+        self.backend.captures[-1].emit(0.25)
+        await wait_until(lambda: self.on_pcm.await_count == 1)
+        self.assertEqual(endpoint.capture_rms, 8192)
+        await endpoint.stop()
+        playback.stop.assert_called_once()
+        self.assertFalse(await endpoint.update_targets([first]))
+
+    async def test_single_target_recovery_updates_capture_targets(self):
+        endpoint = await self.endpoint()
+        replacement = DesktopTarget(2, "WeChat", "com.tencent.xinWeChat", 102)
+        self.backend.targets = [replacement]
+        async with endpoint._lifecycle:
+            await endpoint._recover_capture(False)
+        self.assertEqual(endpoint.capture_targets, (replacement,))
+        self.assertEqual(endpoint.snapshot()["capture_targets"], [replacement.snapshot()])
+
     async def test_enumeration_and_ambiguous_preset(self):
         self.backend.targets += [DesktopTarget(14, "Weixin"), DesktopTarget(2, "FaceTime"),
                                  DesktopTarget(3, "zoom.us")]

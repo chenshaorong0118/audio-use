@@ -82,6 +82,20 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             transport=transport, **options,
         ))
 
+    async def test_read_and_desktop_targets_preserve_diagnostics_and_activity(self):
+        diagnostics = {"downlink_rms": 123, "call_activity": "active", "provider_bridge": {
+            "targets": [{"pid": 10}], "capture_rms": 321,
+            "silence_warning": False, "waiting_for_audio": False,
+        }}
+        targets = [{"pid": 1, "is_running": True, "is_inputting": False, "is_outputting": True}]
+        def handle(request):
+            result = {"targets": targets} if request.url.path.endswith("/targets") else {"diagnostics": diagnostics}
+            return httpx.Response(200, json=result)
+        with self.transport(handle):
+            client = AgentClient(token="test-token")
+            self.assertEqual(await client.read("session"), {"diagnostics": diagnostics})
+            self.assertEqual(await client.desktop_targets(preset="phone"), {"targets": targets})
+
     async def test_codex_voice_sends_only_action_fields_without_request_id(self):
         calls = []
 

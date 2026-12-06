@@ -177,13 +177,39 @@ class _MacSystemInput:
 system_input_manager = _MacSystemInput()
 
 
+def _macos_audio_activity(target, ca=None) -> dict[str, bool]:
+    activity = {}
+    for name, selector in (("is_running", b"prun"), ("is_inputting", b"piri"), ("is_outputting", b"piro")):
+        value = None
+        try:
+            value = getattr(target.handle, name, None)
+        except Exception:
+            pass
+        if value is None and ca is not None and target.instance:
+            try:
+                values = _MacSystemInput._read_u32_list(ca, target.instance, selector)
+                value = values[0] if values else None
+            except Exception:
+                pass
+        if value is not None:
+            activity[name] = bool(value)
+    return activity
+
+
 def enrich_desktop_targets(targets) -> list[dict[str, Any]]:
     """Serialize desktop targets and attach macOS virtual-mic activity hints when available."""
+    targets = list(targets)
     snapshots = [target.snapshot() for target in targets]
     if sys.platform != "darwin":
         return snapshots
+    ca = cf = None
     try:
         ca, cf = _MacSystemInput._hal()
+    except Exception:
+        logger.debug("CoreAudio activity fallback unavailable", exc_info=True)
+    for target, snap in zip(targets, snapshots):
+        snap.update(_macos_audio_activity(target, ca))
+    try:
         if ca is None:
             return snapshots
         uid_by_dev = {
@@ -197,7 +223,7 @@ def enrich_desktop_targets(targets) -> list[dict[str, Any]]:
             obj = getattr(target, "instance", None)
             if not obj:
                 continue
-            is_in = bool(_MacSystemInput._read_u32_list(ca, obj, b"piri")[:1] == [1])
+            is_in = snap.get("is_inputting", False)
             if not is_in:
                 continue
             in_uids = {uid_by_dev.get(d, "") for d in _MacSystemInput._read_u32_list(ca, obj, b"pdv#", b"inpt")}
@@ -208,6 +234,28 @@ def enrich_desktop_targets(targets) -> list[dict[str, Any]]:
     except Exception:
         logger.debug("CoreAudio virtual-mic target enrichment skipped", exc_info=True)
     return snapshots
+
+
+def probe_macos_call_processes() -> dict[str, Any]:
+    """Read telephony audio activity without opening streams or changing routing."""
+    if sys.platform != "darwin":
+        return {}
+    try:
+        from endpoints.macos_capture import list_targets
+
+        targets = [t for t in list_targets() if t.name.casefold() in (
+            "avconferenced", "callservicesd", "incallservice", "macincallservice",
+        ) or (t.bundle_id or "").casefold().rsplit(".", 1)[-1] in (
+            "avconferenced", "callservicesd", "incallservice", "macincallservice",
+        )]
+        try:
+            ca, _ = _MacSystemInput._hal()
+        except Exception:
+            ca = None
+        return {"telephony_processes": [t.snapshot() | _macos_audio_activity(t, ca) for t in targets]}
+    except Exception:
+        logger.debug("CoreAudio call activity probe skipped", exc_info=True)
+        return {}
 
 
 def validate_desktop_start(body: dict[str, Any]) -> tuple[str, str | int, str | int | None, bool]:

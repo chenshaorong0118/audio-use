@@ -29,6 +29,7 @@ from agent.client import AgentError
 from command_queue import IdempotencyConflictError
 from desktop_control import (
     desktop_operation, enrich_desktop_targets, process_capture_error,
+    probe_macos_call_processes,
     start_desktop_endpoint, system_input_manager, validate_desktop_start,
 )
 from endpoints import AudioEndpoint
@@ -443,7 +444,36 @@ def create_agent_app(hub: CallHub, *, token: str, host: str = "127.0.0.1", port:
     ) -> dict[str, Any]:
         snapshot = session_snapshot(session_id)
         page = hub.registry.transcripts(session_id).page(after_seq, limit, byte_budget)
-        return {**asdict(snapshot), **asdict(page)}
+        diagnostics = {}
+        active = hub.registry.active
+        if active is not None and active.session_id == session_id:
+            diagnostics["downlink_rms"] = hub.telemetry.recent_downlink_rms()
+            endpoint = hub.active_native_endpoint
+            if endpoint is not None:
+                diagnostics["call_endpoint"] = {
+                    "id": endpoint.endpoint_id, "capture_rms": endpoint.capture_rms,
+                    "silence_warning": endpoint.silence_warning,
+                    "target": endpoint.target.snapshot() if endpoint.target else None,
+                }
+            bridge = getattr(hub.provider, "bridge_diagnostics", None)
+            if callable(bridge):
+                diagnostics["provider_bridge"] = bridge()
+            try:
+                telephony = await asyncio.wait_for(asyncio.to_thread(probe_macos_call_processes), 0.25)
+            except Exception:
+                telephony = {}
+            processes = telephony.get("telephony_processes", [])
+            if processes:
+                diagnostics["telephony_processes"] = processes
+            is_active = (snapshot.gate_state == "open"
+                         or diagnostics.get("call_endpoint", {}).get("capture_rms", 0) > 0
+                         or any(p.get(key, False) for p in processes
+                                for key in ("is_running", "is_outputting", "is_inputting")))
+            diagnostics["call_activity"] = "active" if is_active else "idle"
+            active = hub.registry.active
+            if active is None or active.session_id != session_id:
+                diagnostics = {}
+        return {**asdict(snapshot), **asdict(page), "diagnostics": diagnostics}
 
     async def command_response(
         session_id: str, request_id: str, command: CommandKind, submission: Awaitable[CommandReceipt],
