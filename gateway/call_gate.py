@@ -15,6 +15,15 @@ from providers import LiveProvider
 
 logger = logging.getLogger("audiouse.gate")
 
+OPENING_NUDGE = "电话刚刚接通，现在请立刻自然地开口说你的第一句开场白。"
+DESKTOP_OPENING_NUDGE = "电话已接通，请开口。"
+
+
+def opening_nudge_text(capabilities: Any) -> str:
+    if getattr(capabilities, "transport", None) == "desktop_audio":
+        return DESKTOP_OPENING_NUDGE
+    return OPENING_NUDGE
+
 
 class CallGateMixin:
     """Provides armed/live call gating and uplink audio routing for CallHub."""
@@ -202,9 +211,7 @@ class CallGateMixin:
             await self.broadcast_ui({"type": "status", "message": message})
             capabilities = getattr(self.provider, "CAPABILITIES", LiveProvider.CAPABILITIES)
             if self.ai_speak_first and capabilities.supports_nudge and trigger in ("auto_ring_stop", "manual", "mic_active"):
-                await self.provider.send_text_nudge(
-                    "电话刚刚接通，现在请立刻自然地开口说你的第一句开场白。"
-                )
+                await self.provider.send_text_nudge(opening_nudge_text(capabilities))
             return True
 
     async def arm_call(self: Any) -> None:

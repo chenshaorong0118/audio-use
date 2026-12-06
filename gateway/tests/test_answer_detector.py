@@ -135,6 +135,16 @@ class AnswerDetectorTests(unittest.TestCase):
         self.assertGreaterEqual(events[0][0] - len(ring) / 32000, 2.2)
         self.assertLessEqual(events[0][0] - len(ring) / 32000, 2.6)
 
+    def test_cellular_silent_answer_triggers_promptly_after_4s_ring_cadence(self):
+        d = CallAnswerDetector()
+        ring = tone(1, (450,))
+        self.assertEqual(self.feed(d, ring), [])
+        events = self.feed(d, room(5.0), 1.0)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][1], 'auto_ring_stop')
+        self.assertGreaterEqual(events[0][0] - 1.0, 4.3)
+        self.assertLessEqual(events[0][0] - 1.0, 4.7)
+
     def test_dead_audio_and_short_disconnect_clicks_are_not_answers(self):
         d = CallAnswerDetector()
         data = melody(2) + speech(.12) + silence(8)

@@ -58,6 +58,12 @@ class DesktopVoiceBridgeProvider(LiveProvider):
     )
     POLL_SECONDS = 0.1
     REBIND_SECONDS = 1.0
+    FAST_REBIND_SECONDS = 0.25
+    FAST_REBIND_WINDOW_SECONDS = 5.0
+    DEFAULT_TTS_RATE_WPM = 240
+    _PREWARM_TEXT = "电话已接通，请开口。"
+    _TTS_CACHE: dict[tuple[str, str | None, int | None], bytes] = {}
+    _TTS_CACHE_MAX = 16
     SPEECH_FRAME_BYTES = 640  # 20 ms of mono PCM16 at 16 kHz
     SPEECH_FRAME_INTERVAL = 0.02  # Overridable for deterministic, fast tests.
     SPEECH_TRAILING_FRAMES = 10  # 200 ms for the voice app's end-of-speech VAD.
@@ -265,10 +271,36 @@ class DesktopVoiceBridgeProvider(LiveProvider):
         # are delivered as the next microphone utterance once capture is live.
         return self._running and self._endpoint is not None
 
+    def _synthesize_pcm(self, text: str) -> bytes:
+        voice = self.cfg.options.get("tts_voice")
+        if self._synthesizer is synthesize_local_speech_16k:
+            rate = self.cfg.options.get("tts_rate")
+            if rate is None:
+                rate = self.DEFAULT_TTS_RATE_WPM
+            key = (text, voice, rate)
+            cached = self._TTS_CACHE.get(key)
+            if cached is not None:
+                return cached
+            pcm = self._synthesizer(text, voice=voice, rate_wpm=rate)
+            if isinstance(pcm, bytes) and pcm and len(pcm) % 2 == 0 and len(text) <= 40:
+                if len(self._TTS_CACHE) >= self._TTS_CACHE_MAX:
+                    self._TTS_CACHE.pop(next(iter(self._TTS_CACHE)))
+                self._TTS_CACHE[key] = pcm
+            return pcm
+        return self._synthesizer(text, voice=voice, rate_wpm=self.cfg.options.get("tts_rate"))
+
     async def _start_briefing(self):
         if self.cfg.options.get("speak_prompt", False) and self.cfg.system_prompt.strip():
             await self.speak_text(self.cfg.system_prompt)
         await self._drain_nudges()
+        if self._synthesizer is synthesize_local_speech_16k:
+            voice = self.cfg.options.get("tts_voice")
+            rate = self.cfg.options.get("tts_rate")
+            if rate is None:
+                rate = self.DEFAULT_TTS_RATE_WPM
+            if (self._PREWARM_TEXT, voice, rate) not in self._TTS_CACHE:
+                with suppress(Exception):
+                    await asyncio.to_thread(self._synthesize_pcm, self._PREWARM_TEXT)
 
     async def _cancel_injection(self):
         task, self._inject_task = self._inject_task, None
@@ -283,10 +315,7 @@ class DesktopVoiceBridgeProvider(LiveProvider):
 
     async def _inject_speech(self, text, endpoint, generation, ready):
         try:
-            pcm = await asyncio.to_thread(
-                self._synthesizer, text, voice=self.cfg.options.get("tts_voice"),
-                rate_wpm=self.cfg.options.get("tts_rate"),
-            )
+            pcm = await asyncio.to_thread(self._synthesize_pcm, text)
             if not isinstance(pcm, bytes) or not pcm or len(pcm) % 2:
                 raise ValueError("Local TTS returned empty or unaligned PCM16")
             size = self.SPEECH_FRAME_BYTES
@@ -331,13 +360,18 @@ class DesktopVoiceBridgeProvider(LiveProvider):
 
     async def _watch_capture(self, endpoint):
         loop = asyncio.get_running_loop()
-        next_refresh = loop.time() + self.REBIND_SECONDS
+        started_at = loop.time()
+        fast_until = started_at + self.FAST_REBIND_WINDOW_SECONDS
+        rebind_step = min(self.FAST_REBIND_SECONDS, self.REBIND_SECONDS)
+        next_refresh = started_at + rebind_step
         can_rebind = (self._system == "Darwin" and callable(getattr(endpoint, "update_targets", None))
                       and hasattr(endpoint, "capture_targets"))
         while self._running and self._endpoint is endpoint:
             await asyncio.sleep(self.POLL_SECONDS)
-            if can_rebind and (loop.time() >= next_refresh or endpoint.capture_failed):
-                next_refresh = loop.time() + self.REBIND_SECONDS
+            now = loop.time()
+            if can_rebind and (now >= next_refresh or endpoint.capture_failed):
+                step = rebind_step if now < fast_until else self.REBIND_SECONDS
+                next_refresh = now + step
                 try:
                     targets = await asyncio.to_thread(
                         _resolve_macos_capture_targets, self.cfg.options.get("target", self.cfg.options.get("pid")),

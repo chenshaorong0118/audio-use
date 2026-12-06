@@ -810,7 +810,33 @@ class BridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.hub.start_session(config(), ai_speak_first=True)
         self.assertTrue(self.providers[-1]._injecting_speech)
         self.synthesizer.assert_called_once()
-        self.assertIn("电话刚刚接通", self.synthesizer.call_args.args[0])
+        self.assertEqual(self.synthesizer.call_args.args[0], "电话已接通，请开口。")
+
+    async def test_default_tts_cache_prewarms_and_reuses_opening_cue(self):
+        from providers import desktop_voice_bridge as mod
+        mod.DesktopVoiceBridgeProvider._TTS_CACHE.clear()
+        calls = []
+
+        def fake_default_synth(text, *, voice=None, rate_wpm=None):
+            calls.append((text, voice, rate_wpm))
+            return PCM * 2
+
+        ep = SimpleNamespace(start=AsyncMock(), stop=AsyncMock(),
+                             enqueue_playback=Mock(), capture_failed=False)
+        cbs = LiveCallbacks(*(AsyncMock() for _ in range(6)))
+        with patch.object(mod, "synthesize_local_speech_16k", fake_default_synth):
+            provider = mod.DesktopVoiceBridgeProvider(
+                "", config(), cbs, endpoint_factory=lambda *a, **kw: ep,
+            )
+            provider.SPEECH_FRAME_INTERVAL = 0.001
+            await provider.start()
+            await provider._briefing_task
+            self.assertEqual(calls, [("电话已接通，请开口。", None, mod.DesktopVoiceBridgeProvider.DEFAULT_TTS_RATE_WPM)])
+            ok = await provider.speak_text("电话已接通，请开口。")
+            self.assertTrue(ok)
+            self.assertEqual(len(calls), 1)
+            await provider.stop()
+        mod.DesktopVoiceBridgeProvider._TTS_CACHE.clear()
 
     async def test_websocket_start_without_model(self):
         from test_call_gate import websocket, command

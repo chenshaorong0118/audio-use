@@ -246,7 +246,7 @@ class CallAnswerDetector:
         speech_rms: float = 250.0,
         speech_seconds: float = 0.4,
         wechat_gap_seconds: float = 2.4,
-        cellular_gap_seconds: float = 6.0,
+        cellular_gap_seconds: float = 4.5,
         room_seconds: float = 0.24,
         preroll_seconds: float = 0.7,
     ) -> None:

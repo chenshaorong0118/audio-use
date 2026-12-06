@@ -36,7 +36,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from audio_dsp import CallAnswerDetector, UplinkAGC, generate_dtmf, pcm16_rms
-from call_gate import CallGateMixin
+from call_gate import CallGateMixin, opening_nudge_text
 from command_queue import CommandQueue
 from desktop_control import (
     desktop_doctor, desktop_operation, enrich_desktop_targets, process_capture_error,
@@ -962,7 +962,7 @@ class CallHub(CallGateMixin):
                     await self.broadcast_ui({"type": "session", "active": False})
                     return
                 if not wait_for_answer and ai_speak_first and capabilities.supports_nudge:
-                    await prov.send_text_nudge("电话刚刚接通，现在请立刻自然地开口说你的第一句开场白。")
+                    await prov.send_text_nudge(opening_nudge_text(capabilities))
             except BaseException as exc:
                 await self._stop_session_locked(failed=not isinstance(exc, asyncio.CancelledError))
                 await self.broadcast_ui({"type": "session", "active": False})
