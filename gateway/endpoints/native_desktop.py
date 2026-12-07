@@ -16,13 +16,12 @@ from uuid import uuid4
 import numpy as np
 
 from .base import EndpointCapabilities, FlushStatus
+from .audio_io import AudioQueue, BLOCK_BYTES, BLOCK_SECONDS, CaptureUnavailable, QueueLimits, SAMPLE_RATE
 
 if __package__ == "gateway.endpoints":
     from ..audio_dsp import StreamingResampler, pcm16_rms
-    from ..desktop_audio_bridge import AudioQueue, BLOCK_BYTES, BLOCK_SECONDS, QueueLimits, SAMPLE_RATE
 else:
     from audio_dsp import StreamingResampler, pcm16_rms
-    from desktop_audio_bridge import AudioQueue, BLOCK_BYTES, BLOCK_SECONDS, QueueLimits, SAMPLE_RATE
 
 logger = logging.getLogger(__name__)
 QUEUE_LIMITS = QueueLimits(queued_ms=160.0, age_ms=180.0)
@@ -47,10 +46,6 @@ class TargetNotFound(ValueError):
 
 
 class AmbiguousTarget(ValueError):
-    pass
-
-
-class CaptureUnavailable(RuntimeError):
     pass
 
 

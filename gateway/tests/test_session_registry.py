@@ -12,6 +12,25 @@ from session_registry import SessionConflictError, SessionRegistry
 
 
 class SessionRegistryTests(unittest.TestCase):
+    def test_remote_hardware_hook_capability_overrides_legacy_identity(self):
+        from endpoints.base import EndpointConnAdapter
+        from protocol import EndpointConn
+
+        cases = (
+            ("remote", {"hardware_hook": True}, True),
+            ("remote", {"hardware_hook": 1}, True),
+            ("sticks3", {"board": "sticks3", "hardware_hook": False}, False),
+            ("sticks3", {"hardware_hook": None}, False),
+            ("remote", {"board": "sticks3"}, True),
+            ("sticks3", {"board": "other"}, True),
+            ("sticks3", {}, True),
+            ("remote", {}, False),
+        )
+        for endpoint_id, status, expected in cases:
+            with self.subTest(endpoint_id=endpoint_id, status=status):
+                endpoint = EndpointConnAdapter(EndpointConn(endpoint_id, Mock(), status), send_timeout=1)
+                self.assertEqual(endpoint.capabilities.hardware_hook, expected)
+
     def test_state_axes_and_event_cursor_are_independent(self):
         registry = SessionRegistry()
         session = registry.start("gemini", "test-model")

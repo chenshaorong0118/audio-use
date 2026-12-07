@@ -17,6 +17,7 @@ from typing import Protocol
 
 import numpy as np
 
+from .audio_io import SoundDevicePlayback
 from .native_desktop import (
     QUEUE_LIMITS, CaptureCallback, CaptureStream, CaptureUnavailable, DesktopBackend, DesktopTarget,
     NativeDesktopEndpoint, TargetNotFound, list_targets as _list_targets,
@@ -242,7 +243,7 @@ class _Processes:
             yield handle
 
 
-class _WindowsBackend:
+class _WindowsBackend(SoundDevicePlayback):
     @staticmethod
     def windows_build() -> int:
         return sys.getwindowsversion().build if sys.platform == "win32" else 0
@@ -271,42 +272,6 @@ class _WindowsBackend:
 
     def open_system_loopback(self, on_buffer: CaptureCallback) -> CaptureStream:
         return _WasapiStream(self._comtypes, self._processes, None, on_buffer)
-
-    @staticmethod
-    def _sounddevice():
-        try:
-            return import_module("sounddevice")
-        except (ImportError, OSError) as exc:
-            raise CaptureUnavailable('Install playback support with pip install -e ".[desktop]".') from exc
-
-    def playback_rate(self, device: str | int) -> float:
-        return float(self._sounddevice().query_devices(device, "output")["default_samplerate"])
-
-    def open_playback(self, device: str | int, rate: float, render: Callable):
-        def callback(out, frames, time_info, status) -> None:
-            render(out[:, 0])
-
-        return _PlaybackStream(self._sounddevice().OutputStream(
-            device=device, samplerate=rate, channels=1, dtype="float32", latency="low", callback=callback,
-        ))
-
-
-class _PlaybackStream:
-    def __init__(self, stream) -> None:
-        self._stream = stream
-
-    def start(self) -> None:
-        self._stream.start()
-
-    def stop(self) -> None:
-        try:
-            self._stream.abort()
-        finally:
-            self._stream.close()
-
-    def flush(self) -> None:
-        self._stream.abort()
-        self._stream.start()
 
 
 class _ProcessLoopbackParams(ct.Structure):

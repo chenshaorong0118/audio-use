@@ -10,7 +10,7 @@ This document collects the low-level transport, DSP, pacer, and telephony-gating
 - **Framing:** Every audio datagram is **648 bytes**:
   - 8-byte header: magic `AU` (2 B) + type (1 B: `0x01` uplink, `0x02` downlink, `0x03` hello) + flags (1 B: `0x01` flush) + `seq_le` (4 B uint32 LE)
   - 640-byte payload: 320 samples of 16 kHz / 16-bit signed LE mono PCM (20 ms)
-- **Control channel:** WebSocket (`8765 /ws/device`) remains the control link for 2 s status heartbeats, flush notifications, and HID Telephony commands, and serves as the fallback audio transport for `desktop_audio_bridge.py`.
+- **Control channel:** WebSocket (`8765 /ws/device`) remains the control link for 2 s status heartbeats, flush notifications, and HID Telephony commands, and serves as the fallback audio transport for compatible remote devices.
 - **Port convention:** UDP automatically binds to `GATEWAY_PORT + 1` (default `8766`).
 
 ---

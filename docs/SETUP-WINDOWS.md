@@ -76,6 +76,6 @@ WAV 默认关闭。配置与日志选项见 [PROJECT-STATUS.md](PROJECT-STATUS.m
 
 ## 可选 USB / 硬件路径
 
-[USB / 移动端点指南](SETUP-USB-ENDPOINT.md)保留五种固件、COM 口查询、首次 0x0 / 应用 0x10000 刷写、SoftAP 配网，以及硬件接入所需的 TCP 8765 / UDP 8766 防火墙规则。固件开发才需要 ESP-IDF v5.4。
+固件、下载、刷写、SoftAP 配网与 ESP-IDF 构建见独立的 [audio-use-esp32 仓库](https://github.com/audio-use/audio-use-esp32)。硬件接入网关仍需放行 TCP 8765 / UDP 8766。
 
 既有 Windows USB 证据为播放/录音与 HID 免驱枚举 **错误码 0**、2 秒 tone440 **64000/64000 B**。浏览器试聊与 USB 测试分别验证各自路径；原生桌面通话仍待实机验收。旧版 Windows 音频桥见[桌面路由](DESKTOP-WECHAT.md)。

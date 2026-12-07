@@ -2,7 +2,7 @@
 
 Audio Use 的桌面路径由两部分组成：**抓取通话应用的声音**，再**将 AI 语音送进应用麦克风**。这两条音频通路应彼此分开。
 
-默认使用 macOS / Windows 原生进程抓音。USB 耳麦与旧版 Windows 音频桥保留为可选路径，共享同一网关和语音引擎。macOS 微信 4.2 / Phone 的测试配置已真机通过；Windows 原生通话仍待验收。[平台证据](PROJECT-STATUS.md)
+默认使用 macOS / Windows 原生进程抓音。USB 耳麦是可选路径，共享同一网关和语音引擎。macOS 微信 4.2 / Phone 的测试配置已真机通过；Windows 原生通话仍待验收。[平台证据](PROJECT-STATUS.md)
 
 ## macOS：Process Tap + AudioUse Virtual Audio
 
@@ -56,28 +56,4 @@ audio-use start --endpoint ENDPOINT_ID --provider openai --no-wait-for-answer --
 
 已配网的 StickS3 可作为 USB 耳麦插入通话主机。将应用扬声器和麦克风都设为 **AudioUse Headset**（Windows 显示名可能带“耳机”前缀或历史 AudioUse Audio 名称），在网关中选择其实际端点，确认路由后启动会话。
 
-此路径不安装桌面虚拟声卡，也不更改系统默认设备。五种固件、下载、刷写与配网见 [USB / 移动端点指南](SETUP-USB-ENDPOINT.md)。已验证的 USB 枚举/测试音与 iPhone 通话结果各有适用范围，不能据此推定所有桌面应用已通过。
-
-<details>
-<summary><strong>兼容已有 Windows 双通道音频桥</strong></summary>
-
-已有 VoiceMeeter 双通道环境可继续使用 `gateway/desktop_audio_bridge.py`。原生 WASAPI 路线不需要此桥。
-
-| 位置 | 示例设备 |
-|---|---|
-| 应用扬声器 | VoiceMeeter Input |
-| 桥接采集 | VoiceMeeter Output |
-| 桥接 AI 播放 | VoiceMeeter Aux Input |
-| 应用麦克风 | VoiceMeeter Aux Output |
-
-在仓库根目录已激活的环境中执行：
-
-```powershell
-pip install sounddevice numpy
-python gateway/desktop_audio_bridge.py --list
-python gateway/desktop_audio_bridge.py --in "VoiceMeeter Output" --out "VoiceMeeter Aux Input" --url ws://127.0.0.1:8765/ws/device
-```
-
-保持两个方向隔离。旧 UI 可能将 desktop-virtual-audio 显示为“StickS3 在线”；这只是兼容显示名。以实际 endpoint_id 与能力发现为准，不推定存在物理板子、hardware_hook 或播放完成回执。
-
-</details>
+此路径不安装桌面虚拟声卡，也不更改系统默认设备。五种固件、下载、刷写与配网见 [USB / 移动端点指南](https://github.com/audio-use/audio-use-esp32)。已验证的 USB 枚举/测试音与 iPhone 通话结果各有适用范围，不能据此推定所有桌面应用已通过。

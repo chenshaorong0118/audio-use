@@ -10,6 +10,7 @@ from importlib import import_module
 
 import numpy as np
 
+from .audio_io import SoundDevicePlayback
 from .native_desktop import (
     CaptureCallback, CaptureUnavailable, DesktopBackend, DesktopTarget,
     NativeDesktopEndpoint, list_targets as _list_targets,
@@ -36,25 +37,7 @@ class _CatapStream:
         return bool(failed() if callable(failed) else failed)
 
 
-class _SoundDeviceStream:
-    def __init__(self, stream) -> None:
-        self._stream = stream
-
-    def start(self) -> None:
-        self._stream.start()
-
-    def stop(self) -> None:
-        try:
-            self._stream.abort()
-        finally:
-            self._stream.close()
-
-    def flush(self) -> None:
-        self._stream.abort()
-        self._stream.start()
-
-
-class _CatapBackend:
+class _CatapBackend(SoundDevicePlayback):
     def __init__(self, catap=None) -> None:
         self._module = catap
 
@@ -133,25 +116,6 @@ class _CatapBackend:
                 raise CaptureUnavailable("catap cannot enable mute=True (CATapMuted); capture was not started.") from exc
             raise
         return _CatapStream(session)
-
-    @staticmethod
-    def _sounddevice():
-        try:
-            return import_module("sounddevice")
-        except (ImportError, OSError) as exc:
-            raise CaptureUnavailable('Install playback support with pip install -e ".[desktop]".') from exc
-
-    def playback_rate(self, device: str | int) -> float:
-        return float(self._sounddevice().query_devices(device, "output")["default_samplerate"])
-
-    def open_playback(self, device: str | int, rate: float, render: Callable) -> _SoundDeviceStream:
-        def callback(out, frames, time_info, status) -> None:
-            render(out[:, 0])
-
-        return _SoundDeviceStream(self._sounddevice().OutputStream(
-            device=device, samplerate=rate, channels=1, dtype="float32",
-            latency="low", callback=callback,
-        ))
 
 
 def list_targets(preset: str | None = None, *, backend: DesktopBackend | None = None) -> list[DesktopTarget]:

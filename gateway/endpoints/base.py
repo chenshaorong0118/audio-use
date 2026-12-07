@@ -60,7 +60,11 @@ class EndpointConnAdapter:
             full_duplex=True,
             capture=True,
             playback=True,
-            hardware_hook=self._connection.status.get("board", self.endpoint_id) == "sticks3",
+            hardware_hook=(
+                bool(self._connection.status.get("hardware_hook"))
+                if "hardware_hook" in self._connection.status
+                else self._connection.status.get("board", self.endpoint_id) == "sticks3"
+            ),
             dtmf_inband=True,
         )
 

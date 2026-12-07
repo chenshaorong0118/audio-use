@@ -128,7 +128,7 @@ UDP transport and five firmware variants. Existing reported hardware checks:
 | HID call control | Consumer Play/Pause (0xCD) + Telephony Drop (0x26) implemented | iOS cellular/mainland WeChat answer/hang-up effect not established. |
 
 Android, Lightning adapters and Linux physical USB calls remain to verify.
-See the [USB / Mobile Endpoint guide](SETUP-USB-ENDPOINT.md) for firmware and
+See the [USB / Mobile Endpoint guide](https://github.com/audio-use/audio-use-esp32) for firmware and
 provisioning; the [91-second demo](../README.md#mobile-compatibility)
 remains in the README's Mobile Compatibility section.
 
@@ -149,13 +149,12 @@ audio-use/
 │   ├── desktop_control.py       Shared desktop validation, diagnostics, lifecycle
 │   ├── protocol.py              Wire constants and command/options validation
 │   ├── providers/               LiveProvider contract, ProviderRegistry, live adapters
-│   ├── endpoints/               Hardware adapters, macOS and Windows native capture
+│   ├── endpoints/               Shared audio_io queues/playback, remote and native endpoints
 │   ├── static/index.html        Visual Console v2
 │   └── tests/                   Python suites plus ui_state_test.js
 ├── agent/                       Stateless HTTP/SSE client, CLI, doctor, MCP, safe dialer
 │   └── tests/                   Client/CLI/doctor/MCP/dialer regression tests
 ├── drivers/macos-virtual-mic/    Original HAL driver, ring buffer, C tests, build/install
-├── main/                        ESP-IDF StickS3 USB audio/HID, Wi-Fi, provisioning, DSP
 └── docs/                        Setup, protocol, API, provider extension and handoff docs
 ```
 
@@ -166,7 +165,7 @@ MCP are thin clients; disconnecting them does not stop an active call.
 | Default address / transport | Role and configuration |
 | --- | --- |
 | TCP `0.0.0.0:8765` | HTTP console, `/api/*`, `/ws/ui`, and `/ws/device`; `GATEWAY_HOST` / `GATEWAY_PORT`. |
-| UDP `8766` | StickS3 20 ms, 16 kHz mono PCM16 audio; always `GATEWAY_PORT + 1`. Hardware WebSocket carries JSON control/status. Desktop bridges retain binary WebSocket audio fallback. |
+| UDP `8766` | StickS3 20 ms, 16 kHz mono PCM16 audio; always `GATEWAY_PORT + 1`. Hardware WebSocket carries JSON control/status. Remote devices can use binary WebSocket audio fallback. |
 | HTTP/SSE `127.0.0.1:8767` | Bearer-authenticated Agent `/v1/*` API; `AGENT_API_HOST` / `AGENT_API_PORT`. |
 | stdio, or HTTP `127.0.0.1:8768/mcp` | MCP transport. Streamable HTTP is optional and launched separately. |
 
@@ -205,7 +204,7 @@ Manual installation remains available below. Do not overwrite an existing
 
 Use Python 3.10+ for gateway/CLI/MCP and **Python 3.11+ for macOS native
 capture**. Keep the repository checkout: editable installation packages the
-`agent` CLI, while the gateway, console, firmware, and driver run from source.
+`agent` CLI, while the gateway, console and driver run from source. Firmware lives in the standalone ESP32 repository.
 Install Git; install Node.js if running the console regression test. Configure
 at least one live provider key before starting an AI session.
 
@@ -282,7 +281,7 @@ or into a phone while the gateway runs on Linux.
 
 Existing modular extras remain supported: `pip install -e .` for CLI,
 `.[mcp]` for the MCP SDK, `.[gateway]` for runtime dependencies, `.[desktop]`
-for sounddevice playback/legacy bridging, `.[macos-capture]` for pinned
+for sounddevice playback, `.[macos-capture]` for pinned
 `catap==0.6.1`, and `.[windows-capture]` for `comtypes`. The `macos` / `windows`
 convenience extras combine the applicable components. HAL and VB-CABLE drivers
 are separate from pip installation. Native desktop playback requires a working
@@ -291,10 +290,9 @@ PortAudio/sounddevice installation.
 ### Optional StickS3 hardware
 
 Hardware is optional for native desktop calls. For iOS compatibility or a USB
-headset host, use the [USB / Mobile Endpoint guide](SETUP-USB-ENDPOINT.md).
-It preserves the five CI variants, bridge48k recommendation, initial 0x0 and
-NVS-preserving 0x10000 application updates, SoftAP, LAN firewall, source builds
-and platform-specific checks. Hardware audio remains 16 kHz PCM16 / 20 ms over
+headset host, use the [USB / Mobile Endpoint guide](https://github.com/audio-use/audio-use-esp32).
+The standalone repository owns firmware builds, flashing, provisioning and
+platform-specific checks. Hardware audio remains 16 kHz PCM16 / 20 ms over
 UDP 8766; hardware WebSocket 8765 remains JSON control/status.
 
 ### Complete gateway environment reference
@@ -475,7 +473,7 @@ python -m unittest discover -s gateway/tests -v
 
 The console Python test runs the same JavaScript regression when Node is
 available; the explicit Node command prevents an unnoticed skip. HAL tests need
-macOS/Xcode; firmware builds need ESP-IDF v5.4. Python discovery includes mocked
+macOS/Xcode. Firmware builds run in [audio-use-esp32](https://github.com/audio-use/audio-use-esp32). Python discovery includes mocked
 Windows capture tests and does not require Windows hardware.
 
 Two `test_agent_api.DualServerTests` cases bind real loopback sockets:

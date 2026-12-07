@@ -93,6 +93,6 @@ python analyze_call.py
 
 ## 可选 USB / iPhone 路径
 
-固件下载、首次/应用升级、SoftAP 配网与 ESP-IDF 构建已集中到 [USB / 移动端点指南](SETUP-USB-ENDPOINT.md)。原生桌面流程不需要刷机或配置板子。
+固件下载、刷写、SoftAP 配网与 ESP-IDF 构建由独立的 [audio-use-esp32 仓库](https://github.com/audio-use/audio-use-esp32)维护。原生桌面流程不需要刷机或配置板子。
 
 既有 USB 证据继续保留：Mac 免驱枚举；2 秒 tone440 **64000/64000 B、peak 8000、440 Hz**；400 ms 全双工回环 **peak 9999/10000、660 Hz、0 dropouts**。已测试 iPhone 路径的 **165 秒、0 断连、0 tx_fail、0 削波**记录与适用范围也在该指南中。

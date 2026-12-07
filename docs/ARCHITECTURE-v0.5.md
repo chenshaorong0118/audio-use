@@ -100,13 +100,18 @@ Linux/Android native endpoints are planned. Android USB UAC routing is a separat
 implemented generic endpoint path with device/ROM verification pending.
 Native desktop endpoints do not require the LAN hardware transport.
 
+Firmware is maintained in [audio-use-esp32](https://github.com/audio-use/audio-use-esp32). This repository retains
+the generic `/ws/device` protocol, UDP transport and remote endpoint adapter.
+Native desktop endpoints share bounded queues and sounddevice playback in
+`gateway/endpoints/audio_io.py`.
+
 The gateway owns PCM, provider sockets, session state, endpoint lifecycles, pacing and transcript history. CLI/MCP are stateless clients. Disconnecting an Agent client must not terminate a running audio session.
 
 ### 3.1 Control plane and data plane
 
 | Interface | Bind | Purpose | Compatibility rule |
 |---|---|---|---|
-| Console/device HTTP + WS | Existing :8765 listener | Human console, device WS and legacy bridge control | Preserve existing paths |
+| Console/device HTTP + WS | Existing :8765 listener | Human console and remote-device WS control | Preserve existing paths |
 | Hardware PCM | Existing UDP :8766 | 20 ms / 16 kHz mono PCM16 hardware audio | Do not change the packet format in control-plane milestones |
 | Agent API | 127.0.0.1:8767 | Authenticated local HTTP and SSE | Separate `AGENT_API_TOKEN`; never expose on LAN |
 | MCP | stdio by default; optional local Streamable HTTP | Agent-facing tools that call the Agent API | No PCM or provider sockets in MCP process |
@@ -207,7 +212,7 @@ Later source additions on the documentation baseline:
 | Voice engines | Gemini Live and OpenAI Realtime runnable | TTS and browser voice entries are registry placeholders, not runnable adapters |
 | macOS desktop | Implemented | catap process capture plus AudioUse Virtual Mic/Sink; reported live WeChat 4.2 / Phone zero-hardware route on tested setup; signed/notarized distribution remains pending |
 | Windows desktop | Implemented | Microsoft Application Loopback process capture and VB-CABLE routing; mocked/CI tests pass; live call and audio-quality verification remains pending |
-| Legacy desktop bridge | Implemented | Bounded queues and native-rate resampling; retain as compatibility fallback, not the primary native desktop architecture |
+| Shared desktop audio I/O | Implemented | Bounded queues and playback in `audio_io.py`; native capture backends share the helper |
 | iOS USB-C | Implemented compatibility path | StickS3 real iPhone cellular and WeChat full-duplex path reported verified; one 165 s run recorded 0 disconnects, 0 tx_fail and 0 clipping |
 | Android USB-C | Pending | Device/ROM/WeChat routing and OTG power matrix not yet verified |
 | Linux native desktop | Pending | No native per-process capture backend |
@@ -230,7 +235,7 @@ Later source additions on the documentation baseline:
 - Test macOS app/version combinations and Intel/Apple Silicon hosts; prepare signed/notarized driver distribution.
 - Keep process-isolated capture as the default. System-wide loopback is explicit opt-in only.
 - Improve installation and Doctor guidance so a user can identify capture permission, target process, virtual microphone and playback route independently.
-- Retain the legacy desktop bridge as a fallback, not the conceptual center.
+- Use shared audio I/O for native desktop backends; the standalone legacy WS bridge has been removed.
 
 ### P2 — Mobile compatibility, not mobile-first architecture
 
