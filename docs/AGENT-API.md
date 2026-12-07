@@ -52,7 +52,7 @@ When `--model` is omitted, the client reads `OPENAI_REALTIME_MODEL` or `GEMINI_L
 
 Install the official SDK extra with `pip install -e ".[mcp]"` and start the gateway at `127.0.0.1:8767`. MCP forwards requests to that address and uses the same token sources as the CLI.
 
-Use `audio-use mcp-config --client codex` (or `claude`, `cursor`, `antigravity`, `generic`) to generate a ready-to-use snippet and notes. It detects `audio-use-mcp`, falling back to `audio-use mcp`; `--command` overrides the executable and `--transport` selects stdio or Streamable HTTP. See [turnkey MCP setup](MCP-SETUP.md). For a stdio client, configure the executable and arguments in its MCP settings. Use an absolute executable path if it is outside the application's PATH.
+Use `audio-use mcp-config --client codex` (or `claude`, `grok`, `antigravity`, `generic`) to generate a ready-to-use snippet and notes. It detects `audio-use-mcp`, falling back to `audio-use mcp`; `--command` overrides the executable and `--transport` selects stdio or Streamable HTTP. See [turnkey MCP setup](MCP-SETUP.md). For a stdio client, configure the executable and arguments in its MCP settings. Use an absolute executable path if it is outside the application's PATH.
 
 ```json
 {

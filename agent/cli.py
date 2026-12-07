@@ -76,12 +76,12 @@ def _parser() -> argparse.ArgumentParser:
     dial.add_argument("--launch", action="store_true", default=False)
 
     config = commands.add_parser("mcp-config", parents=[connection], help="Print ready-to-use MCP configuration.")
-    config.add_argument("--client", choices=("codex", "claude", "cursor", "antigravity", "generic"), default="generic")
+    config.add_argument("--client", choices=("codex", "claude", "grok", "antigravity", "generic"), default="generic")
     config.add_argument("--command", dest="mcp_command", type=_nonempty)
     config.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
 
     install = commands.add_parser("install-agent", help="Install local MCP configuration and skill.")
-    install.add_argument("--client", choices=("auto", "codex", "claude", "cursor", "antigravity"), default="auto")
+    install.add_argument("--client", choices=("auto", "codex", "claude", "grok", "antigravity"), default="auto")
     install.add_argument("--scope", choices=("user", "project"), default="user")
     install.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
     install.add_argument("--command", dest="mcp_command", type=_nonempty)
@@ -212,14 +212,14 @@ def _mcp_config(*, client: str, mcp_command: str | None, transport: str) -> Json
     if transport == "streamable-http":
         notes.append("Run command with args separately and keep it running before connecting to " + url + ".")
         notes.append("For Claude Desktop use stdio; HTTP configuration targets clients with Streamable HTTP support.")
-    if client == "codex":
+    if client in ("codex", "grok"):
         if transport == "stdio":
             command_toml = json.dumps(executable, ensure_ascii=False).replace("\x7f", r"\u007f")
             snippet = f'[mcp_servers.audio-use]\ncommand = {command_toml}\nargs = {json.dumps(args)}\n'
-            cli_args = ["codex", "mcp", "add", "audio-use", "--", executable, *args]
+            cli_args = [client, "mcp", "add", "audio-use", "--", executable, *args]
         else:
             snippet = f'[mcp_servers.audio-use]\nurl = "{url}"\n'
-            cli_args = ["codex", "mcp", "add", "audio-use", "--url", url]
+            cli_args = ["codex", "mcp", "add", "audio-use", "--url", url] if client == "codex" else None
     else:
         entry = {"command": executable, "args": args} if transport == "stdio" else (
             {"serverUrl": url} if client == "antigravity" else {"url": url}

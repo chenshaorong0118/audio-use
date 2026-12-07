@@ -131,7 +131,7 @@ audio-use desktop-start --pid PID --playback-device "CABLE Input" --json
 
 ## Agent 接入
 
-可以直接使用 CLI，也可以让 Claude Code、Codex 或 Cursor 通过 MCP 调用 Audio Use。[SKILL.md](SKILL.md) 提供从自检到清理的完整作业流程。
+可以直接使用 CLI，也可以让 Claude Code、Codex、Antigravity 或 Grok Build 通过 MCP 调用 Audio Use。[SKILL.md](SKILL.md) 提供从自检到清理的完整作业流程。
 
 ```sh
 # 预览项目配置，再实际注册

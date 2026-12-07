@@ -105,7 +105,7 @@ audio-use install-agent --client codex --scope project --dry-run
 audio-use install-agent --client codex --scope project
 ```
 
-可将 client 改为 claude / cursor；auto 只注册检测到的客户端。安装脚本显式使用 project，而独立 install-agent 默认 user 范围，因此示例保留 `--scope project`。已有客户端配置变更前会创建 .bak。
+可将 client 改为 claude / grok；auto 只注册检测到的客户端。安装脚本显式使用 project，而独立 install-agent 默认 user 范围，因此示例保留 `--scope project`。已有客户端配置变更前会创建 .bak。
 
 [SKILL.md](../SKILL.md) 是作业流程源文件；安装器会将其复制到对应客户端目录。手动配置可运行 `audio-use mcp-config --client codex`，stdio 服务通常由客户端启动：`audio-use-mcp --transport stdio`。原 `audio-use mcp --transport stdio` 继续兼容。
 

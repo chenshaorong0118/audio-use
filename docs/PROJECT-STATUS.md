@@ -346,14 +346,15 @@ With the gateway running separately, generate a client snippet:
 audio-use doctor --json
 audio-use mcp-config --client codex
 audio-use mcp-config --client claude
-audio-use mcp-config --client cursor
+audio-use mcp-config --client grok
 audio-use mcp-config --client antigravity
 ```
 
 Copy the returned `config_snippet` value into the client settings; the command
-only prints configuration. For Codex, the output also includes a runnable
-`cli_command`. `claude` supplies JSON for Claude Desktop or Claude Code. Cursor
-uses its MCP JSON settings; Antigravity uses the raw MCP server configuration.
+only prints configuration. For Codex and Grok Build (stdio), the output also
+includes a runnable `cli_command`. `claude` supplies JSON for Claude Desktop or
+Claude Code. Grok Build uses `.grok/config.toml`; Antigravity uses the raw MCP
+server configuration.
 Use `--command /absolute/path/to/audio-use-mcp` (a `.exe` path on Windows) when
 the app does not inherit your activated virtual environment. Client file paths
 and examples are in [MCP setup](MCP-SETUP.md).

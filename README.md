@@ -131,7 +131,7 @@ Save the returned `endpoint_id`. The [desktop walkthrough](docs/QUICKSTART-DESKT
 
 ## Agent Integration
 
-Use the CLI directly, or let Claude Code, Codex or Cursor call Audio Use through MCP. [SKILL.md](SKILL.md) supplies the workflow from preflight to cleanup.
+Use the CLI directly, or let Claude Code, Codex, Antigravity or Grok Build call Audio Use through MCP. [SKILL.md](SKILL.md) supplies the workflow from preflight to cleanup.
 
 ```sh
 # Preview project registration, then apply it
