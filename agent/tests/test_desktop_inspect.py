@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from agent import desktop_inspect as inspect
 from agent.cli import main
+from agent.coreaudio import AudioPropertyAddress, CoreAudioHAL, ca_property
 
 
 class InspectCLITests(unittest.TestCase):
@@ -142,6 +143,46 @@ class ProcessTests(unittest.TestCase):
 
 
 class SessionTests(unittest.TestCase):
+    def test_shared_hal_abi_scopes_errors_and_setter_status(self):
+        audio = Mock()
+        cf = Mock()
+        with patch.object(C, "CDLL", side_effect=[audio, cf]) as load:
+            hal = CoreAudioHAL()
+        self.assertEqual(load.call_count, 2)
+        self.assertIs(inspect.doctor._AudioProperty, AudioPropertyAddress)
+        prop = ca_property(b"stm#", b"inpt")
+        self.assertEqual((prop.selector, prop.scope, prop.element),
+                         (int.from_bytes(b"stm#", "big"), int.from_bytes(b"inpt", "big"), 0))
+        audio.AudioObjectHasProperty.return_value = 1
+        self.assertTrue(hal.has_property(2, b"stm#", b"inpt"))
+
+        def size(obj, address, qualifier_size, qualifier, length):
+            C.cast(length, C.POINTER(C.c_uint32))[0] = 8
+            return 0
+        def data(obj, address, qualifier_size, qualifier, length, value):
+            C.cast(value, C.POINTER(C.c_uint32))[0] = 42
+            C.cast(length, C.POINTER(C.c_uint32))[0] = 4
+            return 0
+        audio.AudioObjectGetPropertyDataSize.side_effect = size
+        audio.AudioObjectGetPropertyData.side_effect = data
+        self.assertEqual(hal.read_u32_list(2, b"pdv#", b"inpt"), [42])
+        audio.AudioObjectSetPropertyData.side_effect = lambda obj, address, qs, q, length, value: (
+            -7 if C.cast(value, C.POINTER(C.c_uint32))[0] == 42 else 0
+        )
+        self.assertEqual(hal.set_u32(1, b"dIn ", 42), -7)
+        self.assertIs(audio.AudioObjectSetPropertyData.restype, C.c_int32)
+        audio.AudioObjectGetPropertyData.side_effect = None
+        audio.AudioObjectGetPropertyData.return_value = -1
+        self.assertEqual(hal.read_u32_list(2, b"pdv#"), [])
+        self.assertEqual(hal.read_string(2, b"lnam", default="unknown"), "unknown")
+        with self.assertRaisesRegex(OSError, "unavailable"):
+            hal.read_u32_list(2, b"pdv#", raise_on_error=True)
+        audio.AudioObjectGetPropertyDataSize.side_effect = None
+        audio.AudioObjectGetPropertyDataSize.return_value = -1
+        with self.assertRaisesRegex(OSError, "size unavailable"):
+            hal.read_string(2, b"lnam", raise_on_error=True)
+        cf.CFRelease.assert_not_called()
+
     def test_coreaudio_read_uses_doctor_address_and_releases_strings(self):
         text = C.create_unicode_buffer("unused")
         def size(obj, prop, qualifier_size, qualifier, ptr):

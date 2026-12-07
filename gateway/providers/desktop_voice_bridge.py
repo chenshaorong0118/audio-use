@@ -12,6 +12,11 @@ from typing import Any
 from .base import AudioStream, LiveProvider, Nudge, ProviderCapabilities
 from .local_tts import synthesize_local_speech_16k
 
+if __package__ == "gateway.providers":
+    from ..endpoints.native_desktop import is_ignored_settings_bundle
+else:
+    from endpoints.native_desktop import is_ignored_settings_bundle
+
 logger = logging.getLogger(__name__)
 
 
@@ -34,7 +39,7 @@ def _resolve_macos_capture_targets(target, *, trees=None):
         trees = process_trees(macos_processes(), target=target if isinstance(target, str) else None,
                               pid=target if type(target) is int else None)
     all_targets = [item for item in macos_capture.list_targets()
-                   if not (item.bundle_id or "").casefold().endswith("-settings.extension")]
+                   if not is_ignored_settings_bundle(item.bundle_id)]
     if len(trees) > 1:
         audio_pids = {item.pid for item in all_targets}
         narrowed = [tree for tree in trees if audio_pids & _bundle_scoped_pids(tree)]

@@ -16,13 +16,12 @@ from uuid import uuid4
 import numpy as np
 
 from .base import EndpointCapabilities, FlushStatus
+from .audio_io import AudioQueue, BLOCK_BYTES, BLOCK_SECONDS, CaptureUnavailable, QueueLimits, SAMPLE_RATE
 
 if __package__ == "gateway.endpoints":
     from ..audio_dsp import StreamingResampler, pcm16_rms
-    from ..desktop_audio_bridge import AudioQueue, BLOCK_BYTES, BLOCK_SECONDS, QueueLimits, SAMPLE_RATE
 else:
     from audio_dsp import StreamingResampler, pcm16_rms
-    from desktop_audio_bridge import AudioQueue, BLOCK_BYTES, BLOCK_SECONDS, QueueLimits, SAMPLE_RATE
 
 logger = logging.getLogger(__name__)
 QUEUE_LIMITS = QueueLimits(queued_ms=160.0, age_ms=180.0)
@@ -40,6 +39,18 @@ _PRESETS = {
                 "ms-teams", "voovmeeting", "wemeetapp", "ciscowebexstart"),
 }
 DESKTOP_PRESETS = tuple(_PRESETS)
+IGNORED_SETTINGS_BUNDLES = frozenset({
+    "com.apple.sound-settings.extension",
+    "com.apple.accessibility-settings.extension",
+    "com.apple.siri-settings.extension",
+    "com.apple.systempreferences",
+    "com.apple.controlcenter",
+})
+
+
+def is_ignored_settings_bundle(bundle_id: str | None) -> bool:
+    bundle = (bundle_id or "").casefold()
+    return bundle in IGNORED_SETTINGS_BUNDLES or bundle.endswith("-settings.extension")
 
 
 class TargetNotFound(ValueError):
@@ -50,7 +61,7 @@ class AmbiguousTarget(ValueError):
     pass
 
 
-class CaptureUnavailable(RuntimeError):
+class UnsupportedPlatformOption(ValueError):
     pass
 
 
@@ -141,12 +152,34 @@ def windows_capture_platform() -> bool:
     return sys.platform == "win32"
 
 
-def platform_targets(preset: str | None = None) -> list[DesktopTarget]:
+def list_platform_targets(preset: str | None = None) -> list[DesktopTarget]:
     if windows_capture_platform():
         from .windows_capture import list_targets as enumerate_targets
     else:
         from .macos_capture import list_targets as enumerate_targets
     return enumerate_targets(preset)
+
+
+# Retain the original import and monkeypatch target.
+platform_targets = list_platform_targets
+
+
+def create_platform_endpoint(
+    target: DesktopTarget | str | int, *, on_pcm: Callable[[bytes], Awaitable[None]],
+    playback: str | int | None = None, allow_system_loopback: bool = False,
+    is_windows=None, windows_factory=None, macos_factory=None,
+):
+    """Construct the platform endpoint, retaining injectable legacy factories."""
+    if (is_windows or windows_capture_platform)():
+        return (windows_factory or create_windows_endpoint)(
+            target, on_pcm=on_pcm, playback=playback, allow_system_loopback=allow_system_loopback,
+        )
+    if allow_system_loopback:
+        raise UnsupportedPlatformOption("allow_system_loopback is only available on Windows")
+    if macos_factory is None:
+        from .macos_capture import MacOSCaptureEndpoint
+        macos_factory = MacOSCaptureEndpoint
+    return macos_factory(target, on_pcm=on_pcm, playback=playback)
 
 
 def create_windows_endpoint(

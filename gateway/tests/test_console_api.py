@@ -280,7 +280,7 @@ class ConsoleApiTests(unittest.IsolatedAsyncioTestCase):
 
 class DesktopDoctorTests(unittest.TestCase):
     def test_missing_optional_dependencies_never_crash(self):
-        with patch.dict(sys.modules,{"sounddevice":None,"catap":None}), patch("agent.doctor._audio_devices",return_value="unknown"):
+        with patch.dict(sys.modules,{"sounddevice":None,"catap":None,"comtypes":None}), patch("agent.doctor._audio_devices",return_value="unknown"):
             result=desktop_control.desktop_doctor()
         self.assertEqual(result["playback_devices"],[])
         self.assertFalse(result["native_capture_ready"])

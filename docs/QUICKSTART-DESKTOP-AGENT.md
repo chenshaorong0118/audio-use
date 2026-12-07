@@ -21,7 +21,7 @@ audio-use gateway
 
 打开 **<http://127.0.0.1:8765>** 配置并测试至少一家 OpenAI / Gemini Key，可选填写自定义兼容服务器 URL。已有 .env 不必重新复制，环境变量优先于文件配置。
 
-网关同时运行控制台/设备接口与本地 Agent HTTP/SSE；CLI/MCP 使用默认 `127.0.0.1:8767`。仅本机桌面使用可加 `gateway --host 127.0.0.1`；USB 硬件接入另见 [USB 指南](SETUP-USB-ENDPOINT.md)。
+网关同时运行控制台/设备接口与本地 Agent HTTP/SSE；CLI/MCP 使用默认 `127.0.0.1:8767`。仅本机桌面使用可加 `gateway --host 127.0.0.1`；USB 硬件接入另见 [USB 指南](https://github.com/audio-use/audio-use-esp32)。
 
 ## 2. 配好音频路由
 
@@ -121,6 +121,6 @@ MCP 提供 **13 个工具**，涵盖体检、端点/引擎发现、会话、字�
 | macOS silence_warning | 核对实际运行宿主的音频捕获权限，授权后重启宿主 |
 | 对方听不到 AI / 有回声 | 检查路由表与应用实际选麦，安装驱动后重开应用 |
 | 401 Unauthorized | 检查 AGENT_API_TOKEN 是否冲突；优先共用默认状态文件，勿把 Token 放进命令 |
-| 要接入 StickS3 | 用 devices 核对实际 endpoint_id，再选择它；刷机/配网见 [USB 指南](SETUP-USB-ENDPOINT.md) |
+| 要接入 StickS3 | 用 devices 核对实际 endpoint_id，再选择它；刷机/配网见 [USB 指南](https://github.com/audio-use/audio-use-esp32) |
 
 本地 WAV 默认关闭，仅在参与者知情同意的诊断中开启。TTS / Web Voice Bridge 的 Registry 项仍为 planned，不能用于启动会话。

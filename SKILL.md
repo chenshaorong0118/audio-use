@@ -125,7 +125,7 @@ Keep each brief/nudge to 1–1000 characters. Optional `options.tts_voice` selec
 Use `audio-use devices --json` to discover the actual USB endpoint and its
 capabilities; choose its returned ID for `start --endpoint`. A gateway host is
 still required. Firmware downloads, five variants, flashing, SoftAP, LAN ports
-and retained test evidence are in the [USB / Mobile Endpoint guide](docs/SETUP-USB-ENDPOINT.md).
+and retained test evidence are maintained in the standalone [audio-use-esp32 repository](https://github.com/audio-use/audio-use-esp32).
 Do not flash firmware or change phone routing merely because this Skill is
 available. A USB endpoint or HID receipt does not prove a remote call connected
 or hung up; iOS cellular/mainland WeChat hang-up remains unestablished.

@@ -35,7 +35,7 @@ from desktop_control import (
 from endpoints import AudioEndpoint
 from endpoints.native_desktop import (
     create_windows_endpoint,
-    platform_targets as list_targets, windows_capture_platform,
+    list_platform_targets as list_targets, windows_capture_platform,
 )
 from endpoints.windows_capture import ProcessCaptureUnavailable
 from events import CommandKind, CommandReceipt, SessionEvent
