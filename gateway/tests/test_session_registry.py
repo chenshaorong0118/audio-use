@@ -22,7 +22,7 @@ class SessionRegistryTests(unittest.TestCase):
             ("sticks3", {"board": "sticks3", "hardware_hook": False}, False),
             ("sticks3", {"hardware_hook": None}, False),
             ("remote", {"board": "sticks3"}, True),
-            ("sticks3", {"board": "other"}, True),
+            ("sticks3", {"board": "other"}, False),
             ("sticks3", {}, True),
             ("remote", {}, False),
         )

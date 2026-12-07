@@ -14,6 +14,7 @@ from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
 from typing import Literal
 
+from .coreaudio import AudioPropertyAddress, CoreAudioHAL
 from .client import (
     AgentClient, AgentError, connection_options, diagnostic_get, resolve_agent_token,
     unknown_models, validate_loopback,
@@ -110,68 +111,26 @@ def _windows_name(properties) -> str:
     return friendly or label or adapter or "unknown"
 
 
-class _AudioProperty(C.Structure):
-    _fields_ = [("selector", C.c_uint32), ("scope", C.c_uint32), ("element", C.c_uint32)]
+_AudioProperty = AudioPropertyAddress
 
 
 def _mac_devices() -> list[_AudioDevice]:
     """Read CoreAudio metadata without creating taps, streams, or input units."""
-    audio = C.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
-    foundation = C.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-    audio.AudioObjectGetPropertyDataSize.argtypes = [
-        C.c_uint32, C.POINTER(_AudioProperty), C.c_uint32, C.c_void_p, C.POINTER(C.c_uint32),
-    ]
-    audio.AudioObjectGetPropertyData.argtypes = [*audio.AudioObjectGetPropertyDataSize.argtypes, C.c_void_p]
-    audio.AudioObjectHasProperty.argtypes = [C.c_uint32, C.POINTER(_AudioProperty)]
-    audio.AudioObjectHasProperty.restype = C.c_ubyte
-    foundation.CFStringGetLength.argtypes = [C.c_void_p]
-    foundation.CFStringGetLength.restype = C.c_long
-    foundation.CFStringGetCString.argtypes = [C.c_void_p, C.c_void_p, C.c_long, C.c_uint32]
-    foundation.CFStringGetCString.restype = C.c_bool
-    foundation.CFRelease.argtypes = [C.c_void_p]
-    foundation.CFRelease.restype = None
-
-    def address(selector: bytes, scope: bytes = b"glob") -> _AudioProperty:
-        return _AudioProperty(int.from_bytes(selector, "big"), int.from_bytes(scope, "big"), 0)
-
-    def size(device: int, prop: _AudioProperty) -> int:
-        length = C.c_uint32()
-        if audio.AudioObjectGetPropertyDataSize(device, C.byref(prop), 0, None, C.byref(length)):
-            raise OSError("CoreAudio property size unavailable")
-        return length.value
-
-    def read(device: int, prop: _AudioProperty, value) -> int:
-        length = C.c_uint32(C.sizeof(value))
-        if audio.AudioObjectGetPropertyData(device, C.byref(prop), 0, None, C.byref(length), C.byref(value)):
-            raise OSError("CoreAudio property unavailable")
-        return length.value
+    audio = CoreAudioHAL()
 
     def has_streams(device: int, scope: bytes) -> bool:
-        prop = address(b"stm#", scope)
-        return bool(audio.AudioObjectHasProperty(device, C.byref(prop))) and size(device, prop) > 0
+        return audio.has_property(device, b"stm#", scope) and audio.property_size(device, b"stm#", scope) > 0
 
-    def string(device: int, selector: bytes) -> str:
-        value = C.c_void_p()
-        read(device, address(selector), value)
-        if not value:
-            return "unknown"
-        try:
-            buffer = C.create_string_buffer(foundation.CFStringGetLength(value) * 4 + 1)
-            if foundation.CFStringGetCString(value, buffer, len(buffer), 0x08000100):  # UTF-8
-                return buffer.value.decode("utf-8")
-            return "unknown"
-        finally:
-            foundation.CFRelease(value)
-
-    prop = address(b"dev#")
-    ids = (C.c_uint32 * (size(1, prop) // C.sizeof(C.c_uint32)))()
     devices = []
-    for device in ids[:read(1, prop, ids) // C.sizeof(C.c_uint32)]:
+    for device in audio.read_u32_list(1, b"dev#", raise_on_error=True):
         recording = has_streams(device, b"inpt")
         playback = has_streams(device, b"outp")
         if recording or playback:
             direction = "duplex" if recording and playback else "recording" if recording else "playback"
-            devices.append(_AudioDevice(string(device, b"lnam"), string(device, b"uid "), direction))
+            devices.append(_AudioDevice(
+                audio.read_string(device, b"lnam", default="unknown", raise_on_error=True),
+                audio.read_string(device, b"uid ", default="unknown", raise_on_error=True), direction,
+            ))
     return devices
 
 
