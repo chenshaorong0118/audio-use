@@ -74,7 +74,7 @@ A typical stdio snippet is:
 
 For clients supporting Streamable HTTP, run `audio-use-mcp --transport streamable-http --mcp-host 127.0.0.1 --mcp-port 8768` separately and keep it running. Generate the corresponding URL configuration with `audio-use mcp-config --client codex --transport streamable-http` (replace the client as needed). The default URL is `http://127.0.0.1:8768/mcp`; the generator uses `serverUrl` for Antigravity and `url` for the other clients, with `type: "http"` for Claude Code. MCP listener host/port are separate from the fixed gateway address. Use stdio for Claude Desktop. The server accepts only loopback listener addresses and reports startup errors to stderr.
 
-## All 13 tools
+## All 15 tools
 
 | Tool | Purpose |
 | --- | --- |
@@ -83,6 +83,8 @@ For clients supporting Streamable HTTP, run `audio-use-mcp --transport streamabl
 | `audio_providers` | Discover engines, availability, capabilities, models, voices, and option schemas. |
 | `audio_dial_prepare` | Preview safe dialing guidance or open a supported native URL handler. |
 | `audio_desktop_targets` | Find call-app audio processes. |
+| `audio_desktop_system_input` | Inspect, borrow (`voice_mic`), or restore the macOS default microphone. |
+| `audio_codex_voice` | Inspect, start, or stop same-thread Voice in macOS Codex Desktop via the host gateway. |
 | `audio_desktop_start` | Bind desktop capture and AI playback; return an endpoint ID. |
 | `audio_desktop_stop` | Release desktop audio streams. |
 | `audio_start` | Start an AI session with a dynamic provider ID and optional `options` object. |

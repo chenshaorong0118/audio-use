@@ -89,10 +89,10 @@
 <body>
 <div class="wrap">
   <div class="card">
-    <h1>Audio Use 实时语音控制台 <span style="font-size:0.78rem;color:var(--muted)">Desktop Native · 零硬件虚拟麦 · StickS3 硬件</span></h1>
+    <h1>Audio Use 实时语音控制台 <span style="font-size:0.78rem;color:var(--muted)">Desktop Native · 零硬件虚拟麦 · 可选远程端点</span></h1>
     <div class="badges">
       <span id="b-ws" class="badge">网关: 连接中</span>
-      <span id="b-dev" class="badge">StickS3: 离线</span>
+      <span id="b-dev" class="badge">端点: 离线</span>
       <span id="b-usb" class="badge">USB 音频: 未挂载</span>
       <span id="b-driver" class="badge">虚拟驱动: 检查中</span>
       <span id="b-sess" class="badge">AI 会话: 未启动</span>
@@ -168,7 +168,7 @@
     <h2>统一语音引擎配置 <span class="subtitle">Unified Voice Engine</span></h2>
     <div class="grid">
       <div>
-        <label>当前接管端点（StickS3 / Mac 微信）</label>
+        <label>当前接管端点（桌面进程 / 远程端点）</label>
         <select id="endpoint" onchange="selectEndpoint()">
           <option value="">无在线端点（仅浏览器试聊）</option>
         </select>
@@ -373,7 +373,7 @@ function updateDeviceBadge(st) {
     dev.className = "badge ok";
     const ip = st.ip ? ` · ${st.ip}` : "";
     const rate = st.uac_rate ? ` · ${st.uac_rate/1000}kHz` : "";
-    dev.textContent = `端点 ${st.id || "StickS3"}: 在线 (RSSI ${st.rssi ?? "--"} dBm${rate}${ip})`;
+    dev.textContent = `端点 ${st.id || "远程设备"}: 在线 (RSSI ${st.rssi ?? "--"} dBm${rate}${ip})`;
     usb.className = st.usb_mounted ? "badge ok" : "badge warn";
     const udf = st.underruns !== undefined ? ` / udf ${st.underruns}` : "";
     usb.textContent = st.usb_mounted

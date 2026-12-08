@@ -1,7 +1,8 @@
 """Audio Use Voice Gateway (FastAPI + WebSocket + UDP).
 
 Core hub orchestrating:
-  - /ws/device + UDP (port+1): Hardware (ESP32-S3 StickS3) & desktop virtual-audio endpoints
+  - Native desktop endpoints : macOS CoreAudio Process Tap / Windows WASAPI Loopback
+  - /ws/device + UDP (port+1): Optional remote/USB hardware endpoints (audio-use-esp32 compatible)
   - /ws/ui                   : Web Control Console (endpoint switcher, live transcripts,
                                whisper nudge, DTMF, HID hook, browser-mic test)
 

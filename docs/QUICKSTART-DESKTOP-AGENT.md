@@ -109,7 +109,7 @@ audio-use install-agent --client codex --scope project
 
 [SKILL.md](../SKILL.md) 是作业流程源文件；安装器会将其复制到对应客户端目录。手动配置可运行 `audio-use mcp-config --client codex`，stdio 服务通常由客户端启动：`audio-use-mcp --transport stdio`。原 `audio-use mcp --transport stdio` 继续兼容。
 
-MCP 提供 **13 个工具**，涵盖体检、端点/引擎发现、会话、字幕、Nudge、DTMF 与停止。状态和字幕统一由 audio_read 获取。完整工具表、配置路径与传输方式见 [MCP 指南](MCP-SETUP.md)。
+MCP 提供 **15 个工具**，涵盖体检、端点/引擎发现、桌面系统麦借用与 Codex Voice 控制、会话、字幕、Nudge、DTMF 与停止。状态和字幕统一由 audio_read 获取。完整工具表、配置路径与传输方式见 [MCP 指南](MCP-SETUP.md)。
 
 > “先检查 Audio Use 是否就绪。我手动在微信给测试联系人拨号，你帮我确认明天下午三点开会，中途把字幕汇报给我，结束后停掉 AI 并释放音频，提醒我手动挂断。”
 

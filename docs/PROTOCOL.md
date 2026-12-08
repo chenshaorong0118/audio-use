@@ -15,7 +15,7 @@ USB 可以为 16 或 48 kHz；**内部和网络音频始终为 16 kHz、PCM16 si
 
 ## 2. UDP 数据报
 
-实现：`main/udp_audio.{h,c}`、`gateway/server.py`（`struct.Struct("<2sBBI")`）。标准音频报文 **648 B**，其中头部 8 B：
+实现：[audio-use-esp32](https://github.com/audio-use/audio-use-esp32) 固件端与本仓库 `gateway/protocol.py` / `gateway/udp_transport.py` / `gateway/pacer.py`（`struct.Struct("<2sBBI")`）。标准音频报文 **648 B**，其中头部 8 B：
 
 | 偏移 | 长度 | 字段 | 格式 |
 |---|---|---|---|

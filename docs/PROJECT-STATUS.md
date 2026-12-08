@@ -25,7 +25,7 @@ key/server configuration and connection probes (`418b342`), Python 3.12 installe
 
 v0.5.0 includes **Gateway Visual Console v2** at
 <http://127.0.0.1:8765/>, a **Unified Voice Engine Registry**, a turnkey
-**`audio-use-mcp` server with 13 tools**, client configuration generation, and
+**`audio-use-mcp` server with 15 tools**, client configuration generation, and
 safe dialing preparation. Console v2 includes desktop target/playback selection,
 driver diagnostics, engine/model/voice discovery, live transcripts, prompt
 presets, Whisper Nudge controls, audio levels, transport telemetry, and a
@@ -338,7 +338,7 @@ CLI/MCP processes. Prefer the generated token file. If setting an explicit
 environments; do not put it in command arguments, URLs, screenshots, or committed
 MCP configuration. CLI model defaults also read the CLI's own environment.
 
-### Turnkey MCP integration and 13 tools
+### Turnkey MCP integration and 15 tools
 
 With the gateway running separately, generate a client snippet:
 
@@ -372,6 +372,7 @@ Claude Desktop uses stdio.
 | `audio_doctor`, `audio_devices`, `audio_providers` | Inspect local readiness, endpoints/capabilities, and engine availability/options. |
 | `audio_dial_prepare` | Preview validated native handler setup or return manual WeChat instructions. |
 | `audio_desktop_targets`, `audio_desktop_start`, `audio_desktop_stop` | Find processes, bind capture/playback, and release streams. |
+| `audio_desktop_system_input`, `audio_codex_voice` | Borrow/restore the macOS default microphone and control same-thread Codex Desktop Voice via the host gateway. |
 | `audio_start`, `audio_read` | Reserve/start an AI session and page through session state/transcripts. |
 | `audio_nudge`, `audio_dtmf` | Redirect speech and send keypad tones with gateway receipts. |
 | `audio_stop`, `audio_call_control` | Stop AI participation; optionally send a hook to an endpoint advertising `hardware_hook`. |
@@ -551,7 +552,7 @@ covers all 13 tools.
 | --- | --- | --- |
 | **TTS / cascaded STT + LLM + TTS** | Implement `tts_pipeline` as `LiveProvider`, including `speak_text()`, bounded streaming queues, resampling to 16 kHz, explicit transcript roles, cancellation, and stale-epoch rejection. Replace the planned registry entry with a runnable factory only when ready. | Unit tests for direct speech, interruption, nudge scopes, queue limits, disconnect/stop cleanup, credential redaction, and endpoint-option validation; audible call verification. |
 | **Web Voice Bridge** | Implement `web_chatgpt` / `web_gemini` as authenticated browser audio passthrough into `CallHub` through provider callbacks. Validate exact origins/channel identity; optional DOM transcript sync remains untrusted data. Browser sign-in and permission prompts stay human actions. | Bidirectional 16 kHz audio, interruption/flush/reconnect checks, bounded queues, no exposed cookies/tokens/debug ports, and live browser-to-call evidence. |
-| **Windows 11 physical call verification** | Use build 20348+, VB-CABLE, an explicit process PID, Console v2, and the 13-tool MCP workflow. Keep system-loopback fallback off. | Record OS/app versions, input/output routing, caller/AI audibility, echo, barge-in, transcripts, nudge/DTMF, stop/restart, and failures. Update the matrix only after physical results exist. |
+| **Windows 11 physical call verification** | Use build 20348+, VB-CABLE, an explicit process PID, Console v2, and the 15-tool MCP workflow. Keep system-loopback fallback off. | Record OS/app versions, input/output routing, caller/AI audibility, echo, barge-in, transcripts, nudge/DTMF, stop/restart, and failures. Update the matrix only after physical results exist. |
 | **macOS driver distribution** | Produce signed/notarized universal driver packaging, repeatable installation/removal, and release instructions. | Validate Apple Silicon and Intel hosts, app mic-picker acceptance, permissions, multi-client audio, upgrade/restart behavior, and distribution trust checks. Current local ad-hoc build remains the development path. |
 
 Provider contracts and extension blueprints are in

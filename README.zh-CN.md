@@ -142,7 +142,7 @@ audio-use install-agent --client codex --scope project
 audio-use mcp-config --client codex
 ```
 
-MCP 客户端通常自行启动 `audio-use-mcp --transport stdio`。服务提供 **13 个工具**，原 `audio-use mcp` 入口继续兼容。项目配置显式使用上面的 `--scope project`；独立安装命令默认 user 范围。其他客户端与传输方式见 [MCP 指南](docs/MCP-SETUP.md)。
+MCP 客户端通常自行启动 `audio-use-mcp --transport stdio`。服务提供 **15 个工具**，原 `audio-use mcp` 入口继续兼容。项目配置显式使用上面的 `--scope project`；独立安装命令默认 user 范围。其他客户端与传输方式见 [MCP 指南](docs/MCP-SETUP.md)。
 
 测试通话接通后，CLI 会话示例如下。将端点/会话占位符替换为实际返回的 ID：
 

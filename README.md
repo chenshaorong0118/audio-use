@@ -142,7 +142,7 @@ audio-use install-agent --client codex --scope project
 audio-use mcp-config --client codex
 ```
 
-MCP clients normally launch `audio-use-mcp --transport stdio` themselves. The server exposes **13 tools**; `audio-use mcp` remains compatible. Specify `--scope project` as above for project configuration; the standalone install command defaults to user scope. See [MCP setup](docs/MCP-SETUP.md) for all clients and transports.
+MCP clients normally launch `audio-use-mcp --transport stdio` themselves. The server exposes **15 tools**; `audio-use mcp` remains compatible. Specify `--scope project` as above for project configuration; the standalone install command defaults to user scope. See [MCP setup](docs/MCP-SETUP.md) for all clients and transports.
 
 Once a test call is connected, a CLI session looks like this. Replace the endpoint/session placeholders with returned IDs:
 
@@ -220,7 +220,7 @@ Real-device results apply to the tested setup. Implementation and CI results do 
 
 The 165 s result is one run, not a measurement of every combination or proof of zero UDP loss. USB tone results do not verify native Windows calls. Android/Lightning routing and iOS cellular/mainland WeChat HID hang-up still need device verification; Consumer Play/Pause (`0xCD`) and Telephony Drop (`0x26`) being implemented does not establish their effect.
 
-**[USB / Mobile Endpoint guide →](https://github.com/audio-use/audio-use-esp32)** covers [CI firmware downloads](https://github.com/audio-use/audio-use/actions), all five variants (`bridge48k`, `bridge`, `tone440`, `loopback`, `loopback48k`), initial/app-only flashing and SoftAP provisioning. Hardware framing and DSP details remain in the [protocol](docs/PROTOCOL.md) and [tuning guide](docs/TUNING.md).
+Firmware, CI builds, all five variants (`bridge48k`, `bridge`, `tone440`, `loopback`, `loopback48k`), initial/app-only flashing and SoftAP provisioning are maintained in the standalone **[audio-use-esp32 repository →](https://github.com/audio-use/audio-use-esp32)**. Hardware framing and DSP details remain in the [protocol](docs/PROTOCOL.md) and [tuning guide](docs/TUNING.md).
 
 ## Security & Privacy
 
