@@ -68,7 +68,7 @@ Audio Use 由本地网关持续维护这条通道。Agent 可以读取字幕，�
           └─ Linux / Android native endpoints (planned)
 ```
 
-网关负责音频流、模型连接与会话状态。CLI/MCP 客户端通过 **127.0.0.1:8767 的鉴权 HTTP/SSE 控制面**发出指令。原生桌面端点直接在本机接入；可选硬件路径沿用现有局域网传输。**8765** 监听器同时服务网页控制台与旧版桌面桥。
+网关负责音频流、模型连接与会话状态。CLI/MCP 客户端通过 **127.0.0.1:8767 的鉴权 HTTP/SSE 控制面**发出指令。原生桌面端点直接在本机接入；可选硬件路径沿用现有局域网传输。**8765** 监听器同时服务网页控制台与远程设备 WebSocket 接口。
 
 [v0.5 产品架构](docs/ARCHITECTURE-v0.5.md) · [Agent API](docs/AGENT-API.md) · [传输协议](docs/PROTOCOL.md)
 
@@ -131,7 +131,7 @@ audio-use desktop-start --pid PID --playback-device "CABLE Input" --json
 
 ## Agent 接入
 
-可以直接使用 CLI，也可以让 Claude Code、Codex 或 Cursor 通过 MCP 调用 Audio Use。[SKILL.md](SKILL.md) 提供从自检到清理的完整作业流程。
+可以直接使用 CLI，也可以让 Claude Code、Codex、Antigravity 或 Grok Build 通过 MCP 调用 Audio Use。[SKILL.md](SKILL.md) 提供从自检到清理的完整作业流程。
 
 ```sh
 # 预览项目配置，再实际注册
@@ -142,7 +142,7 @@ audio-use install-agent --client codex --scope project
 audio-use mcp-config --client codex
 ```
 
-MCP 客户端通常自行启动 `audio-use-mcp --transport stdio`。服务提供 **13 个工具**，原 `audio-use mcp` 入口继续兼容。项目配置显式使用上面的 `--scope project`；独立安装命令默认 user 范围。其他客户端与传输方式见 [MCP 指南](docs/MCP-SETUP.md)。
+MCP 客户端通常自行启动 `audio-use-mcp --transport stdio`。服务提供 **15 个工具**，原 `audio-use mcp` 入口继续兼容。项目配置显式使用上面的 `--scope project`；独立安装命令默认 user 范围。其他客户端与传输方式见 [MCP 指南](docs/MCP-SETUP.md)。
 
 测试通话接通后，CLI 会话示例如下。将端点/会话占位符替换为实际返回的 ID：
 
@@ -220,7 +220,7 @@ audio-use providers --json
 
 165 秒记录来自单次运行，不代表每种组合都做过同样测试，也不证明 UDP 零丢包。USB 测试音结果不验证 Windows 原生通话。Android/Lightning 路由、iOS 蜂窝/大陆微信 HID 挂断仍待真机验证；Consumer Play/Pause（`0xCD`）和 Telephony Drop（`0x26`）已实现，不等于效果已确立。
 
-**[USB / 移动端点指南 →](docs/SETUP-USB-ENDPOINT.md)** 包含 [CI 固件下载](https://github.com/audio-use/audio-use/actions)、五种变体（`bridge48k`、`bridge`、`tone440`、`loopback`、`loopback48k`）、首次/仅应用刷写与 SoftAP 配网。硬件帧格式及 DSP 细节保留在[协议](docs/PROTOCOL.md)和[调优指南](docs/TUNING.md)中。
+固件、构建、刷写与配网现由独立的 **[audio-use-esp32 仓库](https://github.com/audio-use/audio-use-esp32)** 维护。硬件帧格式及 DSP 细节保留在[协议](docs/PROTOCOL.md)和[调优指南](docs/TUNING.md)中。
 
 ## 安全与隐私
 
@@ -244,7 +244,7 @@ audio-use providers --json
 | [macOS](docs/SETUP-MACOS.md) · [Windows](docs/SETUP-WINDOWS.md) · [桌面路由](docs/DESKTOP-WECHAT.md) | 安装、权限与音频选择 |
 | [Agent API](docs/AGENT-API.md) · [MCP 接入](docs/MCP-SETUP.md) · [Skill](SKILL.md) | 控制接口与 Agent 流程 |
 | [语音引擎契约](docs/PROVIDER-INTERFACE.md) | 当前适配器与规划中的扩展契约 |
-| [USB / 移动端点](docs/SETUP-USB-ENDPOINT.md) | 固件、配网与硬件检查 |
+| [USB / 移动端点](https://github.com/audio-use/audio-use-esp32) | 固件、配网与硬件检查 |
 | [协议](docs/PROTOCOL.md) · [音频调优](docs/TUNING.md) | 传输帧格式、DSP 与诊断 |
 
 </details>

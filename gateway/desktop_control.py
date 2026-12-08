@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes as C
+import inspect
 import logging
 import platform
 import sys
@@ -14,10 +15,13 @@ from typing import TYPE_CHECKING, Any
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from agent.coreaudio import AudioPropertyAddress as _AudioProp, CoreAudioHAL, ca_property as _ca_prop
 from audio_dsp import pcm16_rms
 from endpoints.native_desktop import (
     DESKTOP_PRESETS, AmbiguousTarget, CaptureUnavailable, TargetNotFound,
     NativeDesktopEndpoint, create_windows_endpoint, windows_capture_platform,
+    IGNORED_SETTINGS_BUNDLES as _IGNORED_SETTINGS_BUNDLES, is_ignored_settings_bundle,
+    create_platform_endpoint, UnsupportedPlatformOption,
 )
 from endpoints.windows_capture import ProcessCaptureUnavailable
 
@@ -28,21 +32,6 @@ logger = logging.getLogger("audiouse.desktop")
 
 _CALL_MIC_UID = "AudioUseVirtualMic_UID"
 _VOICE_MIC_UID = "AudioUseVoiceMic_UID"
-_IGNORED_SETTINGS_BUNDLES = frozenset({
-    "com.apple.sound-settings.extension",
-    "com.apple.accessibility-settings.extension",
-    "com.apple.siri-settings.extension",
-    "com.apple.systempreferences",
-    "com.apple.controlcenter",
-})
-
-
-class _AudioProp(C.Structure):
-    _fields_ = [("selector", C.c_uint32), ("scope", C.c_uint32), ("element", C.c_uint32)]
-
-
-def _ca_prop(selector: bytes, scope: bytes = b"glob") -> _AudioProp:
-    return _AudioProp(int.from_bytes(selector, "big"), int.from_bytes(scope, "big"), 0)
 
 
 class _MacSystemInput:
@@ -58,43 +47,17 @@ class _MacSystemInput:
     def _hal():
         if sys.platform != "darwin":
             return None, None
-        ca = C.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
-        cf = C.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-        args = [C.c_uint32, C.POINTER(_AudioProp), C.c_uint32, C.c_void_p, C.POINTER(C.c_uint32)]
-        ca.AudioObjectGetPropertyDataSize.argtypes = args
-        ca.AudioObjectGetPropertyData.argtypes = [*args, C.c_void_p]
-        ca.AudioObjectSetPropertyData.argtypes = [
-            C.c_uint32, C.POINTER(_AudioProp), C.c_uint32, C.c_void_p, C.c_uint32, C.c_void_p,
-        ]
-        ca.AudioObjectSetPropertyData.restype = C.c_int32
-        cf.CFStringGetLength.argtypes, cf.CFStringGetLength.restype = [C.c_void_p], C.c_long
-        cf.CFStringGetCString.argtypes, cf.CFStringGetCString.restype = [C.c_void_p, C.c_void_p, C.c_long, C.c_uint32], C.c_bool
-        cf.CFRelease.argtypes, cf.CFRelease.restype = [C.c_void_p], None
-        return ca, cf
+        hal = CoreAudioHAL()
+        return hal, hal.cf
 
+    # Keep these patch points and their call signatures for existing callers.
     @classmethod
     def _read_u32_list(cls, ca, obj: int, sel: bytes, scope: bytes = b"glob") -> list[int]:
-        prop = _ca_prop(sel, scope)
-        size = C.c_uint32()
-        if ca.AudioObjectGetPropertyDataSize(obj, C.byref(prop), 0, None, C.byref(size)) or size.value < 4:
-            return []
-        buf = (C.c_uint32 * (size.value // 4))()
-        if ca.AudioObjectGetPropertyData(obj, C.byref(prop), 0, None, C.byref(size), C.byref(buf)):
-            return []
-        return list(buf)[:size.value // 4]
+        return ca.read_u32_list(obj, sel, scope)
 
     @classmethod
     def _read_str(cls, ca, cf, obj: int, sel: bytes) -> str:
-        prop = _ca_prop(sel)
-        val = C.c_void_p()
-        size = C.c_uint32(C.sizeof(val))
-        if ca.AudioObjectGetPropertyData(obj, C.byref(prop), 0, None, C.byref(size), C.byref(val)) or not val:
-            return ""
-        try:
-            buf = C.create_string_buffer(max(cf.CFStringGetLength(val) * 4 + 1, 16))
-            return buf.value.decode("utf-8", "replace") if cf.CFStringGetCString(val, buf, len(buf), 0x08000100) else ""
-        finally:
-            cf.CFRelease(val)
+        return ca.read_string(obj, sel)
 
     def _current(self) -> tuple[int, str, str]:
         ca, cf = self._hal()
@@ -139,9 +102,7 @@ class _MacSystemInput:
                 target = next((d for d in devs if d[1] == _VOICE_MIC_UID), None)
                 if target is None:
                     raise HTTPException(404, "AudioUse Voice Mic not found; install the 4-device HAL driver first.")
-                prop = _ca_prop(b"dIn ")
-                val = C.c_uint32(target[0])
-                if ca.AudioObjectSetPropertyData(1, C.byref(prop), 0, None, C.sizeof(val), C.byref(val)) != 0:
+                if ca.set_u32(1, b"dIn ", target[0]) != 0:
                     raise HTTPException(503, "Failed to switch macOS default input device")
                 self._borrowed = True
             else:
@@ -151,9 +112,7 @@ class _MacSystemInput:
                     target = next((d for d in devs if d[1] not in (_CALL_MIC_UID, _VOICE_MIC_UID)), None)
                 if target is None:
                     raise HTTPException(404, "No physical microphone available to restore")
-                prop = _ca_prop(b"dIn ")
-                val = C.c_uint32(target[0])
-                if ca.AudioObjectSetPropertyData(1, C.byref(prop), 0, None, C.sizeof(val), C.byref(val)) != 0:
+                if ca.set_u32(1, b"dIn ", target[0]) != 0:
                     raise HTTPException(503, "Failed to restore macOS default input device")
                 self._borrowed = False
             _, uid, name = self._current()
@@ -217,8 +176,7 @@ def enrich_desktop_targets(targets) -> list[dict[str, Any]]:
             for dev_id in _MacSystemInput._read_u32_list(ca, 1, b"dev#")
         }
         for target, snap in zip(targets, snapshots):
-            bundle = (target.bundle_id or "").casefold()
-            if bundle in _IGNORED_SETTINGS_BUNDLES or bundle.endswith("-settings.extension"):
+            if is_ignored_settings_bundle(target.bundle_id):
                 continue
             obj = getattr(target, "instance", None)
             if not obj:
@@ -292,22 +250,26 @@ async def start_desktop_endpoint(
     is_windows: Callable[[], bool] | None = None,
     windows_factory: Callable[..., NativeDesktopEndpoint] | None = None,
 ) -> dict[str, Any]:
-    is_windows = is_windows or windows_capture_platform
-    windows_factory = windows_factory or create_windows_endpoint
-    if is_windows():
-        async def on_pcm(pcm: bytes) -> None:
-            if hub.active_native_endpoint is endpoint:
-                hub.telemetry.on_uplink_frame(endpoint.endpoint_id, pcm, pcm16_rms(pcm))
-                await hub.forward_uplink(pcm)
+    async def on_pcm(pcm: bytes) -> None:
+        if hub.active_native_endpoint is endpoint:
+            hub.telemetry.on_uplink_frame(endpoint.endpoint_id, pcm, pcm16_rms(pcm))
+            await hub.forward_uplink(pcm)
 
-        endpoint = windows_factory(
+    def start_macos(target, **kwargs):
+        return hub.start_native_endpoint(target, playback=kwargs["playback"])
+
+    try:
+        endpoint = create_platform_endpoint(
             target, on_pcm=on_pcm, playback=playback, allow_system_loopback=allow_system_loopback,
+            is_windows=is_windows or windows_capture_platform,
+            windows_factory=windows_factory or create_windows_endpoint, macos_factory=start_macos,
         )
-        await hub.register_native_endpoint(endpoint)
+    except UnsupportedPlatformOption as exc:
+        raise HTTPException(422, str(exc)) from None
+    if inspect.isawaitable(endpoint):
+        endpoint = await endpoint
     else:
-        if allow_system_loopback:
-            raise HTTPException(422, "allow_system_loopback is only available on Windows")
-        endpoint = await hub.start_native_endpoint(target, playback=playback)
+        await hub.register_native_endpoint(endpoint)
     return {**endpoint.snapshot(), "endpoint_id": endpoint.endpoint_id, "capabilities": asdict(endpoint.capabilities)}
 
 

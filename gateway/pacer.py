@@ -165,7 +165,7 @@ async def run_downlink_pacer(
     get_burst_step_s: Callable[[], float],
     get_tail_idle_s: Callable[[], float],
 ) -> None:
-    """Build and maintain a playback cushion in ESP32 PSRAM with rate-limited refills."""
+    """Build and maintain a downlink playback cushion with rate-limited refills."""
     assert hub._out_event is not None
     loop = asyncio.get_running_loop()
     utterance_t0: Optional[float] = None

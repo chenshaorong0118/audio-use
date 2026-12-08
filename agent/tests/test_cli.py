@@ -118,7 +118,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(json.loads(output)["error"]["type"], "dial")
 
     def test_mcp_config_for_all_clients_and_transports(self):
-        for name in ("codex", "claude", "cursor", "antigravity", "generic"):
+        for name in ("codex", "claude", "grok", "antigravity", "generic"):
             for transport in ("stdio", "streamable-http"):
                 with self.subTest(client=name, transport=transport), patch("agent.cli.AgentClient") as client:
                     code, output, error = self.invoke("mcp-config", "--client", name, "--command", "/a path/audio-use-mcp",
@@ -129,7 +129,7 @@ class CLITests(unittest.TestCase):
                     self.assertEqual(result["command"], "/a path/audio-use-mcp")
                     self.assertEqual(result["args"], ["--transport", transport])
                     self.assertTrue(result["notes"])
-                    if name == "codex":
+                    if name in ("codex", "grok"):
                         # The generated values use JSON strings/arrays, a TOML subset (also on Python 3.10).
                         lines = result["config_snippet"].splitlines()
                         self.assertEqual(lines[0], "[mcp_servers.audio-use]")
@@ -138,9 +138,11 @@ class CLITests(unittest.TestCase):
                         if transport == "stdio":
                             self.assertEqual(config, {"command": result["command"], "args": result["args"]})
                             self.assertEqual(shlex.split(result["cli_command"]),
-                                             ["codex", "mcp", "add", "audio-use", "--", result["command"], *result["args"]])
+                                             [name, "mcp", "add", "audio-use", "--", result["command"], *result["args"]])
                         else:
                             self.assertEqual(config, {"url": "http://127.0.0.1:8768/mcp"})
+                            if name == "grok":
+                                self.assertNotIn("cli_command", result)
                     else:
                         entry = result["config_snippet"]["mcpServers"]["audio-use"]
                         if transport == "stdio":
@@ -150,6 +152,7 @@ class CLITests(unittest.TestCase):
                             if name == "claude":
                                 self.assertEqual(entry["type"], "http")
                     client.assert_not_called()
+        self.assertEqual(self.invoke("mcp-config", "--client", "cursor", "--json")[0], 2)
 
     def test_mcp_config_detects_both_executables_and_falls_back(self):
         for paths, executable, args in (

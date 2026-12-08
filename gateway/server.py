@@ -1,7 +1,8 @@
 """Audio Use Voice Gateway (FastAPI + WebSocket + UDP).
 
 Core hub orchestrating:
-  - /ws/device + UDP (port+1): Hardware (ESP32-S3 StickS3) & desktop virtual-audio endpoints
+  - Native desktop endpoints : macOS CoreAudio Process Tap / Windows WASAPI Loopback
+  - /ws/device + UDP (port+1): Optional remote/USB hardware endpoints (audio-use-esp32 compatible)
   - /ws/ui                   : Web Control Console (endpoint switcher, live transcripts,
                                whisper nudge, DTMF, HID hook, browser-mic test)
 
@@ -45,7 +46,10 @@ from desktop_control import (
 from endpoints import AudioEndpoint, EndpointConnAdapter
 from endpoints.base import FlushStatus
 from endpoints.macos_capture import MacOSCaptureEndpoint
-from endpoints.native_desktop import DESKTOP_PRESETS, DesktopTarget, NativeDesktopEndpoint, platform_targets
+from endpoints.native_desktop import (
+    DESKTOP_PRESETS, DesktopTarget, NativeDesktopEndpoint, create_platform_endpoint,
+    list_platform_targets as platform_targets,
+)
 from endpoints.windows_capture import ProcessCaptureUnavailable
 from events import CommandKind, CommandReceipt, CommandStatus, TranscriptUpdate
 from pacer import (
@@ -276,7 +280,11 @@ class CallHub(CallGateMixin):
                 self.telemetry.on_uplink_frame(endpoint.endpoint_id, pcm, pcm16_rms(pcm))
                 await self.forward_uplink(pcm)
 
-        endpoint = MacOSCaptureEndpoint(target, on_pcm=on_pcm, playback=playback)
+        # This legacy method remains the macOS lifecycle/monkeypatch hook.
+        endpoint = create_platform_endpoint(
+            target, on_pcm=on_pcm, playback=playback,
+            is_windows=lambda: False, macos_factory=MacOSCaptureEndpoint,
+        )
         await self.register_native_endpoint(endpoint)
         return endpoint
 

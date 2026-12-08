@@ -3,9 +3,9 @@
 Writes JSONL telemetry (and optional local-only 16kHz mono WAVs when AUDIO_DEBUG_WAV=1)
 to gateway/logs/ (gitignored) so every call can be analyzed quantitatively across:
   - WebSocket uptime, disconnect close codes/reasons, and reconnect intervals
-  - Uplink (ESP32 -> Gateway) frame rate, inter-frame Wi-Fi gap jitter, and RMS
-  - Downlink (Gateway -> ESP32) pacer frame rate, queue depth, and TCP send latency
-  - ESP32 heartbeat deltas (underruns_delta, RSSI, UAC rate, USB mount state)
+  - Uplink (Endpoint -> Gateway) frame rate, inter-frame gap jitter, and RMS
+  - Downlink (Gateway -> Endpoint) pacer frame rate, queue depth, and send latency
+  - Remote endpoint heartbeat deltas (underruns_delta, RSSI, UAC rate, USB mount state)
   - Live LLM events (session lifecycle, flushes, tool calls, transcripts)
 """
 

@@ -50,12 +50,12 @@ class InstallerTests(unittest.TestCase):
 
     def test_cli_dry_run_is_read_only_and_previews_targets(self):
         old = b'{"mcpServers":{"other":{"env":{"KEY":"fixture-private-value"}}}}'
-        config = self.write(".cursor/mcp.json", old)
+        config = self.write(".mcp.json", old)
         output = io.StringIO()
         with patch("agent.installer.Path.home", return_value=self.home), patch(
             "agent.installer.Path.cwd", return_value=self.project,
         ), redirect_stdout(output):
-            code = main(["install-agent", "--client", "cursor", "--scope", "project", "--command", self.command,
+            code = main(["install-agent", "--client", "claude", "--scope", "project", "--command", self.command,
                          "--dry-run", "--json"])
         self.assertEqual(code, 0)
         self.assertNotIn("fixture-private-value", output.getvalue())
@@ -64,7 +64,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(target["config"]["backup"], str(config.with_suffix(".json.bak")))
         self.assertEqual(target["config"]["preview"]["mcpServers"]["audio-use"]["command"], self.command)
         self.assertEqual(target["skill"]["preview"], (SOURCE / "SKILL.md").read_bytes().decode("utf-8"))
-        self.assertEqual(set(self.project.rglob("*")), {config, config.parent})
+        self.assertEqual(set(self.project.rglob("*")), {config})
         self.assertEqual(config.read_bytes(), old)
         self.assertFalse(self.home.exists())
 
@@ -118,11 +118,31 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(servers["other"], {"command": "other"})
         self.assertEqual(servers["audio-use"], {"url": "http://127.0.0.1:8768/mcp"})
 
+    def test_grok_toml_and_skill_install(self):
+        old = b'[mcp_servers.other]\ncommand = "other"\n'
+        config = self.write(".grok/config.toml", old)
+        self.install("grok")
+        document = tomlkit.parse(config.read_text(encoding="utf-8"))
+        self.assertEqual(document["mcp_servers"]["other"], {"command": "other"})
+        self.assertEqual(document["mcp_servers"]["audio-use"], {"command": self.command, "args": ["--transport", "stdio"]})
+        self.assertEqual(config.with_suffix(".toml.bak").read_bytes(), old)
+        self.assertEqual((self.project / ".grok/skills/audio-use/SKILL.md").read_bytes(), (SOURCE / "SKILL.md").read_bytes())
+        self.assertEqual(self.install("grok")["targets"][0]["config"]["action"], "unchanged")
+
+        self.install("grok", scope="user")
+        user_config = self.home / ".grok/config.toml"
+        self.assertEqual(
+            tomlkit.parse(user_config.read_text(encoding="utf-8"))["mcp_servers"]["audio-use"],
+            {"command": self.command, "args": ["--transport", "stdio"]},
+        )
+        self.assertEqual((self.home / ".grok/skills/audio-use/SKILL.md").read_bytes(), (SOURCE / "SKILL.md").read_bytes())
+
     def test_invalid_config_reports_manual_entry_and_changes_nothing(self):
         for client, relative, original in (
-            ("cursor", ".cursor/mcp.json", b'{"mcpServers":'),
-            ("cursor", ".cursor/mcp.json", b'{"mcpServers":{},"mcpServers":{}}'),
+            ("claude", ".mcp.json", b'{"mcpServers":'),
+            ("claude", ".mcp.json", b'{"mcpServers":{},"mcpServers":{}}'),
             ("codex", ".codex/config.toml", b'[mcp_servers.other\nsecret-fixture'),
+            ("grok", ".grok/config.toml", b'[mcp_servers.other\nsecret-fixture'),
         ):
             with self.subTest(client=client, original=original):
                 config = self.write(relative, original)
@@ -140,9 +160,9 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(empty["targets"], [])
         self.assertIn("No compatible client", empty["notes"][0])
         self.write(".mcp.json", b"{}")
-        (self.project / ".cursor").mkdir()
+        (self.project / ".grok").mkdir()
         result = self.install("auto", dry_run=True)
-        self.assertEqual([target["client"] for target in result["targets"]], ["claude", "cursor"])
+        self.assertEqual([target["client"] for target in result["targets"]], ["claude", "grok"])
 
     def test_user_claude_desktop_and_antigravity(self):
         desktop_dir = self.home / "Library/Application Support/Claude"

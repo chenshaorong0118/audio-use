@@ -46,66 +46,6 @@ jobs:
           python -m unittest discover -s agent/tests -p 'test_mcp*.py' -v
           python -m py_compile agent/*.py
 
-  build-firmware:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        mode:
-          - name: bridge
-            override: ""
-          - name: bridge48k
-            override: |
-              CONFIG_UAC_SAMPLE_RATE=48000
-          - name: loopback
-            override: |
-              CONFIG_POC_MODE_BRIDGE=n
-              CONFIG_POC_MODE_LOOPBACK=y
-          - name: loopback48k
-            override: |
-              CONFIG_POC_MODE_BRIDGE=n
-              CONFIG_POC_MODE_LOOPBACK=y
-              CONFIG_UAC_SAMPLE_RATE=48000
-          - name: tone440
-            override: |
-              CONFIG_POC_MODE_BRIDGE=n
-              CONFIG_POC_MODE_TONE_440HZ=y
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Apply mode config override
-        if: matrix.mode.override != ''
-        run: |
-          cat <<'EOF' >> sdkconfig.defaults
-          ${{ matrix.mode.override }}
-          EOF
-
-      - name: Build and merge StickS3 (ESP32-S3) firmware with ESP-IDF
-        uses: espressif/esp-idf-ci-action@v1
-        with:
-          esp_idf_version: v5.4
-          target: esp32s3
-          path: .
-          command: |
-            set -e
-            idf.py set-target esp32s3
-            idf.py build
-            cd build
-            esptool.py --chip esp32s3 merge_bin -o audio-use-sticks3-${{ matrix.mode.name }}-merged.bin @flash_args
-
-      - name: Upload firmware artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: audio-use-sticks3-${{ matrix.mode.name }}
-          path: |
-            build/audio-use-sticks3-${{ matrix.mode.name }}-merged.bin
-            build/esp32_uac_call_poc.bin
-            build/bootloader/bootloader.bin
-            build/partition_table/partition-table.bin
-            build/flash_args
-
   build-macos-driver:
     runs-on: macos-latest
     steps:

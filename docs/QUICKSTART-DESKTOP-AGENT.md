@@ -21,7 +21,7 @@ audio-use gateway
 
 打开 **<http://127.0.0.1:8765>** 配置并测试至少一家 OpenAI / Gemini Key，可选填写自定义兼容服务器 URL。已有 .env 不必重新复制，环境变量优先于文件配置。
 
-网关同时运行控制台/设备接口与本地 Agent HTTP/SSE；CLI/MCP 使用默认 `127.0.0.1:8767`。仅本机桌面使用可加 `gateway --host 127.0.0.1`；USB 硬件接入另见 [USB 指南](SETUP-USB-ENDPOINT.md)。
+网关同时运行控制台/设备接口与本地 Agent HTTP/SSE；CLI/MCP 使用默认 `127.0.0.1:8767`。仅本机桌面使用可加 `gateway --host 127.0.0.1`；USB 硬件接入另见 [USB 指南](https://github.com/audio-use/audio-use-esp32)。
 
 ## 2. 配好音频路由
 
@@ -105,11 +105,11 @@ audio-use install-agent --client codex --scope project --dry-run
 audio-use install-agent --client codex --scope project
 ```
 
-可将 client 改为 claude / cursor；auto 只注册检测到的客户端。安装脚本显式使用 project，而独立 install-agent 默认 user 范围，因此示例保留 `--scope project`。已有客户端配置变更前会创建 .bak。
+可将 client 改为 claude / grok；auto 只注册检测到的客户端。安装脚本显式使用 project，而独立 install-agent 默认 user 范围，因此示例保留 `--scope project`。已有客户端配置变更前会创建 .bak。
 
 [SKILL.md](../SKILL.md) 是作业流程源文件；安装器会将其复制到对应客户端目录。手动配置可运行 `audio-use mcp-config --client codex`，stdio 服务通常由客户端启动：`audio-use-mcp --transport stdio`。原 `audio-use mcp --transport stdio` 继续兼容。
 
-MCP 提供 **13 个工具**，涵盖体检、端点/引擎发现、会话、字幕、Nudge、DTMF 与停止。状态和字幕统一由 audio_read 获取。完整工具表、配置路径与传输方式见 [MCP 指南](MCP-SETUP.md)。
+MCP 提供 **15 个工具**，涵盖体检、端点/引擎发现、桌面系统麦借用与 Codex Voice 控制、会话、字幕、Nudge、DTMF 与停止。状态和字幕统一由 audio_read 获取。完整工具表、配置路径与传输方式见 [MCP 指南](MCP-SETUP.md)。
 
 > “先检查 Audio Use 是否就绪。我手动在微信给测试联系人拨号，你帮我确认明天下午三点开会，中途把字幕汇报给我，结束后停掉 AI 并释放音频，提醒我手动挂断。”
 
@@ -121,6 +121,6 @@ MCP 提供 **13 个工具**，涵盖体检、端点/引擎发现、会话、字�
 | macOS silence_warning | 核对实际运行宿主的音频捕获权限，授权后重启宿主 |
 | 对方听不到 AI / 有回声 | 检查路由表与应用实际选麦，安装驱动后重开应用 |
 | 401 Unauthorized | 检查 AGENT_API_TOKEN 是否冲突；优先共用默认状态文件，勿把 Token 放进命令 |
-| 要接入 StickS3 | 用 devices 核对实际 endpoint_id，再选择它；刷机/配网见 [USB 指南](SETUP-USB-ENDPOINT.md) |
+| 要接入 StickS3 | 用 devices 核对实际 endpoint_id，再选择它；刷机/配网见 [USB 指南](https://github.com/audio-use/audio-use-esp32) |
 
 本地 WAV 默认关闭，仅在参与者知情同意的诊断中开启。TTS / Web Voice Bridge 的 Registry 项仍为 planned，不能用于启动会话。

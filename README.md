@@ -68,7 +68,7 @@ Use it on its own for audio tasks, or pair it with Computer Use, Browser Use or 
           └─ Linux / Android native endpoints (planned)
 ```
 
-The gateway owns audio streams, model connections and session state. CLI/MCP clients use the authenticated **HTTP/SSE control plane on 127.0.0.1:8767**. Native desktop endpoints connect locally; the optional hardware path uses the existing LAN transport. The **8765** listener also serves the web console and legacy desktop bridge.
+The gateway owns audio streams, model connections and session state. CLI/MCP clients use the authenticated **HTTP/SSE control plane on 127.0.0.1:8767**. Native desktop endpoints connect locally; the optional hardware path uses the existing LAN transport. The **8765** listener also serves the web console and remote-device WebSocket interface.
 
 [Product architecture v0.5](docs/ARCHITECTURE-v0.5.md) · [Agent API](docs/AGENT-API.md) · [Wire protocol](docs/PROTOCOL.md)
 
@@ -131,7 +131,7 @@ Save the returned `endpoint_id`. The [desktop walkthrough](docs/QUICKSTART-DESKT
 
 ## Agent Integration
 
-Use the CLI directly, or let Claude Code, Codex or Cursor call Audio Use through MCP. [SKILL.md](SKILL.md) supplies the workflow from preflight to cleanup.
+Use the CLI directly, or let Claude Code, Codex, Antigravity or Grok Build call Audio Use through MCP. [SKILL.md](SKILL.md) supplies the workflow from preflight to cleanup.
 
 ```sh
 # Preview project registration, then apply it
@@ -142,7 +142,7 @@ audio-use install-agent --client codex --scope project
 audio-use mcp-config --client codex
 ```
 
-MCP clients normally launch `audio-use-mcp --transport stdio` themselves. The server exposes **13 tools**; `audio-use mcp` remains compatible. Specify `--scope project` as above for project configuration; the standalone install command defaults to user scope. See [MCP setup](docs/MCP-SETUP.md) for all clients and transports.
+MCP clients normally launch `audio-use-mcp --transport stdio` themselves. The server exposes **15 tools**; `audio-use mcp` remains compatible. Specify `--scope project` as above for project configuration; the standalone install command defaults to user scope. See [MCP setup](docs/MCP-SETUP.md) for all clients and transports.
 
 Once a test call is connected, a CLI session looks like this. Replace the endpoint/session placeholders with returned IDs:
 
@@ -220,7 +220,7 @@ Real-device results apply to the tested setup. Implementation and CI results do 
 
 The 165 s result is one run, not a measurement of every combination or proof of zero UDP loss. USB tone results do not verify native Windows calls. Android/Lightning routing and iOS cellular/mainland WeChat HID hang-up still need device verification; Consumer Play/Pause (`0xCD`) and Telephony Drop (`0x26`) being implemented does not establish their effect.
 
-**[USB / Mobile Endpoint guide →](docs/SETUP-USB-ENDPOINT.md)** covers [CI firmware downloads](https://github.com/audio-use/audio-use/actions), all five variants (`bridge48k`, `bridge`, `tone440`, `loopback`, `loopback48k`), initial/app-only flashing and SoftAP provisioning. Hardware framing and DSP details remain in the [protocol](docs/PROTOCOL.md) and [tuning guide](docs/TUNING.md).
+Firmware, CI builds, all five variants (`bridge48k`, `bridge`, `tone440`, `loopback`, `loopback48k`), initial/app-only flashing and SoftAP provisioning are maintained in the standalone **[audio-use-esp32 repository →](https://github.com/audio-use/audio-use-esp32)**. Hardware framing and DSP details remain in the [protocol](docs/PROTOCOL.md) and [tuning guide](docs/TUNING.md).
 
 ## Security & Privacy
 
@@ -244,7 +244,7 @@ Use [project status](docs/PROJECT-STATUS.md) for v0.5.0 setup details, verificat
 | [macOS](docs/SETUP-MACOS.md) · [Windows](docs/SETUP-WINDOWS.md) · [Desktop routing](docs/DESKTOP-WECHAT.md) | Installation, permissions and audio routing |
 | [Agent API](docs/AGENT-API.md) · [MCP setup](docs/MCP-SETUP.md) · [Skill](SKILL.md) | Control interfaces and agent workflow |
 | [Voice provider contract](docs/PROVIDER-INTERFACE.md) | Current adapters and planned extension contracts |
-| [USB / Mobile Endpoints](docs/SETUP-USB-ENDPOINT.md) | Firmware, provisioning and hardware checks |
+| [USB / Mobile Endpoints](https://github.com/audio-use/audio-use-esp32) | Firmware, provisioning and hardware checks |
 | [Protocol](docs/PROTOCOL.md) · [Audio tuning](docs/TUNING.md) | Transport framing, DSP and diagnostics |
 
 </details>

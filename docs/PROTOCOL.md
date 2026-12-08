@@ -15,7 +15,7 @@ USB 可以为 16 或 48 kHz；**内部和网络音频始终为 16 kHz、PCM16 si
 
 ## 2. UDP 数据报
 
-实现：`main/udp_audio.{h,c}`、`gateway/server.py`（`struct.Struct("<2sBBI")`）。标准音频报文 **648 B**，其中头部 8 B：
+实现：[audio-use-esp32](https://github.com/audio-use/audio-use-esp32) 固件端与本仓库 `gateway/protocol.py` / `gateway/udp_transport.py` / `gateway/pacer.py`（`struct.Struct("<2sBBI")`）。标准音频报文 **648 B**，其中头部 8 B：
 
 | 偏移 | 长度 | 字段 | 格式 |
 |---|---|---|---|
@@ -105,34 +105,22 @@ USB 可以为 16 或 48 kHz；**内部和网络音频始终为 16 kHz、PCM16 si
 
 `state` 为 `idle`（无会话）、`armed`（等待接听、AI 静音）或 `live`（AI 双向音频已开启）；可选 `trigger` 为 `manual`、`mic_active`、`auto_speech` 或 `auto_ring_stop`。初始 `init` 消息也包含 `call_state`、`gate_mode` 与 `provider_sleeping`，供重连同步；状态代表网关门控，不证明远端电话已接通。
 
-## 4. 电脑虚拟声卡 WebSocket 音频回退
+## 4. 远程设备 WebSocket 音频回退
 
-`gateway/desktop_audio_bridge.py` 使用同一 `/ws/device` 端点，并保留二进制音频格式：
+远程设备可使用 `/ws/device` 端点的二进制音频回退；原生桌面端点在网关进程内接入。音频格式保持兼容：
 
 | 首字节 | 方向 | 后续载荷 |
 |---|---|---|
-| `0x01` | 电脑桥接 → 网关 | 20 ms、16 kHz PCM16 LE mono（640 B） |
-| `0x02` | 网关 → 电脑桥接 | 20 ms、16 kHz PCM16 LE mono（640 B） |
+| `0x01` | 远程设备 → 网关 | 20 ms、16 kHz PCM16 LE mono（640 B） |
+| `0x02` | 网关 → 远程设备 | 20 ms、16 kHz PCM16 LE mono（640 B） |
 
-此格式为 **641 B WebSocket 二进制消息**，不是 648 B UDP 报文。硬件当前发送 UDP 音频，WebSocket 承担状态、flush、HID hook；电脑桥接继续使用 WebSocket 音频。浏览器 `/ws/ui` 提供控制台、字幕、端点选择和实时 Mac 双通道监听。下行监听音频由每客户端独立的 **40 帧有界队列**异步发送；入队非阻塞，满时丢弃最旧帧，避免慢浏览器反压 UDP 下行节拍器。
+此格式为 **641 B WebSocket 二进制消息**，不是 648 B UDP 报文。ESP32 硬件当前发送 UDP 音频，WebSocket 承担状态、flush、HID hook；远程设备仍可使用 WebSocket 音频。浏览器 `/ws/ui` 提供控制台、字幕、端点选择和实时 Mac 双通道监听。下行监听音频由每客户端独立的 **40 帧有界队列**异步发送；入队非阻塞，满时丢弃最旧帧，避免慢浏览器反压 UDP 下行节拍器。
 
-## 5. 固件变体与配网
+## 5. 固件与配网
 
-CI（`.github/workflows/build.yml`，ESP-IDF v5.4）配置五种构建：
+ESP32-S3 固件、构建变体、刷写与 SoftAP 配网由独立的 [audio-use-esp32 仓库](https://github.com/audio-use/audio-use-esp32)维护。本仓库保留兼容的网关传输协议。
 
-| 变体 | USB 采样率 | 行为 |
-|---|---|---|
-| `bridge` | 16 kHz | Wi-Fi UDP 音频 + WebSocket 控制。 |
-| `bridge48k` | 48 kHz | 同上，推荐 iOS VoIP / 微信；相位连续 3:1 DSP 接内部 16 kHz。 |
-| `loopback` | 16 kHz | 离线全双工数字回环，默认 400 ms 延迟。 |
-| `loopback48k` | 48 kHz | 离线回环，使用相同 48↔16 kHz DSP。 |
-| `tone440` | 16 kHz | 离线 440 Hz 间歇测试音与 Speaker 电平监控。 |
-
-48 kHz DSP 在 USB 回调之间保留相位：下采样为三样本均值抽取，上采样为三倍线性插值；网络数据格式不变。UAC 2.0 为同步端点、16 位单声道、`0x0402` Headset，无显式反馈端点。
-
-桥接模式未设置 Wi-Fi 时启动 **`AudioUse-Setup`** SoftAP。手动访问 **`http://192.168.4.1`**，填写 Wi-Fi、网关 WebSocket URL 与可选 token，保存 NVS 后重启；STA 重复连接失败也会开启 AP。联网成功后关闭 AP、回到 STA，配网页面仍位于 **`http://<esp32-ip>/`**。这不是自动弹出页面或 DNS 劫持的保证。
-
-`sdkconfig.defaults` 中 **`CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048`** 支持现代浏览器请求头。首次安装使用 `0x0` 合并镜像；同分区布局的后续升级只刷 **`0x10000` 应用分区**（`esp32_uac_call_poc.bin`），不整片擦除，即可保留 NVS Wi-Fi 设置、网关 URL 与 token。
+设备状态可显式声明 `hardware_hook` 能力；缺省时，`board == "sticks3"` 或 `endpoint_id == "sticks3"` 保留旧版兼容。显式值优先于名称推断。
 
 ## 6. 网关处理与诊断
 

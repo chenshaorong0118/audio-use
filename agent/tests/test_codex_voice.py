@@ -62,7 +62,9 @@ class CodexVoiceTests(unittest.TestCase):
             if path == self.helper:
                 path.chmod(0o600)
             for operation in (codex_voice_status, start_codex_voice, stop_codex_voice):
-                with self.subTest(path=path, operation=operation), self.assertRaisesRegex(
+                with self.subTest(path=path, operation=operation), patch(
+                    "agent.codex_voice.os.access", return_value=False,
+                ), self.assertRaisesRegex(
                     AgentError, r"\./drivers/macos-codex-voice/build.sh",
                 ):
                     operation(helper_path=path)
@@ -117,6 +119,8 @@ class CodexVoiceTests(unittest.TestCase):
         self.assertNotIn("--thread-id", run.call_args.args[0])
 
     def test_relative_helper_paths_do_not_use_path_lookup(self):
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.helper.parent)
         with patch("agent.codex_voice.subprocess.run", return_value=self.response()) as run:
             codex_voice_status(helper_path=os.path.relpath(self.helper))
         self.assertEqual(run.call_args.args[0][0], str(self.helper))

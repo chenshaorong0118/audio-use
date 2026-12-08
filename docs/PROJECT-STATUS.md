@@ -25,7 +25,7 @@ key/server configuration and connection probes (`418b342`), Python 3.12 installe
 
 v0.5.0 includes **Gateway Visual Console v2** at
 <http://127.0.0.1:8765/>, a **Unified Voice Engine Registry**, a turnkey
-**`audio-use-mcp` server with 13 tools**, client configuration generation, and
+**`audio-use-mcp` server with 15 tools**, client configuration generation, and
 safe dialing preparation. Console v2 includes desktop target/playback selection,
 driver diagnostics, engine/model/voice discovery, live transcripts, prompt
 presets, Whisper Nudge controls, audio levels, transport telemetry, and a
@@ -128,7 +128,7 @@ UDP transport and five firmware variants. Existing reported hardware checks:
 | HID call control | Consumer Play/Pause (0xCD) + Telephony Drop (0x26) implemented | iOS cellular/mainland WeChat answer/hang-up effect not established. |
 
 Android, Lightning adapters and Linux physical USB calls remain to verify.
-See the [USB / Mobile Endpoint guide](SETUP-USB-ENDPOINT.md) for firmware and
+See the [USB / Mobile Endpoint guide](https://github.com/audio-use/audio-use-esp32) for firmware and
 provisioning; the [91-second demo](../README.md#mobile-compatibility)
 remains in the README's Mobile Compatibility section.
 
@@ -149,13 +149,12 @@ audio-use/
 │   ├── desktop_control.py       Shared desktop validation, diagnostics, lifecycle
 │   ├── protocol.py              Wire constants and command/options validation
 │   ├── providers/               LiveProvider contract, ProviderRegistry, live adapters
-│   ├── endpoints/               Hardware adapters, macOS and Windows native capture
+│   ├── endpoints/               Shared audio_io queues/playback, remote and native endpoints
 │   ├── static/index.html        Visual Console v2
 │   └── tests/                   Python suites plus ui_state_test.js
 ├── agent/                       Stateless HTTP/SSE client, CLI, doctor, MCP, safe dialer
 │   └── tests/                   Client/CLI/doctor/MCP/dialer regression tests
 ├── drivers/macos-virtual-mic/    Original HAL driver, ring buffer, C tests, build/install
-├── main/                        ESP-IDF StickS3 USB audio/HID, Wi-Fi, provisioning, DSP
 └── docs/                        Setup, protocol, API, provider extension and handoff docs
 ```
 
@@ -166,7 +165,7 @@ MCP are thin clients; disconnecting them does not stop an active call.
 | Default address / transport | Role and configuration |
 | --- | --- |
 | TCP `0.0.0.0:8765` | HTTP console, `/api/*`, `/ws/ui`, and `/ws/device`; `GATEWAY_HOST` / `GATEWAY_PORT`. |
-| UDP `8766` | StickS3 20 ms, 16 kHz mono PCM16 audio; always `GATEWAY_PORT + 1`. Hardware WebSocket carries JSON control/status. Desktop bridges retain binary WebSocket audio fallback. |
+| UDP `8766` | StickS3 20 ms, 16 kHz mono PCM16 audio; always `GATEWAY_PORT + 1`. Hardware WebSocket carries JSON control/status. Remote devices can use binary WebSocket audio fallback. |
 | HTTP/SSE `127.0.0.1:8767` | Bearer-authenticated Agent `/v1/*` API; `AGENT_API_HOST` / `AGENT_API_PORT`. |
 | stdio, or HTTP `127.0.0.1:8768/mcp` | MCP transport. Streamable HTTP is optional and launched separately. |
 
@@ -205,7 +204,7 @@ Manual installation remains available below. Do not overwrite an existing
 
 Use Python 3.10+ for gateway/CLI/MCP and **Python 3.11+ for macOS native
 capture**. Keep the repository checkout: editable installation packages the
-`agent` CLI, while the gateway, console, firmware, and driver run from source.
+`agent` CLI, while the gateway, console and driver run from source. Firmware lives in the standalone ESP32 repository.
 Install Git; install Node.js if running the console regression test. Configure
 at least one live provider key before starting an AI session.
 
@@ -282,7 +281,7 @@ or into a phone while the gateway runs on Linux.
 
 Existing modular extras remain supported: `pip install -e .` for CLI,
 `.[mcp]` for the MCP SDK, `.[gateway]` for runtime dependencies, `.[desktop]`
-for sounddevice playback/legacy bridging, `.[macos-capture]` for pinned
+for sounddevice playback, `.[macos-capture]` for pinned
 `catap==0.6.1`, and `.[windows-capture]` for `comtypes`. The `macos` / `windows`
 convenience extras combine the applicable components. HAL and VB-CABLE drivers
 are separate from pip installation. Native desktop playback requires a working
@@ -291,10 +290,9 @@ PortAudio/sounddevice installation.
 ### Optional StickS3 hardware
 
 Hardware is optional for native desktop calls. For iOS compatibility or a USB
-headset host, use the [USB / Mobile Endpoint guide](SETUP-USB-ENDPOINT.md).
-It preserves the five CI variants, bridge48k recommendation, initial 0x0 and
-NVS-preserving 0x10000 application updates, SoftAP, LAN firewall, source builds
-and platform-specific checks. Hardware audio remains 16 kHz PCM16 / 20 ms over
+headset host, use the [USB / Mobile Endpoint guide](https://github.com/audio-use/audio-use-esp32).
+The standalone repository owns firmware builds, flashing, provisioning and
+platform-specific checks. Hardware audio remains 16 kHz PCM16 / 20 ms over
 UDP 8766; hardware WebSocket 8765 remains JSON control/status.
 
 ### Complete gateway environment reference
@@ -340,7 +338,7 @@ CLI/MCP processes. Prefer the generated token file. If setting an explicit
 environments; do not put it in command arguments, URLs, screenshots, or committed
 MCP configuration. CLI model defaults also read the CLI's own environment.
 
-### Turnkey MCP integration and 13 tools
+### Turnkey MCP integration and 15 tools
 
 With the gateway running separately, generate a client snippet:
 
@@ -348,14 +346,15 @@ With the gateway running separately, generate a client snippet:
 audio-use doctor --json
 audio-use mcp-config --client codex
 audio-use mcp-config --client claude
-audio-use mcp-config --client cursor
+audio-use mcp-config --client grok
 audio-use mcp-config --client antigravity
 ```
 
 Copy the returned `config_snippet` value into the client settings; the command
-only prints configuration. For Codex, the output also includes a runnable
-`cli_command`. `claude` supplies JSON for Claude Desktop or Claude Code. Cursor
-uses its MCP JSON settings; Antigravity uses the raw MCP server configuration.
+only prints configuration. For Codex and Grok Build (stdio), the output also
+includes a runnable `cli_command`. `claude` supplies JSON for Claude Desktop or
+Claude Code. Grok Build uses `.grok/config.toml`; Antigravity uses the raw MCP
+server configuration.
 Use `--command /absolute/path/to/audio-use-mcp` (a `.exe` path on Windows) when
 the app does not inherit your activated virtual environment. Client file paths
 and examples are in [MCP setup](MCP-SETUP.md).
@@ -373,6 +372,7 @@ Claude Desktop uses stdio.
 | `audio_doctor`, `audio_devices`, `audio_providers` | Inspect local readiness, endpoints/capabilities, and engine availability/options. |
 | `audio_dial_prepare` | Preview validated native handler setup or return manual WeChat instructions. |
 | `audio_desktop_targets`, `audio_desktop_start`, `audio_desktop_stop` | Find processes, bind capture/playback, and release streams. |
+| `audio_desktop_system_input`, `audio_codex_voice` | Borrow/restore the macOS default microphone and control same-thread Codex Desktop Voice via the host gateway. |
 | `audio_start`, `audio_read` | Reserve/start an AI session and page through session state/transcripts. |
 | `audio_nudge`, `audio_dtmf` | Redirect speech and send keypad tones with gateway receipts. |
 | `audio_stop`, `audio_call_control` | Stop AI participation; optionally send a hook to an endpoint advertising `hardware_hook`. |
@@ -475,7 +475,7 @@ python -m unittest discover -s gateway/tests -v
 
 The console Python test runs the same JavaScript regression when Node is
 available; the explicit Node command prevents an unnoticed skip. HAL tests need
-macOS/Xcode; firmware builds need ESP-IDF v5.4. Python discovery includes mocked
+macOS/Xcode. Firmware builds run in [audio-use-esp32](https://github.com/audio-use/audio-use-esp32). Python discovery includes mocked
 Windows capture tests and does not require Windows hardware.
 
 Two `test_agent_api.DualServerTests` cases bind real loopback sockets:
@@ -552,7 +552,7 @@ covers all 13 tools.
 | --- | --- | --- |
 | **TTS / cascaded STT + LLM + TTS** | Implement `tts_pipeline` as `LiveProvider`, including `speak_text()`, bounded streaming queues, resampling to 16 kHz, explicit transcript roles, cancellation, and stale-epoch rejection. Replace the planned registry entry with a runnable factory only when ready. | Unit tests for direct speech, interruption, nudge scopes, queue limits, disconnect/stop cleanup, credential redaction, and endpoint-option validation; audible call verification. |
 | **Web Voice Bridge** | Implement `web_chatgpt` / `web_gemini` as authenticated browser audio passthrough into `CallHub` through provider callbacks. Validate exact origins/channel identity; optional DOM transcript sync remains untrusted data. Browser sign-in and permission prompts stay human actions. | Bidirectional 16 kHz audio, interruption/flush/reconnect checks, bounded queues, no exposed cookies/tokens/debug ports, and live browser-to-call evidence. |
-| **Windows 11 physical call verification** | Use build 20348+, VB-CABLE, an explicit process PID, Console v2, and the 13-tool MCP workflow. Keep system-loopback fallback off. | Record OS/app versions, input/output routing, caller/AI audibility, echo, barge-in, transcripts, nudge/DTMF, stop/restart, and failures. Update the matrix only after physical results exist. |
+| **Windows 11 physical call verification** | Use build 20348+, VB-CABLE, an explicit process PID, Console v2, and the 15-tool MCP workflow. Keep system-loopback fallback off. | Record OS/app versions, input/output routing, caller/AI audibility, echo, barge-in, transcripts, nudge/DTMF, stop/restart, and failures. Update the matrix only after physical results exist. |
 | **macOS driver distribution** | Produce signed/notarized universal driver packaging, repeatable installation/removal, and release instructions. | Validate Apple Silicon and Intel hosts, app mic-picker acceptance, permissions, multi-client audio, upgrade/restart behavior, and distribution trust checks. Current local ad-hoc build remains the development path. |
 
 Provider contracts and extension blueprints are in

@@ -51,9 +51,9 @@ main() {
                 echo "Existing checkout has local changes. Review them and run from $root." >&2
                 return 1
             fi
-            if [[ -e "$root/.codex/config.toml" || -e "$root/.mcp.json" || -e "$root/.cursor/mcp.json" ||
+            if [[ -e "$root/.codex/config.toml" || -e "$root/.mcp.json" || -e "$root/.grok/config.toml" ||
                   -e "$root/.agents/skills/audio-use/SKILL.md" || -e "$root/.claude/skills/audio-use/SKILL.md" ||
-                  -e "$root/.cursor/skills/audio-use/SKILL.md" ]]; then
+                  -e "$root/.grok/skills/audio-use/SKILL.md" ]]; then
                 echo "Keeping existing project registrations in $root. Run install-agent there to refresh them."
                 skip_agent=true
             fi

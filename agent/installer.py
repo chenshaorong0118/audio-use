@@ -70,11 +70,11 @@ def _client_installed(client: str) -> bool:
     if shutil.which(client):
         return True
     if sys.platform == "darwin":
-        bundles = {"codex": "Codex", "cursor": "Cursor", "antigravity": "Antigravity", "claude-desktop": "Claude"}
+        bundles = {"codex": "Codex", "grok": "Grok Build", "antigravity": "Antigravity", "claude-desktop": "Claude"}
         return client in bundles and Path(f"/Applications/{bundles[client]}.app").is_dir()
     if sys.platform == "win32" and (app_data := os.getenv("LOCALAPPDATA")):
         executables = {
-            "codex": "Microsoft/WindowsApps/Codex.exe", "cursor": "Programs/cursor/Cursor.exe",
+            "codex": "Microsoft/WindowsApps/Codex.exe",
             "antigravity": "Programs/Antigravity/Antigravity.exe", "claude-desktop": "AnthropicClaude/Claude.exe",
         }
         return client in executables and (Path(app_data) / executables[client]).is_file()
@@ -86,7 +86,7 @@ def _targets(client: str, scope: str, home: Path, project: Path, transport: str)
         targets = [
             Target("codex", project / ".codex/config.toml", _skill(project, ".agents")),
             Target("claude", project / ".mcp.json", _skill(project, ".claude")),
-            Target("cursor", project / ".cursor/mcp.json", _skill(project, ".cursor")),
+            Target("grok", project / ".grok/config.toml", _skill(project, ".grok")),
         ]
         if client == "antigravity":
             raise AgentError("configuration", "Antigravity uses user-level MCP configuration. Use --scope user.")
@@ -99,7 +99,7 @@ def _targets(client: str, scope: str, home: Path, project: Path, transport: str)
         targets = [
             Target("codex", codex_home / "config.toml", _skill(home, ".agents")),
             Target("claude", home / ".claude.json", _skill(home, ".claude")),
-            Target("cursor", home / ".cursor/mcp.json", _skill(home, ".cursor")),
+            Target("grok", home / ".grok/config.toml", _skill(home, ".grok")),
             Target("antigravity", home / ".gemini/antigravity/mcp_config.json",
                    _skill(home, ".gemini/antigravity")),
         ]
@@ -152,7 +152,7 @@ def _invalid_constant(value: str) -> None:
 
 def _merge_config(target: Target, before: bytes | None, snippet: str | dict) -> bytes:
     source = before.decode("utf-8-sig") if before is not None else ""
-    if target.client == "codex":
+    if target.client in ("codex", "grok"):
         document = tomlkit.parse(source)
         new_entry = tomlkit.parse(snippet)["mcp_servers"]["audio-use"]
         servers = document.get("mcp_servers")
@@ -233,7 +233,7 @@ def install_agent(
         home = home or Path.home()
         if scope == "project":
             home_root = home.resolve()
-            settings = (".agents", ".claude", ".codex", ".cursor", ".gemini")
+            settings = (".agents", ".claude", ".codex", ".gemini", ".grok")
             if project == home_root or any(project.is_relative_to(home_root / name) for name in settings):
                 raise AgentError("configuration", "Run project registration from a checkout outside user settings directories.")
         targets, notes = _targets(client, scope, home, project, transport)

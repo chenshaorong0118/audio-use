@@ -35,8 +35,8 @@ param(
             $Changes = git -C $Root status --porcelain --untracked-files=no
             if ($LASTEXITCODE -ne 0) { throw "Could not check the state of $Root." }
             if ($Changes) { throw "Existing checkout has local changes. Review them and run from $Root." }
-            $Integrations = '.codex/config.toml', '.mcp.json', '.cursor/mcp.json', '.agents/skills/audio-use/SKILL.md',
-                '.claude/skills/audio-use/SKILL.md', '.cursor/skills/audio-use/SKILL.md'
+            $Integrations = '.codex/config.toml', '.mcp.json', '.grok/config.toml', '.agents/skills/audio-use/SKILL.md',
+                '.claude/skills/audio-use/SKILL.md', '.grok/skills/audio-use/SKILL.md'
             foreach ($File in $Integrations) {
                 if (Test-Path -LiteralPath (Join-Path $Root $File)) {
                     Write-Host "Keeping existing project registrations in $Root. Run install-agent there to refresh them."

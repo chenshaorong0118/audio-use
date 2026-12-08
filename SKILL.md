@@ -125,7 +125,7 @@ Keep each brief/nudge to 1–1000 characters. Optional `options.tts_voice` selec
 Use `audio-use devices --json` to discover the actual USB endpoint and its
 capabilities; choose its returned ID for `start --endpoint`. A gateway host is
 still required. Firmware downloads, five variants, flashing, SoftAP, LAN ports
-and retained test evidence are in the [USB / Mobile Endpoint guide](docs/SETUP-USB-ENDPOINT.md).
+and retained test evidence are maintained in the standalone [audio-use-esp32 repository](https://github.com/audio-use/audio-use-esp32).
 Do not flash firmware or change phone routing merely because this Skill is
 available. A USB endpoint or HID receipt does not prove a remote call connected
 or hung up; iOS cellular/mainland WeChat hang-up remains unestablished.
@@ -150,6 +150,6 @@ Use this root file as the source of truth. Copy or link it to `SKILL.md` in the 
 | --- | --- |
 | Claude Code | `.claude/skills/audio-use/` |
 | Codex | `.agents/skills/audio-use/` |
-| Cursor | `.cursor/skills/audio-use/` |
+| Grok Build | `.grok/skills/audio-use/` |
 
-Install the CLI with `pip install -e .`. For MCP, install `pip install -e ".[mcp]"` (or the `macos` / `windows` convenience extra) and configure `audio-use-mcp --transport stdio`; the existing `audio-use mcp` command remains supported. Generate client configuration with `audio-use mcp-config --client codex` (also `claude`, `cursor`, `antigravity`, or `generic`). The 15 registered tools are `audio_doctor`, `audio_devices`, `audio_providers`, `audio_dial_prepare`, `audio_desktop_targets`, `audio_desktop_system_input`, `audio_codex_voice`, `audio_desktop_start`, `audio_desktop_stop`, `audio_start`, `audio_read`, `audio_nudge`, `audio_dtmf`, `audio_stop`, and `audio_call_control`. `audio_read` returns session status and transcripts; there are no separate `audio_status` or `audio_transcript` tools. See [MCP setup](docs/MCP-SETUP.md) and [Local Agent API](docs/AGENT-API.md).
+Install the CLI with `pip install -e .`. For MCP, install `pip install -e ".[mcp]"` (or the `macos` / `windows` convenience extra) and configure `audio-use-mcp --transport stdio`; the existing `audio-use mcp` command remains supported. Generate client configuration with `audio-use mcp-config --client codex` (also `claude`, `grok`, `antigravity`, or `generic`). The 15 registered tools are `audio_doctor`, `audio_devices`, `audio_providers`, `audio_dial_prepare`, `audio_desktop_targets`, `audio_desktop_system_input`, `audio_codex_voice`, `audio_desktop_start`, `audio_desktop_stop`, `audio_start`, `audio_read`, `audio_nudge`, `audio_dtmf`, `audio_stop`, and `audio_call_control`. `audio_read` returns session status and transcripts; there are no separate `audio_status` or `audio_transcript` tools. See [MCP setup](docs/MCP-SETUP.md) and [Local Agent API](docs/AGENT-API.md).

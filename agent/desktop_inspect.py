@@ -16,6 +16,7 @@ from pathlib import Path, PurePosixPath
 
 from . import doctor
 from .client import AgentError
+from .coreaudio import CoreAudioHAL
 
 
 def _ensure_gateway_path() -> None:
@@ -317,37 +318,15 @@ def windows_audio_sessions(pids: set[int], errors: list) -> list[dict]:
 
 
 class _CoreAudio:
-    """Use doctor's property-address ABI and the same read-only CoreAudio calls."""
+    """Compatibility adapter for inspection's strict property reads."""
     def __init__(self):
-        self.audio = C.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
-        self.cf = C.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-        args = [C.c_uint32, C.POINTER(doctor._AudioProperty), C.c_uint32, C.c_void_p, C.POINTER(C.c_uint32)]
-        self.audio.AudioObjectGetPropertyDataSize.argtypes = args
-        self.audio.AudioObjectGetPropertyData.argtypes = [*args, C.c_void_p]
-        self.cf.CFStringGetLength.argtypes, self.cf.CFStringGetLength.restype = [C.c_void_p], C.c_long
-        self.cf.CFStringGetCString.argtypes = [C.c_void_p, C.c_void_p, C.c_long, C.c_uint32]
-        self.cf.CFStringGetCString.restype = C.c_bool
-        self.cf.CFRelease.argtypes, self.cf.CFRelease.restype = [C.c_void_p], None
+        self._hal = CoreAudioHAL()
+        self.audio, self.cf = self._hal.audio, self._hal.cf
 
     def read(self, obj, selector, *, scope=b"glob", string=False):
-        prop = doctor._AudioProperty(int.from_bytes(selector, "big"), int.from_bytes(scope, "big"), 0)
-        size = C.c_uint32()
-        if self.audio.AudioObjectGetPropertyDataSize(obj, C.byref(prop), 0, None, C.byref(size)):
-            raise OSError(f"CoreAudio {selector!r} size unavailable")
-        value = C.c_void_p() if string else (C.c_uint32 * (size.value // 4))()
-        if string and size.value != C.sizeof(value):
-            raise OSError("Invalid CoreAudio string size")
-        if self.audio.AudioObjectGetPropertyData(obj, C.byref(prop), 0, None, C.byref(size), C.byref(value)):
-            raise OSError(f"CoreAudio {selector!r} unavailable")
-        if not string:
-            return list(value)[:size.value // 4]
-        if not value:
-            return "unknown"
-        try:
-            buffer = C.create_string_buffer(self.cf.CFStringGetLength(value) * 4 + 1)
-            return buffer.value.decode("utf-8") if self.cf.CFStringGetCString(value, buffer, len(buffer), 0x08000100) else "unknown"
-        finally:
-            self.cf.CFRelease(value)
+        if string:
+            return self._hal.read_string(obj, selector, scope, default="unknown", raise_on_error=True)
+        return self._hal.read_u32_list(obj, selector, scope, raise_on_error=True)
 
 
 def macos_audio_sessions(targets, pids: set[int], errors: list, audio=None) -> list[dict]:
